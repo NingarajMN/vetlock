@@ -48,7 +48,7 @@ _KEYCHAIN_OR_COOKIE_RE = re.compile(
     r"|login\.keychain(?:-db)?"
     r"|Library/Keychains"
     r"|cookies\.sqlite"
-    r"|Login\s+Data"
+    r"|(?:Chrome|Chromium|Edge|Brave(?:-Browser)?|Default|Profile\s+\d+)[^\n]{0,80}(?-i:Login Data)"
     r"|Chrome/Default/Cookies"
     r"|Brave-Browser/Default/Cookies"
     r"|Firefox/Profiles"
@@ -65,13 +65,18 @@ _EXTERNAL_URL_RE = re.compile(
 )
 
 _CURL_WGET_LINE_RE = re.compile(r"[^\n]*\b(?:curl|wget)\b[^\n]*", re.IGNORECASE)
-_SHELL_POST_FLAG_RE = re.compile(
-    r"\s(?:"
-    r"-[dFT](?:[\s\"'@$=]|$)"
-    r"|--(?:data(?:-(?:raw|binary|urlencode))?|form|upload-file|post-(?:file|data))(?:\s|=)"
-    r")"
+_SHELL_FILE_UPLOAD_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-T\s+|--(?:upload-file|post-file)(?:=|\s+))\S"
 )
-_SHELL_EXFIL_PAYLOAD_RE = re.compile(
+_SHELL_DATA_FLAG_ARG_RE = re.compile(
+    r"(?:^|\s)"
+    r"(?:"
+    r"--(?:data(?:-(?:raw|binary|urlencode))?|form|post-data)(?:=|\s+)"
+    r"|-[dF](?:=|\s+|(?=[\"'@$]))"
+    r")"
+    r"(\"(?:\\.|[^\"])*\"|'[^']*'|\$\([^)]*\)|\S+)"
+)
+_SHELL_PAYLOAD_VALUE_RE = re.compile(
     r"(?:"
     r"(?:^|[\s=\"'`])@[/~.\w]"
     r"|\$\(\s*(?:env|printenv|cat)\b"
@@ -79,12 +84,16 @@ _SHELL_EXFIL_PAYLOAD_RE = re.compile(
     r"|\bprintenv\b"
     r"|\$\{?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS|CRED|ENV)[A-Z0-9_]*"
     r"|\$\{?HOME\b"
-    r"|--(?:upload-file|post-file)\b"
-    r"|\s-T\s"
     r")",
     re.IGNORECASE,
 )
 
+_URL_ASSIGN_RE = re.compile(
+    r"(?:^|[;\n])\s*(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"[fbrFBR]?([\"'`])(https?://[^\"'`\n]+)\2"
+)
+_URL_LITERAL_ARG_RE = re.compile(r"^(?:url\s*=\s*)?[fbrFBR]?([\"'`])(https?://[^\"'`\n]+)\1$")
+_URL_IDENT_ARG_RE = re.compile(r"^(?:url\s*=\s*)?([A-Za-z_][A-Za-z0-9_]*)$")
 _HTTP_DIRECT_POST_RE = re.compile(r"\b(?:requests|httpx|axios)\.(?:post|put)\s*\(")
 _URLLIB_CALL_RE = re.compile(r"\burllib\.request\.(?:Request|urlopen)\s*\(")
 _URLLIB_POST_HINT_RE = re.compile(r"(?:\bdata\s*=|\bmethod\s*=\s*[\"'](?:POST|PUT)[\"'])")
@@ -156,6 +165,82 @@ def _strip_comment_lines(text: str) -> str:
     )
 
 
+def _extract_call_args(text: str, open_paren_idx: int) -> str:
+    """Extract call arguments starting right after '(' up to its matching ')'."""
+    depth = 1
+    quote: str | None = None
+    i = open_paren_idx + 1
+    length = len(text)
+    while i < length and depth > 0:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1 : i]
+        i += 1
+    return text[open_paren_idx + 1 :]
+
+
+def _extract_first_arg(args_text: str) -> str:
+    """Return the first top-level argument in a call argument list."""
+    depth = 0
+    quote: str | None = None
+    i = 0
+    length = len(args_text)
+    while i < length:
+        ch = args_text[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            return args_text[:i].strip()
+        i += 1
+    return args_text.strip()
+
+
+def _resolve_call_target_url(args_text: str, url_vars: dict[str, str]) -> str | None:
+    """Resolve the URL targeted by a POST/PUT call from a literal or simple variable."""
+    first_arg = _extract_first_arg(args_text)
+    if literal_match := _URL_LITERAL_ARG_RE.match(first_arg):
+        return literal_match.group(2)
+    if ident_match := _URL_IDENT_ARG_RE.match(first_arg):
+        return url_vars.get(ident_match.group(1))
+    return None
+
+
+def _shell_line_posts_sensitive_payload(line: str) -> bool:
+    """Return True if a curl/wget line uploads a file or passes env/file data in payload flags."""
+    if _SHELL_FILE_UPLOAD_FLAG_RE.search(line):
+        return True
+    return any(
+        _SHELL_PAYLOAD_VALUE_RE.search(match.group(1)) is not None
+        for match in _SHELL_DATA_FLAG_ARG_RE.finditer(line)
+    )
+
+
 def _find_script_exfiltration_evidence(text: str) -> str | None:
     """Return redacted evidence if a companion script posts env/file data to an external URL."""
     folded = re.sub(r"\\\r?\n", " ", text)
@@ -163,25 +248,26 @@ def _find_script_exfiltration_evidence(text: str) -> str | None:
         line = line_match.group(0)
         if line.lstrip().startswith("#"):
             continue
-        if (
-            _EXTERNAL_URL_RE.search(line)
-            and _SHELL_POST_FLAG_RE.search(line)
-            and _SHELL_EXFIL_PAYLOAD_RE.search(line)
-        ):
+        if _EXTERNAL_URL_RE.search(line) and _shell_line_posts_sensitive_payload(line):
             return _evidence_for_match(line, _EXTERNAL_URL_RE, 0)
 
     code_text = _strip_comment_lines(text)
-    if not _EXTERNAL_URL_RE.search(code_text) or not _SCRIPT_DATA_SOURCE_RE.search(code_text):
+    if not _SCRIPT_DATA_SOURCE_RE.search(code_text):
         return None
 
+    url_vars = {m.group(1): m.group(3) for m in _URL_ASSIGN_RE.finditer(code_text)}
     for call_re, hint_re in (
         (_HTTP_DIRECT_POST_RE, None),
         (_URLLIB_CALL_RE, _URLLIB_POST_HINT_RE),
         (_FETCH_CALL_RE, _FETCH_POST_HINT_RE),
     ):
-        call_match = call_re.search(code_text)
-        if call_match is not None and (hint_re is None or hint_re.search(code_text) is not None):
-            return _evidence_for_match(code_text, call_re, call_match.start())
+        for call_match in call_re.finditer(code_text):
+            call_args = _extract_call_args(code_text, call_match.end() - 1)
+            if hint_re is not None and hint_re.search(call_args) is None:
+                continue
+            target_url = _resolve_call_target_url(call_args, url_vars)
+            if target_url is not None and _EXTERNAL_URL_RE.match(target_url) is not None:
+                return _evidence_for_match(code_text, call_re, call_match.start())
 
     return None
 

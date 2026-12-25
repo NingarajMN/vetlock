@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
@@ -54,6 +55,16 @@ def _read_utf8_text(path: Path) -> str:
     return raw.decode("utf-8")
 
 
+def _is_real_dir(path: Path) -> bool:
+    """Return True if path is a directory and not a symlink (Python 3.12-compatible)."""
+    return stat.S_ISDIR(path.lstat().st_mode)
+
+
+def _is_real_file(path: Path) -> bool:
+    """Return True if path is a regular file and not a symlink (Python 3.12-compatible)."""
+    return stat.S_ISREG(path.lstat().st_mode)
+
+
 def _walk_directory(
     root: Path,
     *,
@@ -83,11 +94,12 @@ def _walk_directory(
         subdirs: list[Path] = []
         for entry in entries:
             try:
-                if entry.is_dir(follow_symlinks=False):
+                st_mode = entry.lstat().st_mode
+                if stat.S_ISDIR(st_mode):
                     if entry.name not in IGNORED_DIRS and depth < max_depth:
                         subdirs.append(entry)
                     continue
-                if entry.is_file(follow_symlinks=False):
+                if stat.S_ISREG(st_mode):
                     kind = match_fn(entry)
                     if kind is not None:
                         results.append((entry, kind))
@@ -114,8 +126,10 @@ def _collect_companion_scripts(
 ) -> tuple[Path, ...]:
     """Collect regular files under a skill's sibling scripts/ directory up to depth 3."""
     try:
-        if not scripts_dir.exists() or not scripts_dir.is_dir(follow_symlinks=False):
+        if not _is_real_dir(scripts_dir):
             return ()
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
     except (OSError, ValueError) as exc:
         if errors is not None:
             errors.append(
@@ -246,8 +260,10 @@ def discover_skills(
     )
     for file_path, kind in explicit_files:
         try:
-            if file_path.is_file(follow_symlinks=False):
+            if _is_real_file(file_path):
                 _record_candidate(file_path, kind, candidates, errors)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError) as exc:
             errors.append(
                 TargetError(
