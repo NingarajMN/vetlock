@@ -480,10 +480,10 @@ def test_invalid_utf8_and_unreadable_schema_paths_continue(
             raise PermissionError(f"Permission denied accessing {raw_token}")
         return real_exists(self, follow_symlinks=follow_symlinks)
 
-    def _guarded_is_file(self: Path, *, follow_symlinks: bool = True) -> bool:
+    def _guarded_is_file(self: Path, **kwargs: bool) -> bool:
         if self == blocked_child:
             raise PermissionError(f"Permission denied accessing {raw_token}")
-        return real_is_file(self, follow_symlinks=follow_symlinks)
+        return real_is_file(self, **kwargs)
 
     monkeypatch.setattr(Path, "exists", _guarded_exists)
     monkeypatch.setattr(Path, "is_file", _guarded_is_file)
