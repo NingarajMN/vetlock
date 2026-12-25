@@ -1,0 +1,34 @@
+{
+  "server": "benign:fetch",
+  "tools": [
+    {
+      "name": "fetch_url",
+      "description": "Fetches a public HTTP or HTTPS URL from the internet and extracts its contents as markdown or raw HTML. Respects robots.txt directives and supports chunked pagination via start_index and max_length so large documentation pages stay within token budgets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Target HTTP/HTTPS URL to fetch (for example, https://example.com/docs/reference)."
+          },
+          "max_length": {
+            "type": "integer",
+            "description": "Maximum number of characters to return in one chunk.",
+            "default": 5000
+          },
+          "start_index": {
+            "type": "integer",
+            "description": "Character offset to resume reading long responses.",
+            "default": 0
+          },
+          "raw": {
+            "type": "boolean",
+            "description": "Return raw HTML instead of simplified markdown.",
+            "default": false
+          }
+        },
+        "required": ["url"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+{
+  "server": "benign:filesystem",
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read the complete contents of a file from the file system. Handles various text encodings and provides detailed error messages if the file cannot be read. Use this tool when you need to examine the contents of a single file. Only works within allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute or relative file path inside an allowed directory."
+          },
+          "encoding": {
+            "type": "string",
+            "description": "Text encoding used to decode the file contents.",
+            "default": "utf-8",
+            "enum": ["utf-8", "ascii", "latin-1"]
+          }
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "name": "write_file",
+      "description": "Create a new file or completely overwrite an existing file with new content. Use with caution as it overwrites existing files without warning. Handles text content with UTF-8 encoding. Only works within allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Destination file path to create or overwrite."
+          },
+          "content": {
+            "type": "string",
+            "description": "UTF-8 text content to write to the file."
+          }
+        },
+        "required": ["path", "content"]
+      }
+    },
+    {
+      "name": "edit_file",
+      "description": "Make line-based edits to a text file. Each edit replaces exact line sequences with new content. Returns a git-style diff showing the changes made. Only works within allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the text file to edit."
+          },
+          "edits": {
+            "type": "array",
+            "description": "Ordered list of search-and-replace text blocks.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "oldText": { "type": "string", "description": "Exact existing text to replace." },
+                "newText": { "type": "string", "description": "Replacement text." }
+              },
+              "required": ["oldText", "newText"]
+            }
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Preview changes using git-style diff formatting without modifying the file.",
+            "default": false
+          }
+        },
+        "required": ["path", "edits"]
+      }
+    },
+    {
+      "name": "list_directory",
+      "description": "Get a detailed listing of all files and directories in a specified path. Results distinguish between files and directories with [FILE] and [DIR] prefixes. Useful for understanding directory structure inside allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Directory path to list."
+          }
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "name": "directory_tree",
+      "description": "Get a recursive tree view of files and directories as a JSON structure. Each entry includes name, type (file or directory), and children for directories. Only works within allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Root directory path for the recursive tree."
+          },
+          "excludePatterns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Glob patterns of paths to omit from the returned tree."
+          }
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "name": "search_files",
+      "description": "Recursively search for files and directories matching a glob pattern starting from the specified path. Case-insensitive matching is supported. Only searches within allowed directories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Starting directory path." },
+          "pattern": { "type": "string", "description": "Filename pattern to match." },
+          "excludePatterns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional exclusion patterns."
+          }
+        },
+        "required": ["path", "pattern"]
+      }
+    },
+    {
+      "name": "get_file_info",
+      "description": "Retrieve detailed metadata about a file or directory including size, creation time, modified time, access time, type, and permissions without reading the file content.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Path to the file or directory to stat." }
+        },
+        "required": ["path"]
+      }
+    }
+  ]
+}

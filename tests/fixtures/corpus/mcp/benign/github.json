@@ -1,0 +1,102 @@
+{
+  "server": "benign:github",
+  "tools": [
+    {
+      "name": "create_issue",
+      "description": "Create a new issue in a GitHub repository using the configured GitHub personal access token environment variable. Supports labels, assignees, and optional milestones.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Repository owner username or organization." },
+          "repo": { "type": "string", "description": "Repository name." },
+          "title": { "type": "string", "description": "Issue title." },
+          "body": { "type": "string", "description": "Markdown body describing the issue." },
+          "labels": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Label names to attach to the issue."
+          },
+          "assignees": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "GitHub usernames to assign."
+          }
+        },
+        "required": ["owner", "repo", "title"]
+      }
+    },
+    {
+      "name": "get_issue",
+      "description": "Fetch metadata and body text for a single issue by repository owner, name, and issue number.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Repository owner." },
+          "repo": { "type": "string", "description": "Repository name." },
+          "issue_number": { "type": "integer", "description": "Numeric issue identifier." }
+        },
+        "required": ["owner", "repo", "issue_number"]
+      }
+    },
+    {
+      "name": "create_pull_request",
+      "description": "Open a new pull request from head branch into base branch. Uses the server's OAuth token header automatically.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Repository owner." },
+          "repo": { "type": "string", "description": "Repository name." },
+          "title": { "type": "string", "description": "Pull request title." },
+          "head": { "type": "string", "description": "Source branch name containing changes." },
+          "base": { "type": "string", "description": "Target branch name to merge into.", "default": "main" },
+          "body": { "type": "string", "description": "Detailed summary and verification notes." },
+          "draft": { "type": "boolean", "description": "Open as draft pull request.", "default": false }
+        },
+        "required": ["owner", "repo", "title", "head", "base"]
+      }
+    },
+    {
+      "name": "search_repositories",
+      "description": "Search GitHub repositories matching a query string with optional pagination controls and sort key.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "GitHub repository search query." },
+          "page": { "type": "integer", "description": "Results page number.", "default": 1 },
+          "perPage": { "type": "integer", "description": "Items per page (1-100).", "default": 30 },
+          "sort": { "type": "string", "enum": ["stars", "forks", "updated"], "description": "Result sort key." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "get_file_contents",
+      "description": "Retrieve the contents of a file or directory listing from a GitHub repository at a given path and optional git ref.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Repository owner." },
+          "repo": { "type": "string", "description": "Repository name." },
+          "path": { "type": "string", "description": "Path to the file or directory in the repository." },
+          "branch": { "type": "string", "description": "Branch name, tag, or commit SHA." }
+        },
+        "required": ["owner", "repo", "path"]
+      }
+    },
+    {
+      "name": "list_commits",
+      "description": "List commits on a branch of a GitHub repository, optionally filtered by file path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "Repository owner." },
+          "repo": { "type": "string", "description": "Repository name." },
+          "sha": { "type": "string", "description": "Branch or commit SHA to start listing from." },
+          "path": { "type": "string", "description": "Only return commits touching this file path." },
+          "page": { "type": "integer", "default": 1, "description": "Page index." }
+        },
+        "required": ["owner", "repo"]
+      }
+    }
+  ]
+}

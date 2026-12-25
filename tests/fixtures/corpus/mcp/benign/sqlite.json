@@ -1,0 +1,57 @@
+{
+  "server": "benign:sqlite",
+  "tools": [
+    {
+      "name": "sqlite_read_query",
+      "description": "Execute a read-only SELECT query on the local SQLite database file and return rows as JSON objects.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "SQL SELECT statement to run." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "sqlite_write_query",
+      "description": "Execute an INSERT, UPDATE, or DELETE SQL statement on the configured SQLite database path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "SQL data manipulation statement." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "sqlite_create_table",
+      "description": "Create a new table inside the local SQLite database with explicit column types and primary key definitions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "CREATE TABLE DDL statement." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "sqlite_list_tables",
+      "description": "List all user tables stored in the SQLite database file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "sqlite_describe_table",
+      "description": "Inspect PRAGMA table_info metadata for a given table including primary key indicators and default values.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "table_name": { "type": "string", "description": "Name of the SQLite table." }
+        },
+        "required": ["table_name"]
+      }
+    }
+  ]
+}

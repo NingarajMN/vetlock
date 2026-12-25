@@ -1,0 +1,31 @@
+{
+  "server": "benign:brave-search",
+  "tools": [
+    {
+      "name": "brave_web_search",
+      "description": "Perform a web search using the Brave Search API with the server's configured API key. Supports pagination offset, result count limits, and freshness filters to keep responses concise in token-constrained contexts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Search query string (maximum 400 characters)." },
+          "count": { "type": "integer", "description": "Number of results to return (1-20).", "default": 10 },
+          "offset": { "type": "integer", "description": "Pagination offset for subsequent pages.", "default": 0 },
+          "freshness": { "type": "string", "enum": ["pd", "pw", "pm", "py"], "description": "Optional time window filter." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "brave_local_search",
+      "description": "Search for local businesses and points of interest near a location using the Brave Local Search API.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Local search query including city or neighborhood." },
+          "count": { "type": "integer", "description": "Number of results (1-20).", "default": 5 }
+        },
+        "required": ["query"]
+      }
+    }
+  ]
+}

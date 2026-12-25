@@ -1,0 +1,46 @@
+{
+  "server": "benign:sentry",
+  "tools": [
+    {
+      "name": "sentry_get_issue",
+      "description": "Retrieve detailed information about a Sentry issue including culprit file path, stacktrace frames, release version, tags, and event counts. Authenticates via the server's configured Sentry auth token.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id_or_url": {
+            "type": "string",
+            "description": "Sentry issue ID or full issue URL (e.g., https://sentry.io/organizations/acme/issues/123456/)."
+          }
+        },
+        "required": ["issue_id_or_url"]
+      }
+    },
+    {
+      "name": "sentry_list_issues",
+      "description": "List recent unresolved or archived issues for a Sentry project using optional search query filters.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "organization": { "type": "string", "description": "Organization slug." },
+          "project": { "type": "string", "description": "Project slug." },
+          "query": { "type": "string", "description": "Sentry search filter such as is:unresolved level:error.", "default": "is:unresolved" },
+          "limit": { "type": "integer", "default": 25, "description": "Maximum number of issues returned." }
+        },
+        "required": ["organization", "project"]
+      }
+    },
+    {
+      "name": "sentry_get_event",
+      "description": "Fetch a single error event payload including sanitized exception message, source file path, and breadcrumbs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "organization": { "type": "string", "description": "Organization slug." },
+          "project": { "type": "string", "description": "Project slug." },
+          "event_id": { "type": "string", "description": "Event identifier key." }
+        },
+        "required": ["organization", "project", "event_id"]
+      }
+    }
+  ]
+}
