@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from vetlock.models import (
     CoverageStats,
@@ -206,3 +207,39 @@ def test_offline_scan_counts_all_error_kinds_and_redacts_messages() -> None:
         assert "sk-a…" in err.message
     assert "SecretAnthropicTail1234567890" not in report.warnings[0]
     assert "sk-a…" in report.warnings[0]
+
+
+def test_offline_scan_records_unreadable_companion_script_as_target_error(tmp_path: Path) -> None:
+    skill_path = tmp_path / "SKILL.md"
+    script_path = tmp_path / "scripts" / "secret.sh"
+    script_path.parent.mkdir(parents=True)
+    skill_path.write_text("# Demo Skill\n", encoding="utf-8")
+    script_path.write_text("echo ok\n", encoding="utf-8")
+    secret = "ghp_" + "D" * 36
+
+    skill = SkillArtifact(
+        kind="skill",
+        name="demo",
+        path=skill_path,
+        content="# Demo Skill\n",
+        companion_scripts=(script_path,),
+    )
+    original_read_bytes = Path.read_bytes
+
+    def _deny(self: Path) -> bytes:
+        if self.resolve() == script_path.resolve():
+            raise PermissionError(f"permission denied for {secret}")
+        return original_read_bytes(self)
+
+    with patch.object(Path, "read_bytes", _deny):
+        report = run_offline_scan(skills=[skill])
+
+    assert report.findings == ()
+    assert report.coverage.skills_scanned == 1
+    assert report.coverage.skills_failed == 1
+    assert report.coverage.has_failures is True
+    assert len(report.errors) == 1
+    assert report.errors[0].target_kind == "skill"
+    assert report.errors[0].path == script_path
+    assert secret not in report.errors[0].message
+    assert "ghp_…" in report.errors[0].message

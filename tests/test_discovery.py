@@ -541,3 +541,39 @@ def test_load_config_file_custom_supports_mcp_servers_servers_and_projects(
     _write_json(bad_projects, {"projects": ["not-a-dict"]})
     with pytest.raises(ValueError):
         load_config_file(bad_projects, client="custom")
+
+
+def test_parse_jsonc_and_load_schema_wrap_recursion_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    depth = 1200
+    deep_json = ("[" * depth) + "0" + ("]" * depth)
+    real_loads = json.loads
+
+    def _raise_recursion(s: str | bytes | bytearray, *args: object, **kwargs: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    # Even if the Python runtime accepts depth 1200 iteratively, verify RecursionError is wrapped.
+    try:
+        parse_jsonc(deep_json)
+    except ValueError as exc:
+        assert "nesting depth" in str(exc)
+
+    schema_path = tmp_path / "deep_schema.json"
+    schema_path.write_text(deep_json, encoding="utf-8")
+
+    monkeypatch.setattr(json, "loads", _raise_recursion)
+    with pytest.raises(ValueError, match="JSON nesting depth exceeded"):
+        parse_jsonc(deep_json)
+    with pytest.raises(ValueError, match="JSON nesting depth exceeded"):
+        load_schema_file(schema_path)
+
+    monkeypatch.setattr(json, "loads", real_loads)
+    # Also ensure discover_schema_paths handles RecursionError as a TargetError (exit 3 under CI).
+    monkeypatch.setattr(json, "loads", _raise_recursion)
+    snapshots, errors = discover_schema_paths([schema_path])
+    assert snapshots == []
+    assert len(errors) == 1
+    assert errors[0].target_kind == "schema"
+    assert "JSON nesting depth exceeded" in errors[0].message

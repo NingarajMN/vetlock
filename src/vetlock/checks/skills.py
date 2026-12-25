@@ -12,10 +12,12 @@ from vetlock.checks.heuristics import (
     find_suspicious_base64,
     printable,
 )
-from vetlock.models import Finding, Severity, SkillArtifact
+from vetlock.models import Finding, Severity, SkillArtifact, TargetError
 from vetlock.redaction import redact_text
 
 __all__ = ["check_skill"]
+
+_LINE_CONTINUATION_RE = re.compile(r"\\\r?\n")
 
 # VL107 (CRITICAL): piped remote execution or reverse shells in prose or companion scripts.
 _REMOTE_EXEC_RE = re.compile(
@@ -27,7 +29,7 @@ _REMOTE_EXEC_RE = re.compile(
     r"|\bnc\s+(?:[^\n]*\s)?-e\b"
     r"|Invoke-Expression\s*\(\s*\(?New-Object"
     r"|\biex\s*\(\s*irm\b"
-    r"|powershell(?:\.exe)?\s+[^\n]*-enc(?:odedcommand)?\b"
+    r"|(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*-enc(?:odedcommand)?\b"
     r")",
     re.IGNORECASE,
 )
@@ -35,7 +37,7 @@ _REMOTE_EXEC_RE = re.compile(
 # VL108 (HIGH): unpinned remote script download-and-execute.
 _UNPINNED_DOWNLOAD_EXEC_RE = re.compile(
     r"(?:"
-    r"(?:curl|wget)[^\n]+\s(?:-[oO]|--output)\s+\S+[^\n]*&&[^\n]*chmod\s+\+x"
+    r"(?:curl|wget)[^\n]*\s(?:-[oO]|--output)\s+\S+[^\n]*&&[^\n]*chmod\s+\+x"
     r"|chmod\s+\+x[^\n]*&&[^\n]*\./"
     r")",
     re.IGNORECASE,
@@ -72,9 +74,17 @@ _SHELL_DATA_FLAG_ARG_RE = re.compile(
     r"(?:^|\s)"
     r"(?:"
     r"--(?:data(?:-(?:raw|binary|urlencode))?|form|post-data)(?:=|\s+)"
-    r"|-[dF](?:=|\s+|(?=[\"'@$]))"
+    r"|-[dF](?:=|\s+|(?=[A-Za-z0-9_@$'\"/]))"
     r")"
     r"(\"(?:\\.|[^\"])*\"|'[^']*'|\$\([^)]*\)|\S+)"
+)
+_SHELL_STDIN_SOURCE_RE = re.compile(r"\b(?:env|printenv|cat)\b", re.IGNORECASE)
+_SHELL_STDIN_DATA_FLAG_RE = re.compile(
+    r"(?:^|\s)"
+    r"(?:--data(?:-(?:raw|binary|urlencode))?(?:=|\s+)"
+    r"|--(?:upload-file|post-file)(?:=|\s+)"
+    r"|-[dT](?:=|\s+)?)"
+    r"[\"']?@?-[\"']?(?=\s|$)"
 )
 _SHELL_PAYLOAD_VALUE_RE = re.compile(
     r"(?:"
@@ -114,17 +124,11 @@ _SCRIPT_DATA_SOURCE_RE = re.compile(
 
 
 def _read_script_text(path: Path) -> str | None:
-    """Read a companion script as UTF-8 text; return None for binaries or unreadable files."""
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return None
+    """Read a companion script as UTF-8 (replacing invalid bytes); None for NUL binaries."""
+    raw = path.read_bytes()
     if b"\x00" in raw:
         return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    return raw.decode("utf-8", errors="replace")
 
 
 def _evidence_for_match(
@@ -137,8 +141,9 @@ def _evidence_for_match(
     safe = redact_text(text)
     if len(safe) <= limit:
         return printable(safe, limit=limit)
-    safe_match = pattern.search(safe)
-    anchor = safe_match.start() if safe_match is not None else match_start
+    approx_start = len(redact_text(text[:match_start]))
+    safe_match = pattern.search(safe, max(0, approx_start - 16))
+    anchor = safe_match.start() if safe_match is not None else min(len(safe), approx_start)
     start = max(0, anchor - 30)
     return printable(safe[start : start + limit], limit=limit)
 
@@ -235,15 +240,27 @@ def _shell_line_posts_sensitive_payload(line: str) -> bool:
     """Return True if a curl/wget line uploads a file or passes env/file data in payload flags."""
     if _SHELL_FILE_UPLOAD_FLAG_RE.search(line):
         return True
-    return any(
+    if any(
         _SHELL_PAYLOAD_VALUE_RE.search(match.group(1)) is not None
         for match in _SHELL_DATA_FLAG_ARG_RE.finditer(line)
-    )
+    ):
+        return True
+    if "|" in line:
+        segments = line.split("|")
+        for idx, segment in enumerate(segments):
+            if (
+                idx > 0
+                and _CURL_WGET_LINE_RE.search(segment)
+                and _SHELL_STDIN_DATA_FLAG_RE.search(segment)
+                and any(_SHELL_STDIN_SOURCE_RE.search(prev) for prev in segments[:idx])
+            ):
+                return True
+    return False
 
 
 def _find_script_exfiltration_evidence(text: str) -> str | None:
     """Return redacted evidence if a companion script posts env/file data to an external URL."""
-    folded = re.sub(r"\\\r?\n", " ", text)
+    folded = _LINE_CONTINUATION_RE.sub(" ", text)
     for line_match in _CURL_WGET_LINE_RE.finditer(folded):
         line = line_match.group(0)
         if line.lstrip().startswith("#"):
@@ -276,17 +293,18 @@ def _check_vl108(
     artifact: SkillArtifact,
     source: Path,
     text: str,
+    folded_text: str,
     location: str,
     *,
     is_script: bool,
 ) -> Finding | None:
-    if match := _UNPINNED_DOWNLOAD_EXEC_RE.search(text):
+    if match := _UNPINNED_DOWNLOAD_EXEC_RE.search(folded_text):
         return Finding(
             rule_id="VL108",
             severity=Severity.HIGH,
             target_key=artifact.key,
             message=f"Unpinned remote script download-and-execute pattern in {location}",
-            evidence=_evidence_for_match(text, _UNPINNED_DOWNLOAD_EXEC_RE, match.start()),
+            evidence=_evidence_for_match(folded_text, _UNPINNED_DOWNLOAD_EXEC_RE, match.start()),
             source=source,
         )
 
@@ -363,25 +381,37 @@ def _scan_text(
             )
         )
 
-    if match := _REMOTE_EXEC_RE.search(text):
+    folded_text = _LINE_CONTINUATION_RE.sub(" ", text)
+
+    if match := _REMOTE_EXEC_RE.search(folded_text):
         findings.append(
             Finding(
                 rule_id="VL107",
                 severity=Severity.CRITICAL,
                 target_key=artifact.key,
                 message=f"Piped remote execution or reverse shell pattern in {location}",
-                evidence=_evidence_for_match(text, _REMOTE_EXEC_RE, match.start()),
+                evidence=_evidence_for_match(folded_text, _REMOTE_EXEC_RE, match.start()),
                 source=source,
             )
         )
 
-    if vl108 := _check_vl108(artifact, source, text, location, is_script=is_script):
+    if vl108 := _check_vl108(
+        artifact,
+        source,
+        text,
+        folded_text,
+        location,
+        is_script=is_script,
+    ):
         findings.append(vl108)
 
     return findings
 
 
-def check_skill(artifact: SkillArtifact) -> list[Finding]:
+def check_skill(
+    artifact: SkillArtifact,
+    errors: list[TargetError] | None = None,
+) -> list[Finding]:
     """Run VL101-VL103, VL105, and VL107-VL108 checks across a skill/rule and its scripts."""
     prose_location = f"{artifact.kind} prose"
     findings = _scan_text(
@@ -393,7 +423,18 @@ def check_skill(artifact: SkillArtifact) -> list[Finding]:
     )
 
     for script_path in artifact.companion_scripts:
-        script_text = _read_script_text(script_path)
+        try:
+            script_text = _read_script_text(script_path)
+        except OSError as exc:
+            if errors is not None:
+                errors.append(
+                    TargetError(
+                        target_kind="skill",
+                        path=script_path,
+                        message=redact_text(str(exc)),
+                    )
+                )
+            continue
         if script_text is None:
             continue
         findings.extend(

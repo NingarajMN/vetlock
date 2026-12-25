@@ -54,9 +54,11 @@ def redact_text(text: str) -> str:
 
 
 def redact_finding(finding: Finding) -> Finding:
-    """Return a copy of finding with message and evidence passed through redact_text."""
+    """Return a copy of finding with text metadata, message, and evidence redacted."""
     return replace(
         finding,
+        target_key=redact_text(finding.target_key),
+        tool=redact_text(finding.tool) if finding.tool is not None else None,
         message=redact_text(finding.message),
         evidence=redact_text(finding.evidence),
     )

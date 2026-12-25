@@ -15,7 +15,7 @@ Local-first, **strictly offline-only** static security scanner for AI coding env
   - Gemini CLI (`~/.gemini/settings.json`, `.gemini/settings.json`)
   - Explicit custom config files via `--config` (supports `mcpServers`, `servers`, and `projects.*.mcpServers`)
 - **Offline MCP tool-schema snapshots** via `--schema-file` (single JSON file or directory of `*.json`)
-- **Skill & agent rule scanning** across `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, `.cursor/rules/*.{md,mdc}`, `SKILL.md` (including sibling `scripts/` up to depth 3), and explicit `--skills-dir` directories (skipping `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, and `.worktrees`, as well as symlinks)
+- **Skill & agent rule scanning** across `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, recursive `.cursor/rules/**` (`*.md`, `*.mdc`), `SKILL.md` (including sibling `scripts/` up to depth 3) under `.claude/skills`, `.agents/skills`, `skills`, `~/.claude/skills`, and `~/.gemini/antigravity/skills`, and explicit `--skills-dir` directories (skipping `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, and `.worktrees`, as well as symlinks)
 - **Centralized secret redaction & console-safe output:** known secret patterns are redacted before emission across text, JSON, SARIF, and error messages; invisible, non-printable, and non-cp1252 characters are escaped as `\uXXXX` / `\UXXXXXXXX`
 
 ## Installation
@@ -90,7 +90,7 @@ Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`
 
 | Code | Meaning |
 |---|---|
-| `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled). |
+| `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/parse errors when `--ci` is omitted). |
 | `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). |
 | `2` | CLI usage error (mutually exclusive flags, invalid `--fail-on`) or zero targets scanned with no load/parse failures. |
 | `3` | Under `--ci`, at least one target failed to load or parse (`configs_failed + schemas_failed + skills_failed > 0`) and no finding reached `--fail-on`. |
@@ -125,10 +125,18 @@ jobs:
       - name: Run VetLock offline scan
         id: scan
         continue-on-error: true
-        run: vetlock scan --ci --sarif > vetlock.sarif
+        run: |
+          status=0
+          vetlock scan --ci --sarif > vetlock.sarif || status=$?
+          if [ -s vetlock.sarif ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('vetlock.sarif') != ''
+        if: always() && steps.scan.outputs.has_sarif == 'true'
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: vetlock.sarif

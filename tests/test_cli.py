@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 from pathlib import Path
@@ -5,7 +6,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from vetlock.cli import _infer_client, app
+from vetlock.cli import _infer_client, _write_stdout_utf8, app
+from vetlock.models import CoverageStats, Finding, Severity
+from vetlock.report import render_json, render_sarif
+from vetlock.scanner import ScanReport
 
 
 def _write_json(path: Path, data: object) -> Path:
@@ -411,3 +415,63 @@ def test_scan_explicit_vscode_claude_and_renamed_configs(tmp_path: Path) -> None
 )
 def test_infer_client_standard_paths(rel_path: str, expected_client: str) -> None:
     assert _infer_client(Path(rel_path)) == expected_client
+
+
+def test_write_stdout_utf8_survives_strict_cp1252_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = ScanReport(
+        findings=(
+            Finding(
+                rule_id="VL101",
+                severity=Severity.HIGH,
+                target_key="skill:bidi",
+                message="Hidden bidi \u202e and zero-width \u200b detected",
+                evidence="ev \u202e \u200b",
+                tool=None,
+                source=Path("SKILL.md"),
+            ),
+        ),
+        errors=(),
+        warnings=(),
+        coverage=CoverageStats(skills_scanned=1),
+    )
+
+    for renderer in (render_json, render_sarif):
+        raw_buf = io.BytesIO()
+        strict_cp1252 = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+        monkeypatch.setattr(sys, "stdout", strict_cp1252)
+
+        _write_stdout_utf8(renderer(report))
+
+        decoded = raw_buf.getvalue().decode("utf-8")
+        parsed = json.loads(decoded)
+        assert "\u202e" in decoded
+        assert "\u200b" in decoded
+        assert isinstance(parsed, dict)
+
+
+def test_scan_deduplicates_repeated_and_aliased_config_paths(tmp_path: Path) -> None:
+    cfg = _medium_vl002_config(tmp_path / "sub" / "mcp.json")
+    alias = tmp_path / "sub" / ".." / "sub" / "mcp.json"
+    missing = tmp_path / "missing.json"
+    missing_alias = tmp_path / "sub" / ".." / "missing.json"
+    runner = CliRunner()
+
+    res_cfg = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg), "--config", str(alias), "--json"],
+    )
+    assert res_cfg.exit_code == 0
+    payload = json.loads(res_cfg.stdout)
+    assert payload["coverage"]["configs_scanned"] == 1
+    assert len(payload["findings"]) == 1
+
+    res_missing = runner.invoke(
+        app,
+        ["scan", "--config", str(missing), "--config", str(missing_alias), "--ci", "--json"],
+    )
+    assert res_missing.exit_code == 3
+    missing_payload = json.loads(res_missing.stdout)
+    assert missing_payload["coverage"]["configs_failed"] == 1
+    assert len(missing_payload["errors"]) == 1

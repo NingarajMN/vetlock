@@ -107,17 +107,22 @@ def printable(s: str, limit: int = 120) -> str:
 
 
 def _walk_schema(value: object, path: str) -> Iterator[tuple[str, str]]:
-    """Recursively yield (dotted_path, string_value) pairs from an input_schema tree."""
-    if isinstance(value, str):
-        yield (path, value)
-        return
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            yield from _walk_schema(child, f"{path}.{key}")
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        for idx, item in enumerate(value):
-            yield from _walk_schema(item, f"{path}[{idx}]")
+    """Iteratively yield (dotted_path, string_value) pairs from an input_schema tree."""
+    stack: list[tuple[object, str]] = [(value, path)]
+    while stack:
+        current, current_path = stack.pop()
+        if isinstance(current, str):
+            yield (current_path, current)
+            continue
+        if isinstance(current, Mapping):
+            items = [(child, f"{current_path}.{key}") for key, child in current.items()]
+            stack.extend(reversed(items))
+            continue
+        if isinstance(current, Sequence) and not isinstance(current, (bytes, bytearray)):
+            seq_items = [
+                (item, f"{current_path}[{idx}]") for idx, item in enumerate(current)
+            ]
+            stack.extend(reversed(seq_items))
 
 
 def iter_tool_text(tool: ToolDef) -> Iterator[tuple[str, str]]:

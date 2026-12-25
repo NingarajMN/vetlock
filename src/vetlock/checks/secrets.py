@@ -7,7 +7,9 @@ from vetlock.redaction import SECRET_TOKEN_PATTERNS, redact_text, redact_value
 
 __all__ = ["check_config_secrets"]
 
-_SUSPICIOUS_ENV_KEY_RE = re.compile(r"(?i)(token|secret|key|password|passwd|pat|credential)")
+_SUSPICIOUS_ENV_KEY_RE = re.compile(
+    r"(?i)(?:token|secret|key|password|passwd|(?:^|[^a-z])pat(?:$|[^a-z])|credential)"
+)
 _SECRET_REFERENCE_RE = re.compile(
     r"^(?:"
     r"\$\{[^}]+\}"
@@ -42,6 +44,8 @@ def _scan_known_secrets(cfg: ServerConfig, value: str, location: str) -> list[Fi
 
     for name, pattern in SECRET_TOKEN_PATTERNS:
         for match in pattern.finditer(value):
+            if name == "url_password" and _is_secret_reference(match.group(1)):
+                continue
             span = match.span()
             if _overlaps(span, matched_spans):
                 continue

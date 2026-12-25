@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
+from urllib.parse import quote
 
 from rich.console import Console
 from rich.text import Text
@@ -128,8 +129,16 @@ def _console_safe(value: str) -> str:
 
 
 def _to_sarif_uri(path: Path) -> str:
-    """Return a forward-slash POSIX URI string safe for SARIF across platforms."""
-    return path.as_posix().replace("\\", "/")
+    """Return a redacted, RFC 3986-encoded SARIF URI across Windows and POSIX paths."""
+    if path.is_absolute():
+        uri = path.as_uri()
+    else:
+        win_path = PureWindowsPath(str(path))
+        if win_path.is_absolute():
+            uri = "file:///" + quote(win_path.as_posix().lstrip("/"), safe="/:")
+        else:
+            uri = quote(path.as_posix().replace("\\", "/"), safe="/-._~")
+    return redact_text(uri)
 
 
 def _sarif_level(severity: Severity) -> str:
@@ -147,7 +156,12 @@ def render_text(report: ScanReport, console: Console) -> None:
     sorted_findings = sorted(safe.findings, key=_severity_sort_key)
 
     if not sorted_findings:
-        console.print(Text("No issues found.", style="green"))
+        if safe.errors:
+            console.print(
+                Text("No findings reported (scan incomplete due to errors).", style="yellow")
+            )
+        else:
+            console.print(Text("No issues found.", style="green"))
     else:
         for finding in sorted_findings:
             header = Text()
@@ -159,7 +173,7 @@ def render_text(report: ScanReport, console: Console) -> None:
             if finding.tool is not None:
                 header.append(f" / {_console_safe(finding.tool)}")
             if finding.source is not None:
-                header.append(f" ({_console_safe(str(finding.source))})")
+                header.append(f" ({_console_safe(redact_text(str(finding.source)))})")
             console.print(header)
             console.print(Text(f"  {_console_safe(finding.message)}"))
             if finding.evidence:
@@ -175,7 +189,7 @@ def render_text(report: ScanReport, console: Console) -> None:
         for err in safe.errors:
             console.print(
                 Text(
-                    f"  - [{err.target_kind}] {_console_safe(str(err.path))}: "
+                    f"  - [{err.target_kind}] {_console_safe(redact_text(str(err.path)))}: "
                     f"{_console_safe(err.message)}"
                 )
             )
@@ -215,7 +229,7 @@ def render_json(report: ScanReport) -> str:
         "errors": [
             {
                 "target_kind": err.target_kind,
-                "path": str(err.path),
+                "path": redact_text(str(err.path)),
                 "message": err.message,
             }
             for err in safe.errors
@@ -226,7 +240,9 @@ def render_json(report: ScanReport) -> str:
                 "severity": finding.severity.name.lower(),
                 "target_key": finding.target_key,
                 "tool": finding.tool,
-                "source": str(finding.source) if finding.source is not None else None,
+                "source": (
+                    redact_text(str(finding.source)) if finding.source is not None else None
+                ),
                 "message": finding.message,
                 "evidence": finding.evidence,
             }

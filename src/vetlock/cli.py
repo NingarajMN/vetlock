@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Annotated
@@ -72,12 +73,30 @@ def _infer_client(path: Path) -> str:
     return "custom"
 
 
+def _write_stdout_utf8(text: str) -> None:
+    """Write UTF-8 text to stdout without failing on non-UTF-8 (e.g. cp1252) streams."""
+    raw_encoding = getattr(sys.stdout, "encoding", None) or ""
+    encoding = raw_encoding.lower().replace("-", "").replace("_", "")
+    buffer = getattr(sys.stdout, "buffer", None)
+    if encoding != "utf8" and buffer is not None:
+        sys.stdout.flush()
+        buffer.write((text + "\n").encode("utf-8"))
+        buffer.flush()
+        return
+    typer.echo(text)
+
+
 def _load_explicit_configs(paths: list[Path]) -> tuple[list[ServerConfig], list[TargetError]]:
     """Load explicitly provided MCP config files without executing any server commands."""
     configs: list[ServerConfig] = []
     errors: list[TargetError] = []
+    seen: set[Path] = set()
     for cfg_path in paths:
         try:
+            resolved = cfg_path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
             configs.extend(load_config_file(cfg_path, client=_infer_client(cfg_path)))
         except (OSError, ValueError) as exc:
             errors.append(
@@ -218,9 +237,9 @@ def scan(
         raise typer.Exit(code=2)
 
     if json_output:
-        typer.echo(render_json(report))
+        _write_stdout_utf8(render_json(report))
     elif sarif_output:
-        typer.echo(render_sarif(report))
+        _write_stdout_utf8(render_sarif(report))
     else:
         render_text(report, Console())
 

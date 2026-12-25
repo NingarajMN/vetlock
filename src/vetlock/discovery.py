@@ -119,7 +119,10 @@ def parse_jsonc(text: str) -> Any:
     """Parse JSON or JSONC (line/block comments and trailing commas) without regexes."""
     without_comments = _strip_jsonc_comments(text)
     cleaned = _strip_trailing_commas(without_comments)
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
 
 
 def _parse_str_map(raw: object, field_name: str, server_name: str) -> dict[str, str]:
@@ -314,7 +317,10 @@ def discover_mcp_configs(
 def load_schema_file(path: Path) -> SchemaSnapshot:
     """Load an offline MCP tool schema snapshot JSON file."""
     raw = path.read_text(encoding="utf-8-sig")
-    data: Any = json.loads(raw)
+    try:
+        data: Any = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in schema {path.name}, got {type(data).__name__}")
 

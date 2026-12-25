@@ -73,14 +73,15 @@ def run_offline_scan(
         for tool in schema.tools:
             raw_findings.extend(check_tool_heuristics(tool, other_tool_names))
 
+    skill_errors: list[TargetError] = []
     for skill in skills:
-        raw_findings.extend(check_skill(skill))
+        raw_findings.extend(check_skill(skill, errors=skill_errors))
 
     redacted_findings = tuple(
         sorted((redact_finding(finding) for finding in raw_findings), key=_finding_sort_key)
     )
     redacted_errors = tuple(
-        replace(err, message=redact_text(err.message)) for err in errors
+        replace(err, message=redact_text(err.message)) for err in (*errors, *skill_errors)
     )
     redacted_warnings = tuple(redact_text(warning) for warning in warnings)
 

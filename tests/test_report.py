@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from vetlock.models import CoverageStats, Finding, Severity, TargetError
@@ -141,8 +142,32 @@ def test_sarif_210_structure_and_forward_slash_uris() -> None:
     crit_uri = by_rule_msg["crit msg"]["locations"][0]["physicalLocation"]["artifactLocation"][
         "uri"
     ]
-    assert crit_uri == win_path.as_posix().replace("\\", "/")
+    assert crit_uri == "file:///C:/Users/dev/.cursor/mcp.json"
     assert "locations" not in by_rule_msg["med msg"]
+
+    spaced_win_path = Path(r"C:\Users\dev\my project\mcp.json")
+    spaced_rel_path = Path("schemas/my tools.json")
+    spaced_report = ScanReport(
+        findings=(
+            Finding("VL001", Severity.HIGH, "cursor:a", "win spaced", "ghp_…", None,
+                    spaced_win_path),
+            Finding("VL106", Severity.LOW, "cursor:b", "rel spaced", "long", "t",
+                    spaced_rel_path),
+        ),
+        errors=(),
+        warnings=(),
+        coverage=CoverageStats(configs_scanned=1, schemas_scanned=1),
+    )
+    spaced_sarif = json.loads(render_sarif(spaced_report))
+    spaced_by_msg = {r["message"]["text"]: r for r in spaced_sarif["runs"][0]["results"]}
+    win_spaced_uri = spaced_by_msg["win spaced"]["locations"][0]["physicalLocation"][
+        "artifactLocation"
+    ]["uri"]
+    rel_spaced_uri = spaced_by_msg["rel spaced"]["locations"][0]["physicalLocation"][
+        "artifactLocation"
+    ]["uri"]
+    assert win_spaced_uri == "file:///C:/Users/dev/my%20project/mcp.json"
+    assert rel_spaced_uri == "schemas/my%20tools.json"
 
     failing_report = ScanReport(
         findings=(),
@@ -311,3 +336,88 @@ def test_text_render_clean_and_dirty_smoke() -> None:
     assert "\\u200b" in dirty_out
     assert "\U0001f600" not in dirty_out
     dirty_out.encode("cp1252")
+
+
+def test_text_render_incomplete_scan_without_findings() -> None:
+    console, buf = _make_console()
+    report = ScanReport(
+        findings=(),
+        errors=(TargetError("config", Path("broken.json"), "bad json"),),
+        warnings=(),
+        coverage=CoverageStats(configs_scanned=0, configs_failed=1),
+    )
+    render_text(report, console)
+    out = buf.getvalue()
+
+    assert "No issues found." not in out
+    assert "No findings reported (scan incomplete due to errors)." in out
+    assert "Errors:" in out
+    assert "bad json" in out
+
+
+def test_redaction_covers_metadata_fields_and_paths_in_all_renderers() -> None:
+    tail_key = "aA1bB2cC3dD4eE5fF6gG7hH8iI9jJ0kK1lL2"
+    tail_tool = "mM3nN4oO5pP6qQ7rR8sS9tT0uU1vV2wW3xX4"
+    tail_src = "yY5zZ6aA7bB8cC9dD0eE1fF2gG3hH4iI5jJ6"
+    tail_err_path = "kK7lL8mM9nN0oO1pP2qQ3rR4sS5tT6uU7vV8"
+
+    tok_key = f"ghp_{tail_key}"
+    tok_tool = f"ghp_{tail_tool}"
+    tok_src = f"ghp_{tail_src}"
+    tok_err_path = f"ghp_{tail_err_path}"
+
+    report = ScanReport(
+        findings=(
+            Finding(
+                rule_id="VL001",
+                severity=Severity.HIGH,
+                target_key=f"cursor:{tok_key}",
+                message="metadata test",
+                evidence="redacted",
+                tool=f"tool_{tok_tool}",
+                source=Path(f"configs/{tok_src}/mcp.json"),
+            ),
+        ),
+        errors=(
+            TargetError(
+                target_kind="config",
+                path=Path(f"broken/{tok_err_path}/mcp.json"),
+                message="parse error",
+            ),
+        ),
+        warnings=(),
+        coverage=CoverageStats(configs_scanned=1, configs_failed=1),
+    )
+
+    console, buf = _make_console()
+    render_text(report, console)
+    text_out = buf.getvalue()
+    json_out = render_json(report)
+    sarif_out = render_sarif(report)
+
+    for name, output in (("text", text_out), ("json", json_out), ("sarif", sarif_out)):
+        for secret in (
+            tok_key,
+            tok_tool,
+            tok_src,
+            tok_err_path,
+            tail_key,
+            tail_tool,
+            tail_src,
+            tail_err_path,
+        ):
+            assert secret not in output, f"Raw metadata token leaked in {name} output"
+        assert "ghp_…" in output, f"Expected redacted marker in {name} output"
+
+
+def test_to_sarif_uri_handles_windows_drive_path_when_not_native_absolute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.report import _to_sarif_uri
+
+    # Simulate POSIX CI where Path(r"C:\...") reports is_absolute() == False.
+    monkeypatch.setattr(Path, "is_absolute", lambda self: False)
+    assert (
+        _to_sarif_uri(Path(r"C:\Users\dev\my project\mcp.json"))
+        == "file:///C:/Users/dev/my%20project/mcp.json"
+    )

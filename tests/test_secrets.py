@@ -183,3 +183,50 @@ def test_anthropic_and_bearer_patterns_do_not_double_report() -> None:
     assert len(findings) == 2
     assert all(f.rule_id == "VL001" for f in findings)
     assert [f.evidence for f in findings] == ["sk-a…", "sk-a…"]
+
+
+def test_pat_word_boundary_avoids_everyday_env_key_false_positives() -> None:
+    cfg = _make_cfg(
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "FILEPATH": "/workspace/data/example.txt",
+            "DB_PATH": "/var/lib/app/database.sqlite",
+            "EXCLUDE_PATTERN": "node_modules,dist,build,.venv",
+            "DISPATCH": "https://dispatch.example.com/hook",
+            "PAT": "p" * 16,
+            "GITHUB_PAT": "g" * 16,
+            "GH_PAT": "h" * 16,
+            "my-pat": "m" * 16,
+            "MY_PAT1": "n" * 16,
+        }
+    )
+
+    findings = check_config_secrets(cfg)
+
+    assert len(findings) == 5
+    assert all(f.rule_id == "VL002" for f in findings)
+    assert all(f.severity == Severity.MEDIUM for f in findings)
+    assert {f.evidence for f in findings} == {
+        "PAT=pppp…",
+        "GITHUB_PAT=gggg…",
+        "GH_PAT=hhhh…",
+        "my-pat=mmmm…",
+        "MY_PAT1=nnnn…",
+    }
+
+
+def test_url_password_secret_references_do_not_trigger_vl001() -> None:
+    from vetlock.redaction import redact_text
+
+    urls = (
+        "https://user:${DB_PASS}@mcp.example.com/sse",
+        "postgres://user:${DB_PASS}@localhost/db",
+        "postgres://user:$DB_PASS@localhost/db",
+        "postgres://user:%DB_PASS%@localhost/db",
+        "postgres://user:env:DB_PASS@localhost/db",
+    )
+    for url in urls:
+        cfg = _make_cfg(url=url)
+        assert check_config_secrets(cfg) == [], f"Unexpected finding for {url!r}"
+        # Redaction stays broad even for URLs carrying reference syntax.
+        assert "DB_PASS" not in redact_text(url)
