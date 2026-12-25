@@ -252,6 +252,72 @@ def test_malformed_entry_redacts_token_in_error_message(tmp_path: Path) -> None:
     assert "ghp_…" in errors[0].message
 
 
+def test_invalid_utf8_config_records_target_error_and_continues(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+
+    bad_utf8 = cwd / ".cursor" / "mcp.json"
+    bad_utf8.parent.mkdir(parents=True)
+    bad_utf8.write_bytes(b"\xff\xfe")
+    _write_json(
+        cwd / ".gemini" / "settings.json",
+        {"mcpServers": {"valid": {"command": "npx", "args": ["ok"]}}},
+    )
+
+    configs, errors = discover_mcp_configs(home=home, cwd=cwd)
+
+    assert len(configs) == 1
+    assert configs[0].key == "gemini-cli:valid"
+    assert len(errors) == 1
+    assert errors[0].target_kind == "config"
+    assert errors[0].path == bad_utf8
+
+
+@pytest.mark.parametrize("failing_method", ["resolve", "exists"])
+def test_unreadable_config_path_records_target_error_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_method: str,
+) -> None:
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+    raw_token = "ghp_" + "Q1wE2rT3yU4iO5pA6sD7fG8hJ9kL0zX1cV2b"
+
+    blocked_cursor = cwd / ".cursor" / "mcp.json"
+    _write_json(
+        cwd / ".gemini" / "settings.json",
+        {"mcpServers": {"valid": {"command": "npx", "args": ["ok"]}}},
+    )
+
+    real_resolve = Path.resolve
+    real_exists = Path.exists
+
+    def _guarded_resolve(self: Path, strict: bool = False) -> Path:
+        if self == blocked_cursor:
+            raise PermissionError(f"Permission denied accessing {raw_token}")
+        return real_resolve(self, strict=strict)
+
+    def _guarded_exists(self: Path, *, follow_symlinks: bool = True) -> bool:
+        if self == blocked_cursor:
+            raise PermissionError(f"Permission denied accessing {raw_token}")
+        return real_exists(self, follow_symlinks=follow_symlinks)
+
+    if failing_method == "resolve":
+        monkeypatch.setattr(Path, "resolve", _guarded_resolve)
+    else:
+        monkeypatch.setattr(Path, "exists", _guarded_exists)
+
+    configs, errors = discover_mcp_configs(home=home, cwd=cwd)
+
+    assert len(configs) == 1
+    assert configs[0].key == "gemini-cli:valid"
+    assert len(errors) == 1
+    assert errors[0].target_kind == "config"
+    assert errors[0].path == blocked_cursor
+    assert raw_token not in errors[0].message
+    assert "ghp_…" in errors[0].message
+
+
 def test_deduplicates_paths_when_home_equals_cwd(tmp_path: Path) -> None:
     _write_json(
         tmp_path / ".cursor" / "mcp.json",
@@ -385,6 +451,53 @@ def test_load_schema_file_rejects_invalid_structures(tmp_path: Path) -> None:
         _write_json(bad_path, payload)
         with pytest.raises(ValueError):
             load_schema_file(bad_path)
+
+
+def test_invalid_utf8_and_unreadable_schema_paths_continue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_token = "ghp_" + "M1nB2vC3xZ4lK5jH6gF7dS8aP9oI0uY1tR2e"
+    schemas_dir = tmp_path / "schemas"
+    _write_json(
+        schemas_dir / "valid.json",
+        {
+            "server": "valid-srv",
+            "tools": [{"name": "ok", "description": "ok", "inputSchema": {"type": "object"}}],
+        },
+    )
+    bad_utf8 = schemas_dir / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    blocked_child = schemas_dir / "blocked_child.json"
+    blocked_child.write_text("{}", encoding="utf-8")
+    blocked_entry = tmp_path / "blocked_dir"
+
+    real_exists = Path.exists
+    real_is_file = Path.is_file
+
+    def _guarded_exists(self: Path, *, follow_symlinks: bool = True) -> bool:
+        if self == blocked_entry:
+            raise PermissionError(f"Permission denied accessing {raw_token}")
+        return real_exists(self, follow_symlinks=follow_symlinks)
+
+    def _guarded_is_file(self: Path, *, follow_symlinks: bool = True) -> bool:
+        if self == blocked_child:
+            raise PermissionError(f"Permission denied accessing {raw_token}")
+        return real_is_file(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "exists", _guarded_exists)
+    monkeypatch.setattr(Path, "is_file", _guarded_is_file)
+
+    snapshots, errors = discover_schema_paths([blocked_entry, schemas_dir])
+
+    assert [s.server for s in snapshots] == ["valid-srv"]
+    assert {err.path for err in errors} == {blocked_entry, blocked_child, bad_utf8}
+    assert all(err.target_kind == "schema" for err in errors)
+    for err in errors:
+        assert raw_token not in err.message
+    by_path = {err.path: err for err in errors}
+    assert "ghp_…" in by_path[blocked_entry].message
+    assert "ghp_…" in by_path[blocked_child].message
 
 
 def test_empty_home_returns_empty(tmp_path: Path) -> None:

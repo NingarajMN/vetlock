@@ -288,13 +288,13 @@ def discover_mcp_configs(
     seen: set[Path] = set()
 
     for client, path in _candidate_config_paths(home=home, cwd=cwd, appdata=appdata):
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if not path.exists():
-            continue
         try:
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if not path.exists():
+                continue
             configs.extend(load_config_file(path, client=client))
         except (OSError, ValueError) as exc:
             errors.append(
@@ -360,24 +360,42 @@ def discover_schema_paths(paths: Sequence[Path]) -> tuple[list[SchemaSnapshot], 
     errors: list[TargetError] = []
 
     for entry in paths:
-        if not entry.exists():
-            resolved = entry.resolve()
-            if resolved not in missing_seen:
-                missing_seen.add(resolved)
-                errors.append(
-                    TargetError(
-                        target_kind="schema",
-                        path=entry,
-                        message=redact_text(f"Schema path does not exist: {entry}"),
+        try:
+            if not entry.exists():
+                resolved = entry.resolve()
+                if resolved not in missing_seen:
+                    missing_seen.add(resolved)
+                    errors.append(
+                        TargetError(
+                            target_kind="schema",
+                            path=entry,
+                            message=redact_text(f"Schema path does not exist: {entry}"),
+                        )
                     )
+                continue
+            if entry.is_dir():
+                for child in sorted(entry.glob("*.json")):
+                    try:
+                        if child.is_file():
+                            candidate_files.setdefault(child.resolve(), child)
+                    except (OSError, ValueError) as exc:
+                        errors.append(
+                            TargetError(
+                                target_kind="schema",
+                                path=child,
+                                message=redact_text(str(exc)),
+                            )
+                        )
+            else:
+                candidate_files.setdefault(entry.resolve(), entry)
+        except (OSError, ValueError) as exc:
+            errors.append(
+                TargetError(
+                    target_kind="schema",
+                    path=entry,
+                    message=redact_text(str(exc)),
                 )
-            continue
-        if entry.is_dir():
-            for child in sorted(entry.glob("*.json")):
-                if child.is_file():
-                    candidate_files.setdefault(child.resolve(), child)
-        else:
-            candidate_files.setdefault(entry.resolve(), entry)
+            )
 
     snapshots: list[SchemaSnapshot] = []
     for resolved_key in sorted(candidate_files):
