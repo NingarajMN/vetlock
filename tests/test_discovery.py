@@ -504,3 +504,40 @@ def test_empty_home_returns_empty(tmp_path: Path) -> None:
     configs, errors = discover_mcp_configs(home=tmp_path / "home", cwd=tmp_path / "cwd")
     assert configs == []
     assert errors == []
+
+
+def test_load_config_file_custom_supports_mcp_servers_servers_and_projects(
+    tmp_path: Path,
+) -> None:
+    vscode_export = tmp_path / "exported-vscode.json"
+    _write_json(
+        vscode_export,
+        {"servers": {"vsc-srv": {"command": "node", "args": ["srv.js"]}}},
+    )
+    vscode_cfgs = load_config_file(vscode_export, client="custom")
+    assert [c.key for c in vscode_cfgs] == ["custom:vsc-srv"]
+
+    claude_export = tmp_path / "exported-claude.json"
+    _write_json(
+        claude_export,
+        {
+            "mcpServers": {"top": {"command": "npx", "args": ["a"]}},
+            "projects": {
+                "/work/repo": {
+                    "mcpServers": {"proj": {"command": "npx", "args": ["b"]}},
+                }
+            },
+        },
+    )
+    claude_cfgs = load_config_file(claude_export, client="custom")
+    assert {c.key for c in claude_cfgs} == {"custom:top", "custom:proj"}
+
+    bad_servers = tmp_path / "bad-custom-servers.json"
+    _write_json(bad_servers, {"servers": "not-a-dict"})
+    with pytest.raises(ValueError):
+        load_config_file(bad_servers, client="custom")
+
+    bad_projects = tmp_path / "bad-custom-projects.json"
+    _write_json(bad_projects, {"projects": ["not-a-dict"]})
+    with pytest.raises(ValueError):
+        load_config_file(bad_projects, client="custom")

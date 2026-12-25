@@ -51,13 +51,34 @@ def main(
     """VetLock CLI entrypoint."""
 
 
+def _infer_client(path: Path) -> str:
+    """Infer the MCP client name from standard config filenames and parent directories."""
+    name = path.name.lower()
+    parent = path.parent.name.lower()
+    if name == "mcp.json":
+        if parent == ".vscode":
+            return "vscode"
+        if parent == ".cursor":
+            return "cursor"
+        return "custom"
+    if name in (".claude.json", ".mcp.json"):
+        return "claude-code"
+    if name == "claude_desktop_config.json":
+        return "claude-desktop"
+    if name == "mcp_config.json":
+        return "windsurf"
+    if name == "settings.json" and parent == ".gemini":
+        return "gemini-cli"
+    return "custom"
+
+
 def _load_explicit_configs(paths: list[Path]) -> tuple[list[ServerConfig], list[TargetError]]:
     """Load explicitly provided MCP config files without executing any server commands."""
     configs: list[ServerConfig] = []
     errors: list[TargetError] = []
     for cfg_path in paths:
         try:
-            configs.extend(load_config_file(cfg_path, client="custom"))
+            configs.extend(load_config_file(cfg_path, client=_infer_client(cfg_path)))
         except (OSError, ValueError) as exc:
             errors.append(
                 TargetError(

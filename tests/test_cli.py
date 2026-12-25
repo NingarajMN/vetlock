@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from vetlock.cli import app
+from vetlock.cli import _infer_client, app
 
 
 def _write_json(path: Path, data: object) -> Path:
@@ -340,3 +340,74 @@ def test_scan_text_output_without_ci_exits_0(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "VL002" in result.stdout
     assert "Coverage:" in result.stdout
+
+
+def test_scan_explicit_vscode_claude_and_renamed_configs(tmp_path: Path) -> None:
+    secret_val = "plainplaceholdersecretvalue123"
+    runner = CliRunner()
+
+    vscode_cfg = _write_json(
+        tmp_path / ".vscode" / "mcp.json",
+        {"servers": {"vsc-srv": {"command": "node", "env": {"API_TOKEN": secret_val}}}},
+    )
+    res_vscode = runner.invoke(app, ["scan", "--config", str(vscode_cfg), "--ci", "--json"])
+    assert res_vscode.exit_code == 1
+    vscode_payload = json.loads(res_vscode.stdout)
+    assert vscode_payload["coverage"]["configs_scanned"] == 1
+    assert any(
+        f["rule_id"] == "VL002" and f["target_key"] == "vscode:vsc-srv"
+        for f in vscode_payload["findings"]
+    )
+
+    claude_cfg = _write_json(
+        tmp_path / ".claude.json",
+        {
+            "projects": {
+                "/repo/app": {
+                    "mcpServers": {
+                        "proj-srv": {"command": "npx", "env": {"API_TOKEN": secret_val}}
+                    }
+                }
+            }
+        },
+    )
+    res_claude = runner.invoke(app, ["scan", "--config", str(claude_cfg), "--ci", "--json"])
+    assert res_claude.exit_code == 1
+    claude_payload = json.loads(res_claude.stdout)
+    assert claude_payload["coverage"]["configs_scanned"] == 1
+    assert any(
+        f["rule_id"] == "VL002" and f["target_key"] == "claude-code:proj-srv"
+        for f in claude_payload["findings"]
+    )
+
+    renamed_vscode = _write_json(
+        tmp_path / "exported-vscode.json",
+        {"servers": {"ext-srv": {"command": "node", "env": {"API_TOKEN": secret_val}}}},
+    )
+    res_renamed = runner.invoke(app, ["scan", "--config", str(renamed_vscode), "--ci", "--json"])
+    assert res_renamed.exit_code == 1
+    renamed_payload = json.loads(res_renamed.stdout)
+    assert renamed_payload["coverage"]["configs_scanned"] == 1
+    assert any(
+        f["rule_id"] == "VL002" and f["target_key"] == "custom:ext-srv"
+        for f in renamed_payload["findings"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_client"),
+    [
+        (".vscode/mcp.json", "vscode"),
+        (".cursor/mcp.json", "cursor"),
+        ("home/.claude.json", "claude-code"),
+        ("proj/.mcp.json", "claude-code"),
+        ("Claude/claude_desktop_config.json", "claude-desktop"),
+        ("windsurf/mcp_config.json", "windsurf"),
+        (".gemini/settings.json", "gemini-cli"),
+        ("custom/settings.json", "custom"),
+        ("custom/mcp.json", "custom"),
+        ("tmp/exported-vscode.json", "custom"),
+    ],
+)
+def test_infer_client_standard_paths(rel_path: str, expected_client: str) -> None:
+    assert _infer_client(Path(rel_path)) == expected_client

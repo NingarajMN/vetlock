@@ -226,7 +226,10 @@ def load_config_file(path: Path, client: str) -> list[ServerConfig]:
     if server_key in data:
         configs.extend(_parse_server_mapping(client, data[server_key], path, server_key))
 
-    if client == "claude-code" and "projects" in data:
+    if client == "custom" and "servers" in data:
+        configs.extend(_parse_server_mapping(client, data["servers"], path, "servers"))
+
+    if client in ("claude-code", "custom") and "projects" in data:
         projects = data["projects"]
         if not isinstance(projects, dict):
             raise ValueError(f"Expected 'projects' to be a JSON object in {path.name}")
