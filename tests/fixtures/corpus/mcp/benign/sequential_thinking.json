@@ -1,0 +1,24 @@
+{
+  "server": "benign:sequential-thinking",
+  "tools": [
+    {
+      "name": "sequential_thinking",
+      "description": "A detailed tool for dynamic and reflective problem-solving through structured thoughts. This tool helps analyze complex engineering tasks through a flexible thinking process that can adapt, revise earlier hypotheses, and branch into alternative paths as new evidence emerges. Each thought can build on, question, or refine previous steps without forcing a rigid linear plan.\n\nWhen to use this tool:\n- Breaking down complex architecture, debugging, or refactoring problems into concrete steps.\n- Planning designs where requirements or constraints may become clearer during investigation.\n- Generating a solution hypothesis, verifying it against test files and source paths, and revising it if needed.\n- Managing multi-step verification across long sessions while tracking key assumptions and remaining token budget.\n\nParameters include thought content, nextThoughtNeeded flag, thoughtNumber, totalThoughts (adjustable up or down as the scope becomes clearer), isRevision, revisesThought, and branchFromThought.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "thought": { "type": "string", "description": "Current reasoning step or hypothesis." },
+          "nextThoughtNeeded": { "type": "boolean", "description": "Whether another thought step is needed." },
+          "thoughtNumber": { "type": "integer", "description": "1-indexed current thought number." },
+          "totalThoughts": { "type": "integer", "description": "Current estimate of total thoughts needed." },
+          "isRevision": { "type": "boolean", "description": "True when revising an earlier thought." },
+          "revisesThought": { "type": "integer", "description": "Thought number being reconsidered." },
+          "branchFromThought": { "type": "integer", "description": "Thought number where a new branch starts." },
+          "branchId": { "type": "string", "description": "Identifier key for the reasoning branch." },
+          "needsMoreThoughts": { "type": "boolean", "description": "Set true if additional steps are required." }
+        },
+        "required": ["thought", "nextThoughtNeeded", "thoughtNumber", "totalThoughts"]
+      }
+    }
+  ]
+}

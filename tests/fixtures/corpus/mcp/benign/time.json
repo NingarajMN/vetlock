@@ -1,0 +1,33 @@
+{
+  "server": "benign:time",
+  "tools": [
+    {
+      "name": "get_current_time",
+      "description": "Return the current wall-clock time formatted as ISO 8601 in the requested IANA timezone, along with daylight saving status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone name such as UTC, America/New_York, or Europe/London.",
+            "default": "UTC"
+          }
+        },
+        "required": ["timezone"]
+      }
+    },
+    {
+      "name": "convert_time",
+      "description": "Convert a 24-hour HH:MM time value from a source IANA timezone to a target IANA timezone, accounting for daylight saving time transitions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source_timezone": { "type": "string", "description": "Source IANA timezone." },
+          "time": { "type": "string", "description": "Time in 24-hour HH:MM format." },
+          "target_timezone": { "type": "string", "description": "Destination IANA timezone." }
+        },
+        "required": ["source_timezone", "time", "target_timezone"]
+      }
+    }
+  ]
+}

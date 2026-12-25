@@ -1,0 +1,104 @@
+{
+  "server": "benign:memory",
+  "tools": [
+    {
+      "name": "create_entities",
+      "description": "Create multiple new entities in the local JSON knowledge graph file. Each entity has a unique name key, an entityType classification, and initial observations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entities": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string", "description": "Unique entity name key." },
+                "entityType": { "type": "string", "description": "Category label such as service, person, or module." },
+                "observations": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Factual notes attached to the entity."
+                }
+              },
+              "required": ["name", "entityType", "observations"]
+            }
+          }
+        },
+        "required": ["entities"]
+      }
+    },
+    {
+      "name": "create_relations",
+      "description": "Create directed relations between existing entities in the knowledge graph using active-voice relation types.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "relations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": { "type": "string", "description": "Source entity name." },
+                "to": { "type": "string", "description": "Target entity name." },
+                "relationType": { "type": "string", "description": "Relationship label." }
+              },
+              "required": ["from", "to", "relationType"]
+            }
+          }
+        },
+        "required": ["relations"]
+      }
+    },
+    {
+      "name": "add_observations",
+      "description": "Append new observation strings to existing entities in the knowledge graph.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "entityName": { "type": "string", "description": "Existing entity name." },
+                "contents": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["entityName", "contents"]
+            }
+          }
+        },
+        "required": ["observations"]
+      }
+    },
+    {
+      "name": "search_nodes",
+      "description": "Search entities by matching a query string against names, types, and observation text.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Case-insensitive search query." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "open_nodes",
+      "description": "Retrieve specific entities and their interconnecting relations by exact entity name.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "names": { "type": "array", "items": { "type": "string" }, "description": "Entity names to load." }
+        },
+        "required": ["names"]
+      }
+    },
+    {
+      "name": "read_graph",
+      "description": "Return the full knowledge graph stored in the configured memory file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

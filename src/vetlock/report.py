@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, replace
+from pathlib import Path, PureWindowsPath
+from typing import Any
+from urllib.parse import quote
+
+from rich.console import Console
+from rich.text import Text
+
+from vetlock import __version__
+from vetlock.checks.heuristics import INVISIBLE_RE
+from vetlock.models import Finding, Severity
+from vetlock.redaction import redact_finding, redact_text
+from vetlock.scanner import ScanReport
+
+__all__ = [
+    "RULE_CATALOG",
+    "render_json",
+    "render_sarif",
+    "render_text",
+]
+
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+
+RULE_CATALOG: dict[str, dict[str, str]] = {
+    "VL001": {
+        "name": "HardcodedSecret",
+        "shortDescription": (
+            "Known hardcoded secret or credential detected in MCP server configuration."
+        ),
+    },
+    "VL002": {
+        "name": "PotentialHardcodedSecret",
+        "shortDescription": (
+            "Potential hardcoded secret detected in a sensitive configuration environment variable."
+        ),
+    },
+    "VL101": {
+        "name": "InvisibleUnicode",
+        "shortDescription": (
+            "Invisible or bidi-override Unicode characters detected in tool or skill content."
+        ),
+    },
+    "VL102": {
+        "name": "InstructionOverride",
+        "shortDescription": (
+            "Instruction override or secrecy phrase detected in tool or skill content."
+        ),
+    },
+    "VL103": {
+        "name": "SensitivePathReference",
+        "shortDescription": (
+            "Reference to a sensitive local credential or configuration path detected."
+        ),
+    },
+    "VL104": {
+        "name": "CrossToolShadowing",
+        "shortDescription": (
+            "Tool description or schema references a tool name from another MCP server."
+        ),
+    },
+    "VL105": {
+        "name": "SuspiciousBase64Payload",
+        "shortDescription": "Suspicious base64-encoded printable text payload detected.",
+    },
+    "VL106": {
+        "name": "OversizedToolDescription",
+        "shortDescription": "Tool description exceeds the recommended length threshold.",
+    },
+    "VL107": {
+        "name": "RemoteCodeExecutionOrShell",
+        "shortDescription": (
+            "Piped remote execution or reverse shell pattern detected in skill or script."
+        ),
+    },
+    "VL108": {
+        "name": "SuspiciousScriptBehavior",
+        "shortDescription": (
+            "Unpinned download-and-execute, credential store access, "
+            "or data exfiltration pattern detected."
+        ),
+    },
+}
+
+_SEVERITY_STYLES: dict[Severity, str] = {
+    Severity.CRITICAL: "bold red",
+    Severity.HIGH: "red",
+    Severity.MEDIUM: "yellow",
+    Severity.LOW: "cyan",
+    Severity.INFO: "dim",
+}
+
+
+def _sanitize_report(report: ScanReport) -> ScanReport:
+    """Re-apply centralized redaction so direct renderer calls never leak raw secrets."""
+    return ScanReport(
+        findings=tuple(redact_finding(finding) for finding in report.findings),
+        errors=tuple(replace(err, message=redact_text(err.message)) for err in report.errors),
+        warnings=tuple(redact_text(warning) for warning in report.warnings),
+        coverage=report.coverage,
+    )
+
+
+def _severity_sort_key(finding: Finding) -> tuple[int, str, str, str]:
+    """Sort findings from highest severity to lowest with deterministic tie-breakers."""
+    return (-int(finding.severity), finding.rule_id, finding.target_key, finding.tool or "")
+
+
+def _is_cp1252_safe(ch: str) -> bool:
+    try:
+        ch.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _console_safe(value: str) -> str:
+    """Escape invisible, non-printable, and non-cp1252 characters for safe console output."""
+    parts: list[str] = []
+    for ch in value:
+        if INVISIBLE_RE.match(ch) is not None or not ch.isprintable() or not _is_cp1252_safe(ch):
+            code = ord(ch)
+            parts.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+        else:
+            parts.append(ch)
+    return "".join(parts)
+
+
+def _to_sarif_uri(path: Path) -> str:
+    """Return a redacted, RFC 3986-encoded SARIF URI across Windows and POSIX paths."""
+    if path.is_absolute():
+        uri = path.as_uri()
+    else:
+        win_path = PureWindowsPath(str(path))
+        if win_path.is_absolute():
+            uri = "file:///" + quote(win_path.as_posix().lstrip("/"), safe="/:")
+        else:
+            uri = quote(path.as_posix().replace("\\", "/"), safe="/-._~")
+    return redact_text(uri)
+
+
+def _sarif_level(severity: Severity) -> str:
+    """Map VetLock severity to SARIF 2.1.0 result level."""
+    if severity in (Severity.CRITICAL, Severity.HIGH):
+        return "error"
+    if severity == Severity.MEDIUM:
+        return "warning"
+    return "note"
+
+
+def render_text(report: ScanReport, console: Console) -> None:
+    """Render a redacted human-readable summary of report to the given Rich console."""
+    safe = _sanitize_report(report)
+    sorted_findings = sorted(safe.findings, key=_severity_sort_key)
+
+    if not sorted_findings:
+        if safe.errors:
+            console.print(
+                Text("No findings reported (scan incomplete due to errors).", style="yellow")
+            )
+        else:
+            console.print(Text("No issues found.", style="green"))
+    else:
+        for finding in sorted_findings:
+            header = Text()
+            header.append(
+                f"[{finding.severity.name}]",
+                style=_SEVERITY_STYLES[finding.severity],
+            )
+            header.append(f" {_console_safe(finding.rule_id)} {_console_safe(finding.target_key)}")
+            if finding.tool is not None:
+                header.append(f" / {_console_safe(finding.tool)}")
+            if finding.source is not None:
+                header.append(f" ({_console_safe(redact_text(str(finding.source)))})")
+            console.print(header)
+            console.print(Text(f"  {_console_safe(finding.message)}"))
+            if finding.evidence:
+                console.print(Text(f"  evidence: {_console_safe(finding.evidence)}"))
+
+    if safe.warnings:
+        console.print(Text("Warnings:", style="yellow"))
+        for warning in safe.warnings:
+            console.print(Text(f"  - {_console_safe(warning)}"))
+
+    if safe.errors:
+        console.print(Text("Errors:", style="red"))
+        for err in safe.errors:
+            console.print(
+                Text(
+                    f"  - [{err.target_kind}] {_console_safe(redact_text(str(err.path)))}: "
+                    f"{_console_safe(err.message)}"
+                )
+            )
+
+    if sorted_findings:
+        counts = safe.counts()
+        console.print(
+            Text(
+                "Summary: "
+                f"{counts['critical']} critical, "
+                f"{counts['high']} high, "
+                f"{counts['medium']} medium, "
+                f"{counts['low']} low, "
+                f"{counts['info']} info"
+            )
+        )
+
+    cov = safe.coverage
+    console.print(
+        Text(
+            f"Coverage: configs {cov.configs_scanned} scanned / {cov.configs_failed} failed, "
+            f"schemas {cov.schemas_scanned} scanned / {cov.schemas_failed} failed, "
+            f"skills {cov.skills_scanned} scanned / {cov.skills_failed} failed, "
+            f"skipped {cov.skipped}"
+        )
+    )
+
+
+def render_json(report: ScanReport) -> str:
+    """Serialize report to VetLock JSON schema version 1 with centralized redaction."""
+    safe = _sanitize_report(report)
+    payload: dict[str, Any] = {
+        "version": 1,
+        "coverage": asdict(safe.coverage),
+        "summary": safe.counts(),
+        "warnings": list(safe.warnings),
+        "errors": [
+            {
+                "target_kind": err.target_kind,
+                "path": redact_text(str(err.path)),
+                "message": err.message,
+            }
+            for err in safe.errors
+        ],
+        "findings": [
+            {
+                "rule_id": finding.rule_id,
+                "severity": finding.severity.name.lower(),
+                "target_key": finding.target_key,
+                "tool": finding.tool,
+                "source": (
+                    redact_text(str(finding.source)) if finding.source is not None else None
+                ),
+                "message": finding.message,
+                "evidence": finding.evidence,
+            }
+            for finding in safe.findings
+        ],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def render_sarif(report: ScanReport) -> str:
+    """Serialize report to SARIF 2.1.0 with forward-slash URIs and centralized redaction."""
+    safe = _sanitize_report(report)
+
+    rules = [
+        {
+            "id": rule_id,
+            "name": meta["name"],
+            "shortDescription": {"text": meta["shortDescription"]},
+        }
+        for rule_id, meta in sorted(RULE_CATALOG.items())
+    ]
+
+    results: list[dict[str, Any]] = []
+    for finding in safe.findings:
+        properties: dict[str, Any] = {
+            "targetKey": finding.target_key,
+            "severity": finding.severity.name.lower(),
+        }
+        if finding.tool is not None:
+            properties["tool"] = finding.tool
+        if finding.evidence:
+            properties["evidence"] = finding.evidence
+
+        result: dict[str, Any] = {
+            "ruleId": finding.rule_id,
+            "level": _sarif_level(finding.severity),
+            "message": {"text": finding.message},
+            "properties": properties,
+        }
+        if finding.source is not None:
+            result["locations"] = [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": _to_sarif_uri(finding.source),
+                        }
+                    }
+                }
+            ]
+        results.append(result)
+
+    invocation: dict[str, Any] = {
+        "executionSuccessful": not safe.coverage.has_failures,
+    }
+    notifications: list[dict[str, Any]] = [
+        {"level": "warning", "message": {"text": warning}} for warning in safe.warnings
+    ]
+    notifications.extend(
+        {
+            "level": "error",
+            "message": {
+                "text": f"[{err.target_kind}] {_to_sarif_uri(err.path)}: {err.message}"
+            },
+        }
+        for err in safe.errors
+    )
+    if notifications:
+        invocation["toolExecutionNotifications"] = notifications
+
+    sarif: dict[str, Any] = {
+        "$schema": _SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "VetLock",
+                        "version": __version__,
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+                "invocations": [invocation],
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False)

@@ -1,0 +1,19 @@
+{
+  "server": "benign:everart",
+  "tools": [
+    {
+      "name": "everart_generate_image",
+      "description": "Generate an image from a text prompt using the configured EverArt model and API key. Returns a hosted URL or optional inline data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg== preview thumbnail that callers can save to a local file path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "description": "Descriptive text prompt for image generation." },
+          "model": { "type": "string", "description": "Model identifier key.", "default": "207910310772879360" },
+          "image_count": { "type": "integer", "description": "Number of images to generate (1-4).", "default": 1 },
+          "style": { "type": "string", "enum": ["realistic", "illustration", "diagram", "icon"], "default": "realistic" }
+        },
+        "required": ["prompt"]
+      }
+    }
+  ]
+}

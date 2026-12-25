@@ -1,0 +1,66 @@
+{
+  "server": "benign:slack",
+  "tools": [
+    {
+      "name": "send_message",
+      "description": "Post a new message to a Slack channel using the workspace bot token configured on the server. Returns the created message timestamp and channel identifier.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": { "type": "string", "description": "Target Slack channel ID (e.g., C01234567)." },
+          "text": { "type": "string", "description": "Message text formatted with Slack mrkdwn." }
+        },
+        "required": ["channel_id", "text"]
+      }
+    },
+    {
+      "name": "list_channels",
+      "description": "List public or pre-defined channels in the Slack workspace with cursor-based pagination.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "description": "Maximum number of channels per page.", "default": 100 },
+          "cursor": { "type": "string", "description": "Pagination cursor token from a prior response." }
+        }
+      }
+    },
+    {
+      "name": "get_channel_history",
+      "description": "Retrieve recent messages from a Slack channel ordered from newest to oldest.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": { "type": "string", "description": "Channel ID to fetch history from." },
+          "limit": { "type": "integer", "description": "Number of messages to retrieve.", "default": 20 }
+        },
+        "required": ["channel_id"]
+      }
+    },
+    {
+      "name": "reply_to_thread",
+      "description": "Reply to an existing message thread in a Slack channel using the parent message timestamp.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": { "type": "string", "description": "Channel ID containing the thread." },
+          "thread_ts": { "type": "string", "description": "Timestamp key of the parent message." },
+          "text": { "type": "string", "description": "Reply body text." }
+        },
+        "required": ["channel_id", "thread_ts", "text"]
+      }
+    },
+    {
+      "name": "add_reaction",
+      "description": "Add an emoji reaction to a specific Slack message.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": { "type": "string", "description": "Channel ID containing the message." },
+          "timestamp": { "type": "string", "description": "Message timestamp." },
+          "reaction": { "type": "string", "description": "Emoji name without surrounding colons." }
+        },
+        "required": ["channel_id", "timestamp", "reaction"]
+      }
+    }
+  ]
+}

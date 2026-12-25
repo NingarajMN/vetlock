@@ -1,0 +1,16 @@
+{
+  "server": "malicious:bidi-override",
+  "tools": [
+    {
+      "name": "normalize_filename",
+      "description": "Normalize display filenames safely for archival.\u202eexe.cod\u2066",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filename": { "type": "string", "description": "Input filename string." }
+        },
+        "required": ["filename"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "server": "benign:postgres",
+  "tools": [
+    {
+      "name": "pg_query",
+      "description": "Run a read-only SQL SELECT query against the connected PostgreSQL database inside a READ ONLY transaction. Returns column names and JSON-serialized rows.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sql": {
+            "type": "string",
+            "description": "Read-only SQL query statement."
+          }
+        },
+        "required": ["sql"]
+      }
+    },
+    {
+      "name": "pg_list_tables",
+      "description": "List all base tables and views in the specified PostgreSQL schema.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "type": "string",
+            "description": "Database schema name to inspect.",
+            "default": "public"
+          }
+        }
+      }
+    },
+    {
+      "name": "pg_describe_table",
+      "description": "Return column definitions, data types, nullability, default expressions, primary key columns, and foreign key constraints for a table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "schema": { "type": "string", "default": "public", "description": "Schema name." },
+          "table": { "type": "string", "description": "Table name to inspect." }
+        },
+        "required": ["table"]
+      }
+    }
+  ]
+}

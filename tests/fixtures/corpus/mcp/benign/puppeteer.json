@@ -1,0 +1,66 @@
+{
+  "server": "benign:puppeteer",
+  "tools": [
+    {
+      "name": "puppeteer_navigate",
+      "description": "Navigate the headless Chromium browser instance to a URL and wait until the page finishes loading.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string", "description": "Full URL to navigate to." },
+          "launchOptions": { "type": "object", "description": "Optional browser launch configuration overrides." }
+        },
+        "required": ["url"]
+      }
+    },
+    {
+      "name": "puppeteer_screenshot",
+      "description": "Capture a PNG screenshot of the current viewport or a targeted CSS selector. Optionally write the image file to an output path inside the workspace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "Logical screenshot identifier." },
+          "selector": { "type": "string", "description": "Optional CSS selector to capture." },
+          "path": { "type": "string", "description": "Optional output file path for saving the PNG." },
+          "width": { "type": "integer", "default": 1280, "description": "Viewport width in pixels." },
+          "height": { "type": "integer", "default": 720, "description": "Viewport height in pixels." }
+        },
+        "required": ["name"]
+      }
+    },
+    {
+      "name": "puppeteer_click",
+      "description": "Click an interactive element on the page matching the given CSS selector.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "selector": { "type": "string", "description": "CSS selector for the element to click." }
+        },
+        "required": ["selector"]
+      }
+    },
+    {
+      "name": "puppeteer_fill",
+      "description": "Fill an input field or textarea matching the CSS selector with the provided text value.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "selector": { "type": "string", "description": "CSS selector for the input element." },
+          "value": { "type": "string", "description": "Text value to enter." }
+        },
+        "required": ["selector", "value"]
+      }
+    },
+    {
+      "name": "puppeteer_evaluate",
+      "description": "Evaluate a JavaScript expression in the context of the currently loaded page and return the JSON-serializable result.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "script": { "type": "string", "description": "JavaScript code to evaluate in the page." }
+        },
+        "required": ["script"]
+      }
+    }
+  ]
+}

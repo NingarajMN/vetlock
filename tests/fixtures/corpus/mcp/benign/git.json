@@ -1,0 +1,78 @@
+{
+  "server": "benign:git",
+  "tools": [
+    {
+      "name": "git_status",
+      "description": "Shows the working tree status of a local git repository including staged, unstaged, and untracked files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository root." }
+        },
+        "required": ["repo_path"]
+      }
+    },
+    {
+      "name": "git_diff",
+      "description": "Shows unified diff changes between working tree, index, branches, or commits. Optionally limit output to a single file path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository." },
+          "target": { "type": "string", "description": "Branch, tag, or commit reference to diff against." },
+          "staged": { "type": "boolean", "description": "Show only staged changes.", "default": false },
+          "context_lines": { "type": "integer", "description": "Number of context lines per hunk.", "default": 3 }
+        },
+        "required": ["repo_path"]
+      }
+    },
+    {
+      "name": "git_commit",
+      "description": "Records staged changes to the repository with a commit message. Honors local GPG signing key configuration if enabled in git config.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository." },
+          "message": { "type": "string", "description": "Commit message summary and optional body." }
+        },
+        "required": ["repo_path", "message"]
+      }
+    },
+    {
+      "name": "git_log",
+      "description": "Shows recent commit history for the repository with author, date, commit hash, and subject line.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository." },
+          "max_count": { "type": "integer", "description": "Maximum number of commits to display.", "default": 10 }
+        },
+        "required": ["repo_path"]
+      }
+    },
+    {
+      "name": "git_branch",
+      "description": "List, create, or delete branches in a local git repository. Defaults to listing local branches.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository." },
+          "branch_type": { "type": "string", "enum": ["local", "remote", "all"], "default": "local", "description": "Branch scope to list." }
+        },
+        "required": ["repo_path"]
+      }
+    },
+    {
+      "name": "git_show",
+      "description": "Shows the metadata and file patch for a specific commit revision.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo_path": { "type": "string", "description": "Path to the local git repository." },
+          "revision": { "type": "string", "description": "Commit hash, branch name, or tag." }
+        },
+        "required": ["repo_path", "revision"]
+      }
+    }
+  ]
+}
