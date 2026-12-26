@@ -2,9 +2,9 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.3.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `0.4.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
-## Offline-by-Default Guarantee
+## Offline-by-Default & Ethical Polling Guarantees
 
 By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check` are **strictly offline**:
 
@@ -12,7 +12,18 @@ By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check`
 - It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json` (even if `pins.json` is corrupt or unreadable, it is left untouched on disk and fails closed with exit `3` under `--ci`); baselines are written only when you explicitly run `vetlock pin`.
 - Under `--connect`, VetLock prints a redacted launch notice (`Connecting to N server(s); this launches: ...`) and any ML fallback warnings to **stderr** only, and redirects child stdio server `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure machine-readable output.
 
-## Scope (v0.3)
+When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP servers:
+
+- **Read-only inspection only:** VetLock only performs MCP `initialize` + `tools/list` — it **never** invokes `tools/call` or mutates remote state.
+- **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)`.
+- **Opt-out enforcement:** Operators can exclude exact URLs, domains, or `*.domain` wildcards via `--opt-out-file`.
+
+## Scope (v0.4)
+
+- **Longitudinal MCP Drift Observatory (`vetlock observatory`)**:
+  - Multi-source catalog ingestion & deduplication (`vetlock observatory import`) normalizing Official MCP Registry, Smithery, Glama, npm, PyPI, and skill repo entries into an append-only SQLite WAL store (`~/.vetlock/observatory.db`)
+  - Bounded-concurrency, opt-out-aware read-only remote polling (`vetlock observatory poll`) with 3-tier diff classification (`noise`, `suspicious`, `malicious`) and unversioned mutation detection
+  - Severity-filtered drift inspection (`vetlock observatory diffs`) and deterministic `A`–`F` behavioral trust score export (`vetlock observatory export`) producing static `index.json` + `targets/<sha256>.json` feeds
 
 - **Cross-IDE Managed Policy Compiler (`vetlock policy compile`)**: compiles one canonical [`vetlock.yaml`](examples/vetlock.yaml) into validated native managed JSON configs for **Claude Code** (`claude-code/managed-settings.json`), **GitHub Copilot** (`copilot/managed-settings.json`), and **Cursor** (`cursor/permissions.json`), enforcing single-key transport matchers (`server_url` XOR `server_command` XOR `server_name`), atomic file writes, a structured **Policy Compatibility Report** (`supported`, `partial`, `unsupported`, `requires_admin_deployment`), and fail-closed `--strict` mode (exits `1` and writes zero files on any unsupported control)
 - **Local Policy Compliance Checker (`vetlock policy check`)**: evaluates local MCP configs and workspace skills/rules offline against `vetlock.yaml` (`VL401`–`VL404`) with Rich, JSON, and SARIF 2.1.0 output and fail-closed CI exit codes (`0/1/2/3`)
@@ -87,6 +98,18 @@ vetlock policy compile examples/vetlock.yaml --target claude-code --strict --jso
 
 # Check local MCP configs and skills offline against vetlock.yaml in CI
 vetlock policy check examples/vetlock.yaml --ci --sarif > policy.sarif
+
+# Import a public MCP catalog into the local Observatory SQLite store
+vetlock observatory import catalog.json --source official
+
+# Poll active remote MCP endpoints read-only (honoring opt-out patterns)
+vetlock observatory poll --opt-out-file opt-out.txt --json
+
+# Inspect detected high/critical longitudinal tool drift events
+vetlock observatory diffs --min-severity high --json
+
+# Export deterministic A-F trust scores and drift feeds as static JSON
+vetlock observatory export --out-dir ./registry-export
 ```
 
 Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`) disables automatic home/cwd discovery.
@@ -192,6 +215,46 @@ Evaluate local MCP configurations and workspace skills/rules offline against `ve
 | `--ci` | Enable fail-closed CI exit codes (`0/1/2/3`). |
 | `--fail-on {low,medium,high,critical}` | Minimum severity that causes exit code `1` under `--ci` (default: `medium`). |
 
+### `vetlock observatory`
+
+Longitudinal remote MCP drift observatory and static trust registry exporter backed by an append-only SQLite WAL database (default: `~/.vetlock/observatory.db`).
+
+#### `vetlock observatory import`
+
+| Flag | Description |
+|---|---|
+| `CATALOG_JSON` | Path to a catalog JSON file (list or `{servers,items,entries}` wrapper) to import. |
+| `--source NAME` | Source registry identifier (e.g. `official`, `smithery`, `glama`). |
+| `--db PATH` | Path to the observatory SQLite database (default: `~/.vetlock/observatory.db`). |
+
+#### `vetlock observatory poll`
+
+Polls active `remote_mcp` targets strictly read-only (`initialize` + `tools/list`, sending `VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)`). Requires `[live]` (`mcp`).
+
+| Flag | Description |
+|---|---|
+| `--db PATH` | Path to the observatory SQLite database (default: `~/.vetlock/observatory.db`). |
+| `--opt-out-file PATH` | Path to newline-delimited exact URLs, domains, or `*.domain` opt-out patterns. |
+| `--timeout SECONDS` | Per-server timeout in seconds (default: `15.0`). |
+| `--concurrency N` | Maximum concurrent remote MCP polls (default: `8`). |
+| `--json` | Emit machine-readable JSON summary (`polled`, `succeeded`, `failed`, `skipped_opt_out`, `drifts_detected`) to stdout. |
+
+#### `vetlock observatory diffs`
+
+| Flag | Description |
+|---|---|
+| `--db PATH` | Path to the observatory SQLite database (default: `~/.vetlock/observatory.db`). |
+| `--min-severity {info,low,medium,high,critical}` | Minimum drift severity to return (default: `medium`). |
+| `--limit N` | Maximum number of drift events to display (default: `100`). |
+| `--json` | Emit pure JSON list of drift events to stdout. |
+
+#### `vetlock observatory export`
+
+| Flag | Description |
+|---|---|
+| `--db PATH` | Path to the observatory SQLite database (default: `~/.vetlock/observatory.db`). |
+| `--out-dir PATH` | Output directory for `index.json` and `targets/<sha256>.json` feeds (default: `./registry-export`). |
+
 ### Exit Codes
 
 | Code | Meaning (`vetlock scan` / `vetlock policy check`) | Meaning (`vetlock pin`) | Meaning (`vetlock policy compile`) |
@@ -254,7 +317,7 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.3 adds the Cross-IDE Managed Policy Compiler (`vetlock policy compile`) and local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`) on top of approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/configuration governance tool rather than a complete runtime security boundary:
+VetLock v0.4 adds the Longitudinal MCP Drift Observatory (`vetlock observatory`) and static trust registry exporter on top of the Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/configuration governance and passive observation tool rather than a complete runtime security boundary:
 
 - **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
 - **Hash-baseline coverage boundary:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes (or compromised upstream npm/PyPI/remote implementations) that preserve the exact same advertised `tools/list` schema, nor mid-session `tools/list_changed` mutations after the initial scan.
@@ -264,7 +327,7 @@ VetLock v0.3 adds the Cross-IDE Managed Policy Compiler (`vetlock policy compile
 
 Planned progression:
 
-- **Phase 2:** Behavioral Observatory & Honeytoken Sandbox (daily longitudinal drift crawler, gVisor sandbox, Public Trust Registry).
+- **Phase 2 (remaining):** Honeytoken gVisor behavioral sandbox for active `tools/call` verification (the daily longitudinal drift crawler and static public trust registry export shipped in v0.4).
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 

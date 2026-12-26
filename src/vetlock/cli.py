@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -22,7 +23,7 @@ from vetlock.checks.classifier import (
     load_default_classifier,
 )
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
-from vetlock.mcp_client import is_live_available
+from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
     CoverageStats,
     Finding,
@@ -32,6 +33,13 @@ from vetlock.models import (
     SkillArtifact,
     TargetError,
     ToolDef,
+)
+from vetlock.observatory import (
+    ObservatoryStore,
+    export_registry_json,
+    import_catalog_file,
+    load_opt_out_patterns,
+    poll_targets,
 )
 from vetlock.pins import PinStore, default_pins_path, project_pin_key
 from vetlock.policy import (
@@ -61,8 +69,21 @@ policy_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(policy_app, name="policy")
+observatory_app = typer.Typer(
+    name="observatory",
+    help="Longitudinal remote MCP drift observatory and trust registry export.",
+    no_args_is_help=True,
+)
+app.add_typer(observatory_app, name="observatory")
 
 _FAIL_ON_SEVERITIES: dict[str, Severity] = {
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.CRITICAL,
+}
+_OBSERVATORY_SEVERITIES: dict[str, Severity] = {
+    "info": Severity.INFO,
     "low": Severity.LOW,
     "medium": Severity.MEDIUM,
     "high": Severity.HIGH,
@@ -1092,3 +1113,258 @@ def policy_check(
             raise typer.Exit(code=1)
         if report.coverage.has_failures:
             raise typer.Exit(code=3)
+
+
+def _default_observatory_db_path() -> Path:
+    """Return the default SQLite path for the local VetLock Observatory store."""
+    return Path.home() / ".vetlock" / "observatory.db"
+
+
+def _resolve_observatory_db(db: Path | None) -> Path:
+    """Resolve explicit --db path or fall back to ~/.vetlock/observatory.db."""
+    return db if db is not None else _default_observatory_db_path()
+
+
+@observatory_app.command("import")
+def observatory_import(
+    catalog_json: Annotated[
+        Path,
+        typer.Argument(help="Path to a catalog JSON file to import."),
+    ],
+    source: Annotated[
+        str,
+        typer.Option("--source", help="Source registry identifier (e.g. official, smithery)."),
+    ],
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            help="Path to the observatory SQLite DB (defaults to ~/.vetlock/observatory.db).",
+        ),
+    ] = None,
+) -> None:
+    """Import and deduplicate MCP/skill catalog entries into the observatory SQLite DB."""
+    db_path = _resolve_observatory_db(db)
+    try:
+        with ObservatoryStore(db_path) as store:
+            imported, skipped = import_catalog_file(catalog_json, source, store)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    Console().print(
+        redact_text(
+            f"Imported/updated {imported} target(s) from {source} "
+            f"(skipped {skipped} invalid) into {db_path}."
+        )
+    )
+
+
+@observatory_app.command("poll")
+def observatory_poll(
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            help="Path to the observatory SQLite DB (defaults to ~/.vetlock/observatory.db).",
+        ),
+    ] = None,
+    opt_out_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--opt-out-file",
+            help="Path to newline-delimited URL/domain opt-out patterns.",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-server timeout in seconds."),
+    ] = 15.0,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Maximum concurrent remote MCP polls."),
+    ] = 8,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON poll summary to stdout."),
+    ] = False,
+) -> None:
+    """Poll active remote MCP targets read-only (initialize + tools/list) and detect drift."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo(
+            "Error: --timeout must be a positive finite number of seconds.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if concurrency < 1:
+        typer.echo("Error: --concurrency must be at least 1.", err=True)
+        raise typer.Exit(code=2)
+
+    opt_out_patterns: tuple[str, ...] = ()
+    if opt_out_file is not None:
+        try:
+            opt_out_patterns = load_opt_out_patterns(opt_out_file)
+        except OSError as exc:
+            typer.echo(
+                f"Error: failed to read opt-out file {redact_text(str(opt_out_file))}: "
+                f"{redact_text(str(exc))}",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+
+    db_path = _resolve_observatory_db(db)
+    try:
+        with ObservatoryStore(db_path) as store:
+            summary = asyncio.run(
+                poll_targets(
+                    store,
+                    opt_out_patterns=opt_out_patterns,
+                    timeout_s=timeout,
+                    concurrency=concurrency,
+                )
+            )
+    except LiveDependencyError as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if json_output:
+        payload = {
+            "polled": summary.polled,
+            "succeeded": summary.succeeded,
+            "failed": summary.failed,
+            "skipped_opt_out": summary.skipped_opt_out,
+            "drifts_detected": summary.drifts_detected,
+        }
+        _write_stdout_utf8(redact_text(json.dumps(payload, indent=2, ensure_ascii=False)))
+        return
+
+    Console().print(
+        f"Polled {summary.polled} target(s): "
+        f"{summary.succeeded} succeeded, {summary.failed} failed, "
+        f"{summary.skipped_opt_out} opted out, "
+        f"{summary.drifts_detected} drift event(s) detected."
+    )
+
+
+@observatory_app.command("diffs")
+def observatory_diffs(
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            help="Path to the observatory SQLite DB (defaults to ~/.vetlock/observatory.db).",
+        ),
+    ] = None,
+    min_severity: Annotated[
+        str,
+        typer.Option(
+            "--min-severity",
+            metavar="{info,low,medium,high,critical}",
+            help="Minimum drift severity to display.",
+        ),
+    ] = "medium",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum number of drift events to return."),
+    ] = 100,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON drift event list to stdout."),
+    ] = False,
+) -> None:
+    """List recorded longitudinal tool drift events filtered by severity."""
+    severity = _OBSERVATORY_SEVERITIES.get(min_severity.lower())
+    if severity is None:
+        typer.echo(
+            "Error: --min-severity must be one of: info, low, medium, high, critical.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if limit < 1:
+        typer.echo("Error: --limit must be at least 1.", err=True)
+        raise typer.Exit(code=2)
+
+    db_path = _resolve_observatory_db(db)
+    try:
+        with ObservatoryStore(db_path) as store:
+            events = store.list_drifts(min_severity=severity, limit=limit)
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if json_output:
+        payload = [
+            {
+                "id": event.id,
+                "canonical_id": redact_text(event.canonical_id),
+                "detected_at": redact_text(event.detected_at),
+                "tool_name": redact_text(event.tool_name),
+                "tier": event.tier,
+                "severity": event.severity.name.lower(),
+                "unversioned_mutation": event.unversioned_mutation,
+                "added_text": redact_text(event.added_text),
+                "rule_ids": [redact_text(rule_id) for rule_id in event.rule_ids],
+                "summary": redact_text(event.summary),
+            }
+            for event in events
+        ]
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    console = Console()
+    if not events:
+        console.print("No drift events found.")
+        return
+
+    table = Table(title="Observatory Drift Events")
+    table.add_column("Severity", no_wrap=True)
+    table.add_column("Tier", no_wrap=True)
+    table.add_column("Target", overflow="fold")
+    table.add_column("Tool", overflow="fold")
+    table.add_column("Rules", overflow="fold")
+    table.add_column("Summary", overflow="fold")
+
+    for event in events:
+        rules_text = redact_text(", ".join(event.rule_ids)) if event.rule_ids else "-"
+        unversioned_tag = " [unversioned]" if event.unversioned_mutation else ""
+        table.add_row(
+            event.severity.name.lower(),
+            event.tier,
+            redact_text(event.canonical_id),
+            redact_text(event.tool_name),
+            rules_text,
+            f"{redact_text(event.summary)}{unversioned_tag}",
+        )
+    console.print(table)
+
+
+@observatory_app.command("export")
+def observatory_export(
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            help="Path to the observatory SQLite DB (defaults to ~/.vetlock/observatory.db).",
+        ),
+    ] = None,
+    out_dir: Annotated[
+        Path,
+        typer.Option(
+            "--out-dir",
+            help="Output directory for static trust registry JSON feeds.",
+        ),
+    ] = Path("./registry-export"),
+) -> None:
+    """Export deterministic A-F behavioral trust scores and drift feeds to static JSON."""
+    db_path = _resolve_observatory_db(db)
+    try:
+        with ObservatoryStore(db_path) as store:
+            index_path = export_registry_json(store, out_dir)
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    Console().print(f"Exported registry index to {redact_text(str(index_path))}")
