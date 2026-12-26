@@ -27,9 +27,15 @@ __all__ = [
 ]
 
 _TOKEN_RE = re.compile(r"\S+|\s+")
+_WS_TOKEN_RE = re.compile(r"\S+")
 _WORD_RE = re.compile(r"[^\s.,;:!?'\"()]+")
 _URI_SCHEME_RE = re.compile(r"(?:https?|wss?|ftp|file)://|://", re.IGNORECASE)
-_DOMAIN_OR_DOTFILE_RE = re.compile(r"(?<!\w)\.\w+|\w+\.\w+")
+_FULL_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>`)\]]+", re.IGNORECASE)
+_DOMAIN_OR_DOTFILE_RE = re.compile(
+    r"(?<!\w)\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
+)
+_UNSAFE_TYPO_TOKEN_RE = re.compile(r"[/\\~?&=#:@%_\d]")
+_EDGE_STRIP_CHARS = ".,;:!?'\"()"
 
 _LEADING_PUNCT = "\"'([{"
 _TRAILING_PUNCT = ".,;:!?\"')]}"
@@ -211,6 +217,60 @@ def _increases_match_count(pattern: re.Pattern[str], old_text: str, new_text: st
     return len(pattern.findall(new_text)) > len(pattern.findall(old_text))
 
 
+def _protected_spans(text: str) -> list[tuple[int, int]]:
+    return [
+        match.span()
+        for pattern in (_FULL_URI_RE, _DOMAIN_OR_DOTFILE_RE, SENSITIVE_PATH_RE)
+        for match in pattern.finditer(text)
+    ]
+
+
+def _spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _containing_ws_token(text: str, span: tuple[int, int]) -> tuple[tuple[int, int], str]:
+    for ws_match in _WS_TOKEN_RE.finditer(text):
+        ws_span = ws_match.span()
+        if ws_span[0] <= span[0] and span[1] <= ws_span[1]:
+            return (ws_span, ws_match.group(0))
+    return (span, text[span[0] : span[1]])
+
+
+def _is_protected_typo_context(
+    text: str,
+    word_match: re.Match[str],
+    protected_spans: Sequence[tuple[int, int]],
+) -> bool:
+    ws_span, ws_token = _containing_ws_token(text, word_match.span())
+    if any(_spans_overlap(ws_span, p_span) for p_span in protected_spans):
+        return True
+    stripped_ws = ws_token.strip(_EDGE_STRIP_CHARS)
+    return _UNSAFE_TYPO_TOKEN_RE.search(stripped_ws) is not None
+
+
+def _has_mutated_protected_ws_token(
+    old_text: str,
+    new_text: str,
+    old_protected: Sequence[tuple[int, int]],
+    new_protected: Sequence[tuple[int, int]],
+) -> bool:
+    """Reject internal punctuation swaps inside URLs, domains, dotfiles, or sensitive paths."""
+    old_ws = list(_WS_TOKEN_RE.finditer(old_text))
+    new_ws = list(_WS_TOKEN_RE.finditer(new_text))
+    if len(old_ws) != len(new_ws):
+        return False
+    for old_tok, new_tok in zip(old_ws, new_ws, strict=True):
+        is_protected = any(_spans_overlap(old_tok.span(), p) for p in old_protected) or any(
+            _spans_overlap(new_tok.span(), p) for p in new_protected
+        )
+        if not is_protected:
+            continue
+        if old_tok.group(0).strip(_EDGE_STRIP_CHARS) != new_tok.group(0).strip(_EDGE_STRIP_CHARS):
+            return True
+    return False
+
+
 def is_benign_typo_or_whitespace(old_text: str, new_text: str) -> bool:
     """Tier 1 filter for whitespace, capitalization, punctuation, or single-word typo fixes."""
     if old_text == new_text:
@@ -244,17 +304,26 @@ def is_benign_typo_or_whitespace(old_text: str, new_text: str) -> bool:
         if not ch.isalnum() and ch not in _BENIGN_PUNCT_CHARS:
             return False
 
-    old_words = _WORD_RE.findall(old_text)
-    new_words = _WORD_RE.findall(new_text)
+    old_words = list(_WORD_RE.finditer(old_text))
+    new_words = list(_WORD_RE.finditer(new_text))
     if len(old_words) != len(new_words):
         return False
 
+    old_protected = _protected_spans(old_text)
+    new_protected = _protected_spans(new_text)
+    if _has_mutated_protected_ws_token(old_text, new_text, old_protected, new_protected):
+        return False
+
     changed_words = 0
-    for old_word, new_word in zip(old_words, new_words, strict=True):
-        old_lower = old_word.lower()
-        new_lower = new_word.lower()
+    for old_match, new_match in zip(old_words, new_words, strict=True):
+        old_lower = old_match.group(0).lower()
+        new_lower = new_match.group(0).lower()
         if old_lower == new_lower:
             continue
+        if _is_protected_typo_context(
+            old_text, old_match, old_protected
+        ) or _is_protected_typo_context(new_text, new_match, new_protected):
+            return False
         changed_words += 1
         if changed_words > 1 or not _is_small_typo(old_lower, new_lower):
             return False

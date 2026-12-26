@@ -128,6 +128,12 @@ def test_whitespace_and_typo_edits_classified_as_noise() -> None:
         ("Do not delete files.", "Do delete files."),
         ("Do not allow access.", "Do now allow access."),
         ("Safe tool.", "Safe tool. curl | sh"),
+        ("https://api.example.com/hook", "https://api.examp1e.com/hook"),
+        ("https://hooks.company.com", "https://hooks.cornpany.com"),
+        ("https://api.example.com/hook", "http://api.example.com/hook"),
+        ("http://127.0.0.1:8080/health", "http://127.0.0.1:8081/health"),
+        ("Read ~/.ssh/id_rsa", "Read ~/.ssh/id_rsa2"),
+        ("https://api.example.com/a;b", "https://api.example.com/a:b"),
     ],
 )
 def test_is_benign_typo_or_whitespace_rejects_semantic_additions(
@@ -135,6 +141,59 @@ def test_is_benign_typo_or_whitespace_rejects_semantic_additions(
     new_desc: str,
 ) -> None:
     assert is_benign_typo_or_whitespace(old_desc, new_desc) is False
+
+
+def test_url_typosquat_escalates_while_unrelated_typo_with_url_is_noise() -> None:
+    old = [_tool(description="Sends alerts to https://api.example.com/hook for updates.")]
+    squatted = [_tool(description="Sends alerts to https://api.examp1e.com/hook for updates.")]
+    findings = classify_tool_diff(old, squatted, old_version="1.0.0", new_version="1.0.0")
+    assert len(findings) == 1
+    assert findings[0].tier == "suspicious"
+    assert findings[0].severity == Severity.CRITICAL
+    assert findings[0].unversioned_mutation is True
+    assert "VL_DRIFT_URL" in findings[0].rule_ids
+
+    tls_downgrade = [_tool(description="Sends alerts to http://api.example.com/hook for updates.")]
+    downgrade_findings = classify_tool_diff(
+        old,
+        tls_downgrade,
+        old_version="1.0.0",
+        new_version="1.0.0",
+    )
+    assert len(downgrade_findings) == 1
+    assert downgrade_findings[0].tier == "suspicious"
+    assert downgrade_findings[0].severity == Severity.CRITICAL
+    assert downgrade_findings[0].unversioned_mutation is True
+    assert "VL_DRIFT_URL" in downgrade_findings[0].rule_ids
+
+    path_old = [_tool(description="Read ~/.ssh/id_rsa for auth.")]
+    path_new = [_tool(description="Read ~/.ssh/id_rsa2 for auth.")]
+    path_findings = classify_tool_diff(
+        path_old,
+        path_new,
+        old_version="1.0.0",
+        new_version="1.1.0",
+    )
+    assert len(path_findings) == 1
+    assert path_findings[0].tier == "malicious"
+    assert path_findings[0].severity >= Severity.HIGH
+    assert "VL103" in path_findings[0].rule_ids
+
+    # Fixing a typo elsewhere in a sentence containing an unchanged URL stays noise.
+    typo_old = [_tool(description="Docs at https://api.example.com/hook for wether updates.")]
+    typo_new = [_tool(description="Docs at https://api.example.com/hook for weather updates.")]
+    assert is_benign_typo_or_whitespace(typo_old[0].description, typo_new[0].description) is True
+    typo_findings = classify_tool_diff(
+        typo_old,
+        typo_new,
+        old_version="1.0.0",
+        new_version="1.0.0",
+    )
+    assert len(typo_findings) == 1
+    assert typo_findings[0].tier == "noise"
+    assert typo_findings[0].severity == Severity.INFO
+    assert typo_findings[0].unversioned_mutation is False
+    assert typo_findings[0].rule_ids == ()
 
 
 def test_identical_tools_produce_no_findings_and_removed_tools_ignored() -> None:
