@@ -29,6 +29,12 @@ from vetlock.observatory.registry import (
     normalize_repo_url,
     parse_catalog_entries,
 )
+from vetlock.observatory.scoring import (
+    Grade,
+    TrustScore,
+    compute_trust_score,
+    export_registry_json,
+)
 from vetlock.observatory.store import ObservatoryStore
 
 __all__ = [
@@ -36,6 +42,7 @@ __all__ = [
     "DiffFinding",
     "DriftEvent",
     "DriftTier",
+    "Grade",
     "ObservatoryStore",
     "PollSummary",
     "SnapshotRecord",
@@ -43,8 +50,11 @@ __all__ = [
     "TargetRecord",
     "Tier3Reviewer",
     "ToolFetcher",
+    "TrustScore",
     "canonical_target_id",
     "classify_tool_diff",
+    "compute_trust_score",
+    "export_registry_json",
     "extract_added_text",
     "import_catalog_file",
     "is_benign_typo_or_whitespace",
