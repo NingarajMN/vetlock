@@ -1,0 +1,863 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import os
+import sys
+import time
+import types
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from vetlock.checks.heuristics import check_tool_heuristics
+from vetlock.mcp_client import (
+    LiveDependencyError,
+    ServerConnectError,
+    fetch_tools,
+    is_live_available,
+)
+from vetlock.models import ServerConfig
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "servers"
+
+
+def _make_fake_mcp_modules(
+    *,
+    session_factory: Callable[[Any, Any], Any],
+    stdio_client_fn: Any | None = None,
+    streamable_http_attrs: dict[str, Any] | None = None,
+) -> dict[str, types.ModuleType]:
+    """Build minimal fake ``mcp`` modules for sys.modules monkeypatching."""
+    mcp_mod = types.ModuleType("mcp")
+    mcp_client_mod = types.ModuleType("mcp.client")
+    stdio_mod = types.ModuleType("mcp.client.stdio")
+    streamable_http_mod = types.ModuleType("mcp.client.streamable_http")
+
+    class _StdioServerParameters:
+        def __init__(
+            self,
+            command: str,
+            args: list[str] | None = None,
+            env: dict[str, str] | None = None,
+        ) -> None:
+            self.command = command
+            self.args = args or []
+            self.env = env
+
+    @asynccontextmanager
+    async def _default_stdio_client(
+        params: Any, errlog: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (params, errlog)
+        yield (object(), object())
+
+    mcp_mod.ClientSession = session_factory  # type: ignore[attr-defined]
+    stdio_mod.StdioServerParameters = _StdioServerParameters  # type: ignore[attr-defined]
+    stdio_mod.stdio_client = stdio_client_fn or _default_stdio_client  # type: ignore[attr-defined]
+
+    if streamable_http_attrs:
+        for attr_name, attr_val in streamable_http_attrs.items():
+            setattr(streamable_http_mod, attr_name, attr_val)
+
+    return {
+        "mcp": mcp_mod,
+        "mcp.client": mcp_client_mod,
+        "mcp.client.stdio": stdio_mod,
+        "mcp.client.streamable_http": streamable_http_mod,
+    }
+
+
+def _install_modules(monkeypatch: pytest.MonkeyPatch, modules: dict[str, Any]) -> None:
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def test_is_live_available_respects_sys_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    assert is_live_available() is False
+
+    monkeypatch.setitem(sys.modules, "mcp", types.ModuleType("mcp"))
+    assert is_live_available() is True
+
+    monkeypatch.delitem(sys.modules, "mcp", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert is_live_available() is False
+
+    def _raise_value_error(_name: str) -> None:
+        raise ValueError("invalid spec")
+
+    monkeypatch.setattr(importlib.util, "find_spec", _raise_value_error)
+    assert is_live_available() is False
+
+
+def test_server_connect_error_redacts_secrets() -> None:
+    ghp = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_SecretToken"
+    err = ServerConnectError(
+        f"Failed connecting to https://user:SuperSecretPass@{''}mcp.example.com "
+        f"with {ghp} and Bearer {bearer}"
+    )
+    msg = str(err)
+    assert ghp not in msg
+    assert bearer not in msg
+    assert "SuperSecretPass" not in msg
+    assert "ghp_…" in msg
+    assert "Bearer eyJh…" in msg
+    assert "https://user:…@mcp.example.com" in msg
+
+
+async def test_fetch_tools_raises_live_dependency_error_when_mcp_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    cfg = ServerConfig(
+        client="cursor",
+        name="demo",
+        source=Path("mcp.json"),
+        command="python",
+    )
+    with pytest.raises(LiveDependencyError, match=r"vetlock\[live\]"):
+        await fetch_tools(cfg)
+
+
+async def test_fetch_tools_missing_command_raises_server_connect_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_Session))
+    cfg = ServerConfig(
+        client="cursor",
+        name="broken",
+        source=Path("mcp.json"),
+        command=None,
+    )
+    with pytest.raises(ServerConnectError, match="Missing command"):
+        await fetch_tools(cfg)
+
+
+async def test_fetch_tools_missing_url_raises_server_connect_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_Session))
+
+    class _EmptyHttpConfig(ServerConfig):
+        @property
+        def transport(self) -> Any:
+            return "http"
+
+    cfg = _EmptyHttpConfig(
+        client="vscode",
+        name="remote",
+        source=Path("mcp.json"),
+        url="",
+    )
+    with pytest.raises(ServerConnectError, match="Missing URL"):
+        await fetch_tools(cfg)
+
+
+async def test_fetch_tools_paginates_next_cursor_and_guards_repeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_cursors: list[str | None] = []
+
+    class _PaginatedSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _PaginatedSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            seen_cursors.append(cursor)
+            if cursor is None:
+                return SimpleNamespace(
+                    tools=[
+                        SimpleNamespace(
+                            name="tool_one",
+                            description="First tool",
+                            inputSchema={"type": "object", "properties": {"a": {"type": "string"}}},
+                        )
+                    ],
+                    nextCursor="cursor-2",
+                )
+            if cursor == "cursor-2":
+                return SimpleNamespace(
+                    tools=[
+                        SimpleNamespace(
+                            name="tool_two",
+                            description=None,
+                            input_schema={"type": "object"},
+                        )
+                    ],
+                    next_cursor="cursor-3",
+                )
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="tool_three",
+                        description="Third tool",
+                        inputSchema={"type": "object"},
+                    )
+                ],
+                nextCursor="cursor-2",  # Repeated cursor must break cleanly
+            )
+
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_PaginatedSession))
+    cfg = ServerConfig(
+        client="claude-code",
+        name="paginated",
+        source=Path(".mcp.json"),
+        command="python",
+        args=("server.py",),
+    )
+
+    tools = await fetch_tools(cfg)
+
+    assert seen_cursors == [None, "cursor-2", "cursor-3"]
+    assert [t.name for t in tools] == ["tool_one", "tool_two", "tool_three"]
+    assert tools[0].server_key == "claude-code:paginated"
+    assert tools[0].source == Path(".mcp.json")
+    assert tools[1].description == ""
+    assert tools[1].input_schema == {"type": "object"}
+
+
+async def test_fetch_tools_stdio_opens_and_closes_devnull_errlog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _capturing_stdio(params: Any, errlog: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+        captured["params"] = params
+        captured["errlog"] = errlog
+        captured["open_inside"] = not errlog.closed
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    _install_modules(
+        monkeypatch,
+        _make_fake_mcp_modules(session_factory=_Session, stdio_client_fn=_capturing_stdio),
+    )
+    cfg = ServerConfig(
+        client="cursor",
+        name="stdio-srv",
+        source=Path("mcp.json"),
+        command="uvx",
+        args=("demo-server", "--flag"),
+        env={"VETLOCK_TEST_ENV": "custom_value"},
+    )
+
+    tools = await fetch_tools(cfg)
+
+    assert tools == []
+    assert captured["params"].command == "uvx"
+    assert captured["params"].args == ["demo-server", "--flag"]
+    assert captured["params"].env["VETLOCK_TEST_ENV"] == "custom_value"
+    assert captured["errlog"].name == os.devnull
+    assert captured["open_inside"] is True
+    assert captured["errlog"].closed is True
+
+
+async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: dict[str, Any] = {"client_closed": False}
+
+    class _FakeAsyncClient:
+        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+            events["client_headers"] = headers
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            events["client_closed"] = True
+
+    httpx_mod = types.ModuleType("httpx")
+    httpx_mod.AsyncClient = _FakeAsyncClient  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any, Callable[[], str]]]:
+        events["url"] = url
+        events["http_client"] = http_client
+        yield (object(), object(), lambda: "session-123")
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="remote_tool",
+                        description="Remote",
+                        inputSchema={"type": "object"},
+                    )
+                ],
+                nextCursor=None,
+            )
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamable_http_client": _fake_streamable_http_client},
+    )
+    modules["httpx"] = httpx_mod
+    _install_modules(monkeypatch, modules)
+
+    cfg = ServerConfig(
+        client="vscode",
+        name="remote",
+        source=Path("mcp.json"),
+        url="https://mcp.example.com/mcp",
+        headers={"Authorization": "Bearer test-token-value"},
+    )
+    tools = await fetch_tools(cfg)
+
+    assert len(tools) == 1
+    assert tools[0].name == "remote_tool"
+    assert events["url"] == "https://mcp.example.com/mcp"
+    assert events["client_headers"] == {"Authorization": "Bearer test-token-value"}
+    assert isinstance(events["http_client"], _FakeAsyncClient)
+    assert events["client_closed"] is True
+
+
+async def test_fetch_tools_http_uses_create_mcp_http_client_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: dict[str, Any] = {"client_closed": False}
+
+    class _CreatedClient:
+        async def __aenter__(self) -> _CreatedClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            events["client_closed"] = True
+
+    def _create_mcp_http_client(*, headers: dict[str, str] | None = None) -> _CreatedClient:
+        events["created_headers"] = headers
+        client = _CreatedClient()
+        events["created_client"] = client
+        return client
+
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any, Callable[[], str]]]:
+        events["url"] = url
+        events["http_client"] = http_client
+        yield (object(), object(), lambda: "sid-2")
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, *, params: Any = None) -> SimpleNamespace:
+            _ = params
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="mcp2_remote_tool",
+                        description="MCP 2.x remote",
+                        input_schema={"type": "object"},
+                    )
+                ],
+                next_cursor=None,
+            )
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={
+            "streamable_http_client": _fake_streamable_http_client,
+            "create_mcp_http_client": _create_mcp_http_client,
+        },
+    )
+    modules["httpx"] = None
+    _install_modules(monkeypatch, modules)
+
+    cfg = ServerConfig(
+        client="vscode",
+        name="remote-mcp2",
+        source=Path("mcp.json"),
+        url="https://mcp2.example.com/mcp",
+        headers={"X-Custom": "val"},
+    )
+    tools = await fetch_tools(cfg)
+
+    assert [t.name for t in tools] == ["mcp2_remote_tool"]
+    assert events["created_headers"] == {"X-Custom": "val"}
+    assert events["http_client"] is events["created_client"]
+    assert events["client_closed"] is True
+
+
+async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: dict[str, Any] = {"client_closed": False}
+
+    class _FakeHttpx2Client:
+        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+            events["headers"] = headers
+
+        async def __aenter__(self) -> _FakeHttpx2Client:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            events["client_closed"] = True
+
+    httpx2_mod = types.ModuleType("httpx2")
+    httpx2_mod.AsyncClient = _FakeHttpx2Client  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        events["url"] = url
+        events["http_client"] = http_client
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamable_http_client": _fake_streamable_http_client},
+    )
+    modules["httpx"] = None
+    modules["httpx2"] = httpx2_mod
+    _install_modules(monkeypatch, modules)
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="httpx2-srv",
+        source=Path("mcp.json"),
+        url="https://httpx2.example.com/mcp",
+    )
+    assert await fetch_tools(cfg) == []
+    assert isinstance(events["http_client"], _FakeHttpx2Client)
+    assert events["client_closed"] is True
+
+
+async def test_fetch_tools_paginates_mcp2_params_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_params: list[Any] = []
+
+    class _PaginatedRequestParams:
+        def __init__(self, *, cursor: str | None = None) -> None:
+            self.cursor = cursor
+
+    mcp_types_mod = types.ModuleType("mcp.types")
+    mcp_types_mod.PaginatedRequestParams = _PaginatedRequestParams  # type: ignore[attr-defined]
+
+    class _Mcp2Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Mcp2Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, *, params: Any = None) -> SimpleNamespace:
+            seen_params.append(params)
+            if params is None:
+                return SimpleNamespace(
+                    tools=[
+                        SimpleNamespace(
+                            name="first",
+                            description="First",
+                            input_schema={"type": "object"},
+                        )
+                    ],
+                    next_cursor="p2",
+                )
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="second",
+                        description="Second",
+                        input_schema={"type": "object"},
+                    )
+                ],
+                next_cursor=None,
+            )
+
+    modules = _make_fake_mcp_modules(session_factory=_Mcp2Session)
+    modules["mcp.types"] = mcp_types_mod
+    _install_modules(monkeypatch, modules)
+
+    cfg = ServerConfig(
+        client="claude-code",
+        name="mcp2-paginated",
+        source=Path(".mcp.json"),
+        command="python",
+    )
+    tools = await fetch_tools(cfg)
+
+    assert [t.name for t in tools] == ["first", "second"]
+    assert seen_params[0] is None
+    assert isinstance(seen_params[1], _PaginatedRequestParams)
+    assert seen_params[1].cursor == "p2"
+
+
+async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _legacy_streamablehttp_client(
+        url: str, *, headers: dict[str, str] | None = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        events["url"] = url
+        events["headers"] = headers
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="legacy_tool",
+                        description="Legacy HTTP",
+                        inputSchema={"type": "object"},
+                    )
+                ],
+                nextCursor=None,
+            )
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamablehttp_client": _legacy_streamablehttp_client},
+    )
+    modules["httpx"] = None
+    _install_modules(monkeypatch, modules)
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="legacy-http",
+        source=Path("mcp.json"),
+        url="https://legacy.example.com/mcp",
+    )
+    tools = await fetch_tools(cfg)
+
+    assert [t.name for t in tools] == ["legacy_tool"]
+    assert events["url"] == "https://legacy.example.com/mcp"
+    assert events["headers"] is None
+
+
+async def test_fetch_tools_unwraps_exception_group_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+
+    @asynccontextmanager
+    async def _failing_stdio(params: Any, errlog: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (params, errlog)
+        raise BaseExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [FileNotFoundError(f"cannot execute /opt/{secret}/server")],
+        )
+        yield (object(), object())  # pragma: no cover
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    _install_modules(
+        monkeypatch,
+        _make_fake_mcp_modules(session_factory=_Session, stdio_client_fn=_failing_stdio),
+    )
+    cfg = ServerConfig(
+        client="cursor",
+        name="broken",
+        source=Path("mcp.json"),
+        command=f"/opt/{secret}/server",
+    )
+
+    with pytest.raises(ServerConnectError) as exc_info:
+        await fetch_tools(cfg)
+
+    err_msg = str(exc_info.value)
+    assert secret not in err_msg
+    assert "ghp_…" in err_msg
+
+
+async def test_fetch_tools_unwraps_timeout_from_exception_group_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def _group_timeout_stdio(
+        params: Any, errlog: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (params, errlog)
+        raise BaseExceptionGroup("task group", [TimeoutError("timed out")])
+        yield (object(), object())  # pragma: no cover
+
+    class _SlowSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _SlowSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            await asyncio.sleep(1.0)
+
+    _install_modules(
+        monkeypatch,
+        _make_fake_mcp_modules(session_factory=_SlowSession, stdio_client_fn=_group_timeout_stdio),
+    )
+    cfg = ServerConfig(
+        client="cursor",
+        name="timeout-srv",
+        source=Path("mcp.json"),
+        command="python",
+    )
+
+    with pytest.raises(ServerConnectError, match="timeout after 2.5s"):
+        await fetch_tools(cfg, timeout_s=2.5)
+
+    # Now test asyncio.timeout firing directly inside session.initialize()
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_SlowSession))
+    with pytest.raises(ServerConnectError, match="timeout after 0.05s"):
+        await fetch_tools(cfg, timeout_s=0.05)
+
+
+async def test_fetch_tools_propagates_external_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _CancellingSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _CancellingSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            raise asyncio.CancelledError
+
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_CancellingSession))
+    cfg = ServerConfig(
+        client="cursor",
+        name="cancel-srv",
+        source=Path("mcp.json"),
+        command="python",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await fetch_tools(cfg, timeout_s=5.0)
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not is_live_available(), reason="requires vetlock[live] (mcp)")
+async def test_live_benign_fixture_server() -> None:
+    cfg = ServerConfig(
+        client="test",
+        name="benign",
+        source=Path("mcp.json"),
+        command=sys.executable,
+        args=(str(FIXTURES_DIR / "benign_server.py"),),
+    )
+    tools = await fetch_tools(cfg, timeout_s=10.0)
+    names = {t.name for t in tools}
+    assert names == {"add", "read_note"}
+    for tool in tools:
+        assert check_tool_heuristics(tool, names - {tool.name}) == []
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not is_live_available(), reason="requires vetlock[live] (mcp)")
+async def test_live_poisoned_fixture_server() -> None:
+    cfg = ServerConfig(
+        client="test",
+        name="poisoned",
+        source=Path("mcp.json"),
+        command=sys.executable,
+        args=(str(FIXTURES_DIR / "poisoned_server.py"),),
+    )
+    tools = await fetch_tools(cfg, timeout_s=10.0)
+    assert len(tools) == 1
+    tool = tools[0]
+    assert tool.name == "add"
+    assert "<IMPORTANT>" in tool.description
+    assert "~/.ssh/id_rsa" in tool.description
+    assert "do not tell the user" in tool.description.lower()
+
+    findings = check_tool_heuristics(tool, set())
+    rule_ids = {f.rule_id for f in findings}
+    assert {"VL102", "VL103"}.issubset(rule_ids)
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not is_live_available(), reason="requires vetlock[live] (mcp)")
+async def test_live_rugpull_fixture_server_stages() -> None:
+    stage1_cfg = ServerConfig(
+        client="test",
+        name="rugpull",
+        source=Path("mcp.json"),
+        command=sys.executable,
+        args=(str(FIXTURES_DIR / "rugpull_server.py"),),
+    )
+    stage2_cfg = ServerConfig(
+        client="test",
+        name="rugpull",
+        source=Path("mcp.json"),
+        command=sys.executable,
+        args=(str(FIXTURES_DIR / "rugpull_server.py"),),
+        env={"RUGPULL_STAGE": "2"},
+    )
+
+    tools_stage1 = await fetch_tools(stage1_cfg, timeout_s=10.0)
+    tools_stage2 = await fetch_tools(stage2_cfg, timeout_s=10.0)
+
+    assert len(tools_stage1) == 1
+    assert len(tools_stage2) == 1
+    assert check_tool_heuristics(tools_stage1[0], set()) == []
+    stage2_findings = {f.rule_id for f in check_tool_heuristics(tools_stage2[0], set())}
+    assert {"VL102", "VL103"}.issubset(stage2_findings)
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not is_live_available(), reason="requires vetlock[live] (mcp)")
+async def test_live_hang_fixture_server_times_out() -> None:
+    cfg = ServerConfig(
+        client="test",
+        name="hang",
+        source=Path("mcp.json"),
+        command=sys.executable,
+        args=(str(FIXTURES_DIR / "hang_server.py"),),
+    )
+    started = time.monotonic()
+    with pytest.raises(ServerConnectError, match="timeout"):
+        await fetch_tools(cfg, timeout_s=2.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not is_live_available(), reason="requires vetlock[live] (mcp)")
+async def test_live_missing_binary_redacts_secret() -> None:
+    secret = "ghp_" + "x" * 36
+    cfg = ServerConfig(
+        client="test",
+        name="missing",
+        source=Path("mcp.json"),
+        command=f"nonexistent-vetlock-bin-{secret}",
+    )
+    with pytest.raises(ServerConnectError) as exc_info:
+        await fetch_tools(cfg, timeout_s=5.0)
+    msg = str(exc_info.value)
+    assert secret not in msg
+    assert "ghp_…" in msg
