@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import math
 import os
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -10,11 +13,26 @@ import typer
 from rich.console import Console
 
 from vetlock import __version__
+from vetlock.checks.classifier import (
+    InjectionClassifier,
+    get_load_error,
+    load_default_classifier,
+)
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
-from vetlock.models import SchemaSnapshot, ServerConfig, Severity, SkillArtifact, TargetError
+from vetlock.mcp_client import is_live_available
+from vetlock.models import (
+    Finding,
+    SchemaSnapshot,
+    ServerConfig,
+    Severity,
+    SkillArtifact,
+    TargetError,
+    ToolDef,
+)
+from vetlock.pins import PinStore, default_pins_path, project_pin_key
 from vetlock.redaction import redact_text
 from vetlock.report import render_json, render_sarif, render_text
-from vetlock.scanner import run_offline_scan
+from vetlock.scanner import ScanReport, run_live_scan, run_offline_scan
 from vetlock.skill_discovery import discover_skills
 
 app = typer.Typer(
@@ -116,62 +134,21 @@ def _load_explicit_skills(dirs: list[Path]) -> tuple[list[SkillArtifact], list[T
         return discover_skills(home=empty_root, cwd=empty_root, extra_dirs=dirs)
 
 
-@app.command("scan")
-def scan(
-    config: Annotated[
-        list[Path] | None,
-        typer.Option("--config", help="Path to an MCP config file to scan (repeatable)."),
-    ] = None,
-    schema_file: Annotated[
-        list[Path] | None,
-        typer.Option(
-            "--schema-file",
-            help="Path to an offline MCP tool schema JSON file or directory (repeatable).",
-        ),
-    ] = None,
-    skills_dir: Annotated[
-        list[Path] | None,
-        typer.Option("--skills-dir", help="Path to a skills or rules directory (repeatable)."),
-    ] = None,
-    no_configs: Annotated[
-        bool,
-        typer.Option("--no-configs", help="Skip MCP configuration scanning."),
-    ] = False,
-    no_skills: Annotated[
-        bool,
-        typer.Option("--no-skills", help="Skip skill and rule scanning."),
-    ] = False,
-    json_output: Annotated[
-        bool,
-        typer.Option("--json", help="Emit VetLock JSON report v1 to stdout."),
-    ] = False,
-    sarif_output: Annotated[
-        bool,
-        typer.Option("--sarif", help="Emit SARIF 2.1.0 report to stdout."),
-    ] = False,
-    ci: Annotated[
-        bool,
-        typer.Option("--ci", help="Enable fail-closed CI exit codes."),
-    ] = False,
-    fail_on: Annotated[
-        str,
-        typer.Option(
-            "--fail-on",
-            metavar="{low,medium,high,critical}",
-            help="Minimum severity that causes exit code 1 under --ci.",
-        ),
-    ] = "medium",
-) -> None:
-    """Run an offline static security scan across MCP configs, schemas, and skills."""
-    if json_output and sarif_output:
-        typer.echo("Error: --json and --sarif are mutually exclusive.", err=True)
-        raise typer.Exit(code=2)
-
-    fail_on_severity = _FAIL_ON_SEVERITIES.get(fail_on.lower())
-    if fail_on_severity is None:
-        typer.echo("Error: --fail-on must be one of: low, medium, high, critical.", err=True)
-        raise typer.Exit(code=2)
-
+def _discover_targets(
+    *,
+    config: list[Path] | None,
+    schema_file: list[Path] | None,
+    skills_dir: list[Path] | None,
+    no_configs: bool,
+    no_skills: bool,
+) -> tuple[
+    list[ServerConfig],
+    list[SchemaSnapshot],
+    list[SkillArtifact],
+    list[TargetError],
+    list[str],
+]:
+    """Discover MCP configs, schema snapshots, and skills using explicit or host mode."""
     explicit_configs = config or []
     explicit_schemas = schema_file or []
     explicit_skills = skills_dir or []
@@ -220,13 +197,312 @@ def scan(
             skills.extend(discovered_skills)
             errors.extend(skill_errors)
 
+    return configs, schemas, skills, errors, warnings
+
+
+def _validate_timeout_and_live(timeout: float, connect: bool) -> None:
+    """Validate --timeout and [live] availability before scanning or pinning."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo(
+            "Error: --timeout must be a positive finite number of seconds.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if connect and not is_live_available():
+        typer.echo(
+            "Error: --connect requires the [live] extra: pip install vetlock[live]",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+
+def _resolve_classifier(ml: bool) -> InjectionClassifier | None:
+    """Load the optional ML classifier when --ml is set, warning on stderr if unavailable."""
+    if not ml:
+        return None
+    classifier = load_default_classifier()
+    if classifier is None:
+        reason = get_load_error() or "unavailable"
+        typer.echo(
+            redact_text(
+                f"Warning: ML classifier unavailable ({reason}); "
+                "install vetlock[ml] to enable."
+            ),
+            err=True,
+        )
+    return classifier
+
+
+def _format_connect_notice(configs: Sequence[ServerConfig]) -> str:
+    """Build a redacted stderr notice listing up to 5 server commands or URLs."""
+    descriptions: list[str] = []
+    for cfg in configs[:5]:
+        if cfg.transport == "http" and cfg.url:
+            descriptions.append(cfg.url)
+        elif cfg.command:
+            cmd = f"{cfg.command} {' '.join(cfg.args)}".strip()
+            descriptions.append(cmd)
+        else:
+            descriptions.append("<unconfigured>")
+    preview = ", ".join(descriptions)
+    if len(configs) > 5:
+        preview = f"{preview}, ... (+{len(configs) - 5} more)"
+    return redact_text(f"Connecting to {len(configs)} server(s); this launches: {preview}")
+
+
+def _run_evaluation(
+    *,
+    configs: Sequence[ServerConfig],
+    schemas: Sequence[SchemaSnapshot],
+    skills: Sequence[SkillArtifact],
+    errors: Sequence[TargetError],
+    warnings: Sequence[str],
+    pins: PinStore | None,
+    classifier: InjectionClassifier | None,
+    connect: bool,
+    timeout: float,
+) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
+    """Execute offline or live scan evaluation."""
+    if connect:
+        if configs:
+            typer.echo(_format_connect_notice(configs), err=True)
+        return asyncio.run(
+            run_live_scan(
+                configs=configs,
+                schemas=schemas,
+                skills=skills,
+                errors=errors,
+                warnings=warnings,
+                pins=pins,
+                classifier=classifier,
+                timeout_s=timeout,
+            )
+        )
     report = run_offline_scan(
         configs=configs,
         schemas=schemas,
         skills=skills,
         errors=errors,
         warnings=warnings,
+        pins=pins,
+        classifier=classifier,
     )
+    return report, {}
+
+
+def _blocking_rule_ids_for_schema(
+    schema: SchemaSnapshot,
+    blocking_findings: Sequence[Finding],
+) -> tuple[str, ...]:
+    target_keys = {
+        schema.server,
+        redact_text(schema.server),
+        *(tool.server_key for tool in schema.tools),
+        *(redact_text(tool.server_key) for tool in schema.tools),
+    }
+    return tuple(
+        sorted(
+            {
+                finding.rule_id
+                for finding in blocking_findings
+                if finding.target_key in target_keys
+                and finding.source in (None, schema.source)
+            }
+        )
+    )
+
+
+def _blocking_rule_ids_for_server(
+    cfg: ServerConfig,
+    blocking_findings: Sequence[Finding],
+) -> tuple[str, ...]:
+    target_keys = {cfg.key, redact_text(cfg.key)}
+    return tuple(
+        sorted(
+            {
+                finding.rule_id
+                for finding in blocking_findings
+                if finding.target_key in target_keys and finding.source in (None, cfg.source)
+            }
+        )
+    )
+
+
+def _blocking_rule_ids_for_skill(
+    artifact: SkillArtifact,
+    blocking_findings: Sequence[Finding],
+) -> tuple[str, ...]:
+    target_keys = {artifact.key, redact_text(artifact.key)}
+    return tuple(
+        sorted(
+            {
+                finding.rule_id
+                for finding in blocking_findings
+                if finding.target_key in target_keys
+                and (
+                    finding.source is None
+                    or finding.source == artifact.path
+                    or finding.source in artifact.companion_scripts
+                )
+            }
+        )
+    )
+
+
+def _safe_resolve(path: Path) -> Path:
+    """Resolve path without raising on OS or symlink-loop errors."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path
+
+
+def _skill_has_unreadable_error(
+    artifact: SkillArtifact,
+    skill_errors: Sequence[TargetError],
+) -> bool:
+    """Return True when any skill TargetError affects artifact or its scripts/ tree."""
+    if not skill_errors:
+        return False
+
+    exact_paths = {artifact.path, *artifact.companion_scripts}
+    exact_resolved = {_safe_resolve(p) for p in exact_paths}
+    scripts_dir = artifact.path.parent / "scripts" if artifact.path.name == "SKILL.md" else None
+    scripts_resolved = _safe_resolve(scripts_dir) if scripts_dir is not None else None
+
+    for err in skill_errors:
+        if err.target_kind != "skill":
+            continue
+        err_path = err.path
+        err_resolved = _safe_resolve(err_path)
+        if err_path in exact_paths or err_resolved in exact_resolved:
+            return True
+        if scripts_dir is not None and (
+            err_path == scripts_dir or err_path.is_relative_to(scripts_dir)
+        ):
+            return True
+        if scripts_resolved is not None and (
+            err_resolved == scripts_resolved or err_resolved.is_relative_to(scripts_resolved)
+        ):
+            return True
+    return False
+
+
+@app.command("scan")
+def scan(
+    config: Annotated[
+        list[Path] | None,
+        typer.Option("--config", help="Path to an MCP config file to scan (repeatable)."),
+    ] = None,
+    schema_file: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--schema-file",
+            help="Path to an offline MCP tool schema JSON file or directory (repeatable).",
+        ),
+    ] = None,
+    skills_dir: Annotated[
+        list[Path] | None,
+        typer.Option("--skills-dir", help="Path to a skills or rules directory (repeatable)."),
+    ] = None,
+    no_configs: Annotated[
+        bool,
+        typer.Option("--no-configs", help="Skip MCP configuration scanning."),
+    ] = False,
+    no_skills: Annotated[
+        bool,
+        typer.Option("--no-skills", help="Skip skill and rule scanning."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit VetLock JSON report v1 to stdout."),
+    ] = False,
+    sarif_output: Annotated[
+        bool,
+        typer.Option("--sarif", help="Emit SARIF 2.1.0 report to stdout."),
+    ] = False,
+    ci: Annotated[
+        bool,
+        typer.Option("--ci", help="Enable fail-closed CI exit codes."),
+    ] = False,
+    fail_on: Annotated[
+        str,
+        typer.Option(
+            "--fail-on",
+            metavar="{low,medium,high,critical}",
+            help="Minimum severity that causes exit code 1 under --ci.",
+        ),
+    ] = "medium",
+    connect: Annotated[
+        bool,
+        typer.Option(
+            "--connect",
+            help="Explicitly connect to configured MCP servers and inspect live tools/list.",
+        ),
+    ] = False,
+    pins: Annotated[
+        Path | None,
+        typer.Option("--pins", help="Path to a PinStore JSON baseline file to diff against."),
+    ] = None,
+    no_pins: Annotated[
+        bool,
+        typer.Option("--no-pins", help="Disable pin baseline diffing even if pins.json exists."),
+    ] = False,
+    ml: Annotated[
+        bool,
+        typer.Option(
+            "--ml",
+            help="Run optional local Llama Prompt Guard 2 ML prompt-injection classifier.",
+        ),
+    ] = False,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-server timeout in seconds when --connect is used."),
+    ] = 15.0,
+) -> None:
+    """Run an offline static security scan (or explicit --connect/--ml scan) across targets."""
+    if json_output and sarif_output:
+        typer.echo("Error: --json and --sarif are mutually exclusive.", err=True)
+        raise typer.Exit(code=2)
+
+    fail_on_severity = _FAIL_ON_SEVERITIES.get(fail_on.lower())
+    if fail_on_severity is None:
+        typer.echo("Error: --fail-on must be one of: low, medium, high, critical.", err=True)
+        raise typer.Exit(code=2)
+
+    _validate_timeout_and_live(timeout, connect)
+
+    pin_store: PinStore | None
+    if no_pins:
+        pin_store = None
+    elif pins is not None:
+        pin_store = PinStore(pins)
+    else:
+        default_path = default_pins_path()
+        pin_store = PinStore(default_path) if default_path.exists() else None
+
+    classifier = _resolve_classifier(ml)
+
+    configs, schemas, skills, errors, warnings = _discover_targets(
+        config=config,
+        schema_file=schema_file,
+        skills_dir=skills_dir,
+        no_configs=no_configs,
+        no_skills=no_skills,
+    )
+
+    report, _ = _run_evaluation(
+        configs=configs,
+        schemas=schemas,
+        skills=skills,
+        errors=errors,
+        warnings=warnings,
+        pins=pin_store,
+        classifier=classifier,
+        connect=connect,
+        timeout=timeout,
+    )
+
     total_scanned = (
         report.coverage.configs_scanned
         + report.coverage.schemas_scanned
@@ -249,3 +525,194 @@ def scan(
             raise typer.Exit(code=1)
         if report.coverage.has_failures:
             raise typer.Exit(code=3)
+
+
+@app.command("pin")
+def pin(
+    config: Annotated[
+        list[Path] | None,
+        typer.Option("--config", help="Path to an MCP config file to pin with --connect."),
+    ] = None,
+    schema_file: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--schema-file",
+            help="Path to an offline MCP tool schema JSON file or directory (repeatable).",
+        ),
+    ] = None,
+    skills_dir: Annotated[
+        list[Path] | None,
+        typer.Option("--skills-dir", help="Path to a skills or rules directory (repeatable)."),
+    ] = None,
+    no_configs: Annotated[
+        bool,
+        typer.Option("--no-configs", help="Skip MCP configuration discovery."),
+    ] = False,
+    no_skills: Annotated[
+        bool,
+        typer.Option("--no-skills", help="Skip skill and rule discovery."),
+    ] = False,
+    connect: Annotated[
+        bool,
+        typer.Option(
+            "--connect",
+            help="Explicitly connect to configured MCP servers to pin live tools/list.",
+        ),
+    ] = False,
+    ml: Annotated[
+        bool,
+        typer.Option(
+            "--ml",
+            help="Run optional local Llama Prompt Guard 2 ML classifier during pin gating.",
+        ),
+    ] = False,
+    pins: Annotated[
+        Path | None,
+        typer.Option(
+            "--pins",
+            help="Path to the PinStore JSON baseline file (defaults to ~/.vetlock/pins.json).",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Pin targets even when unresolved HIGH or CRITICAL findings are present.",
+        ),
+    ] = False,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-server timeout in seconds when --connect is used."),
+    ] = 15.0,
+) -> None:
+    """Approve and record cryptographic hash baselines for schemas, skills, and live servers."""
+    _validate_timeout_and_live(timeout, connect)
+
+    configs, schemas, skills, errors, warnings = _discover_targets(
+        config=config,
+        schema_file=schema_file,
+        skills_dir=skills_dir,
+        no_configs=no_configs,
+        no_skills=no_skills,
+    )
+
+    classifier = _resolve_classifier(ml)
+
+    report, fetched = _run_evaluation(
+        configs=configs,
+        schemas=schemas,
+        skills=skills,
+        errors=errors,
+        warnings=warnings,
+        pins=None,
+        classifier=classifier,
+        connect=connect,
+        timeout=timeout,
+    )
+
+    total_scanned = (
+        report.coverage.configs_scanned
+        + report.coverage.schemas_scanned
+        + report.coverage.skills_scanned
+    )
+    if total_scanned == 0 and not report.coverage.has_failures:
+        typer.echo("Error: no MCP configs, schemas, or skills found to pin.", err=True)
+        raise typer.Exit(code=2)
+
+    if (
+        not connect
+        and report.coverage.schemas_scanned == 0
+        and report.coverage.skills_scanned == 0
+        and report.coverage.configs_scanned > 0
+        and not report.coverage.has_failures
+    ):
+        typer.echo(
+            "Error: MCP server configs require --connect to fetch live tools for pinning "
+            "(or provide --schema-file / --skills-dir).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    pins_path = pins if pins is not None else default_pins_path()
+    pin_store = PinStore(pins_path)
+
+    for store_warning in pin_store.warnings:
+        typer.echo(f"Warning: {redact_text(store_warning)}", err=True)
+    for scan_warning in report.warnings:
+        typer.echo(f"Warning: {redact_text(scan_warning)}", err=True)
+    for scan_error in report.errors:
+        typer.echo(
+            redact_text(
+                f"Error [{scan_error.target_kind}] {scan_error.path}: {scan_error.message}"
+            ),
+            err=True,
+        )
+
+    blocking_findings = [f for f in report.findings if f.severity >= Severity.HIGH]
+    blocked_items: list[tuple[str, tuple[str, ...]]] = []
+    pinned_labels: list[str] = []
+    pinned_count = 0
+
+    for schema in schemas:
+        label = redact_text(f"{schema.server} ({schema.source})")
+        blocking_rules = _blocking_rule_ids_for_schema(schema, blocking_findings)
+        if blocking_rules and not force:
+            blocked_items.append((label, blocking_rules))
+            continue
+        pin_store.update_server(
+            project_pin_key(schema.server, schema.source),
+            schema.tools,
+            source=schema.source,
+        )
+        pinned_count += 1
+        pinned_labels.append(label)
+
+    for pin_key, (cfg, tools) in fetched.items():
+        label = redact_text(f"{cfg.key} ({cfg.source})")
+        blocking_rules = _blocking_rule_ids_for_server(cfg, blocking_findings)
+        if blocking_rules and not force:
+            blocked_items.append((label, blocking_rules))
+            continue
+        pin_store.update_server(pin_key, tools, source=cfg.source)
+        pinned_count += 1
+        pinned_labels.append(label)
+
+    skill_errors = [err for err in report.errors if err.target_kind == "skill"]
+
+    for skill in skills:
+        label = redact_text(f"{skill.key} ({skill.path})")
+        blocking_rules = _blocking_rule_ids_for_skill(skill, blocking_findings)
+        if blocking_rules and not force:
+            blocked_items.append((label, blocking_rules))
+            continue
+        if _skill_has_unreadable_error(skill, skill_errors):
+            typer.echo(
+                f"Skipping pin for {label}: unreadable skill or companion script.",
+                err=True,
+            )
+            continue
+        pin_store.update_skill(project_pin_key(skill.key, skill.path), skill)
+        pinned_count += 1
+        pinned_labels.append(label)
+
+    if pinned_count > 0:
+        pin_store.save()
+        safe_pins_path = redact_text(str(pins_path))
+        summary_lines = [
+            f"Pinned {pinned_count} target(s) to {safe_pins_path}:",
+            *(f"  - {label}" for label in pinned_labels),
+        ]
+        _write_stdout_utf8("\n".join(summary_lines))
+
+    if blocked_items and not force:
+        typer.echo(
+            f"Refused to pin {len(blocked_items)} target(s) with unresolved "
+            "HIGH/CRITICAL findings (use --force to override):",
+            err=True,
+        )
+        for label, rule_ids in blocked_items:
+            typer.echo(f"  - {label}: {', '.join(rule_ids)}", err=True)
+        raise typer.Exit(code=1)
+
+    if report.coverage.has_failures:
+        raise typer.Exit(code=3)
