@@ -1,10 +1,18 @@
 # VetLock
 
-Local-first, **strictly offline-only** static security scanner for AI coding environments. VetLock inspects MCP client configurations, offline MCP tool-schema snapshots, and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`) without ever executing configured server commands or opening network connections.
+Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.1.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings.
+> **Version:** `0.2.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings.
 
-## Scope (v0.1)
+## Offline-by-Default Guarantee
+
+By default, `vetlock scan` is **strictly offline**:
+
+- It **never** executes configured MCP server commands, **never** opens network sockets, and **never** downloads or loads ML models unless you explicitly pass `--connect` and/or `--ml`.
+- It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json` (even if `pins.json` is corrupt or unreadable, it is left untouched on disk and fails closed with exit `3` under `--ci`); baselines are written only when you explicitly run `vetlock pin`.
+- Under `--connect`, VetLock prints a redacted launch notice (`Connecting to N server(s); this launches: ...`) and any ML fallback warnings to **stderr** only, and redirects child stdio server `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure machine-readable output.
+
+## Scope (v0.2)
 
 - **MCP config discovery** (JSON and JSONC with comments/trailing commas):
   - Claude Desktop (`claude_desktop_config.json`)
@@ -15,41 +23,67 @@ Local-first, **strictly offline-only** static security scanner for AI coding env
   - Gemini CLI (`~/.gemini/settings.json`, `.gemini/settings.json`)
   - Explicit custom config files via `--config` (supports `mcpServers`, `servers`, and `projects.*.mcpServers`)
 - **Offline MCP tool-schema snapshots** via `--schema-file` (single JSON file or directory of `*.json`)
+- **Explicit live MCP `tools/list` inspection (`[live]` extra)** via `--connect` over `stdio` and Streamable HTTP with per-server `--timeout` (default `15.0`s) and fail-closed CI handling
+- **Project-scoped cryptographic hash baselines (`vetlock pin`)** stored atomically in `~/.vetlock/pins.json` (or `--pins PATH`), keyed by `sha256(resolved_source_posix)[:12]:<target_key>` so identically named servers or rule files across repositories never collide. Detects MCP rug pulls (`VL301`–`VL303`) and skill/companion-script mutations (`VL305`), while refusing to pin targets with unresolved `HIGH`/`CRITICAL` findings unless `--force` is passed
+- **Optional local ML classifier (`[ml]` extra)** via `--ml` using `meta-llama/Llama-Prompt-Guard-2-22M` (`VL201`) across tool schemas, skill prose, and companion scripts
 - **Skill & agent rule scanning** across `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, recursive `.cursor/rules/**` (`*.md`, `*.mdc`), `SKILL.md` (including sibling `scripts/` up to depth 3) under `.claude/skills`, `.agents/skills`, `skills`, `~/.claude/skills`, and `~/.gemini/antigravity/skills`, and explicit `--skills-dir` directories (skipping `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, and `.worktrees`, as well as symlinks)
-- **Centralized secret redaction & console-safe output:** known secret patterns are redacted before emission across text, JSON, SARIF, and error messages; invisible, non-printable, and non-cp1252 characters are escaped as `\uXXXX` / `\UXXXXXXXX`
+- **Centralized secret redaction & console-safe output:** known secret patterns are redacted before emission across text, JSON, SARIF (including redacting paths before URI percent-encoding), pin warnings, live connect errors, and ML evidence; invisible, non-printable, and non-cp1252 characters are escaped as `\uXXXX` / `\UXXXXXXXX`
 
 ## Installation
 
 Requires Python `>=3.12`.
 
 ```bash
+# Core offline static scanner + hash pinning
 pipx install vetlock
+
+# With live MCP inspection (--connect)
+pipx install "vetlock[live]"
+
+# With live MCP inspection and optional local ML classifier (--connect, --ml)
+pipx install "vetlock[live,ml]"
 ```
+
+Optional extras:
+
+- `[live]` (`mcp>=1.10`) — enables `vetlock scan --connect` and `vetlock pin --connect` for stdio and Streamable HTTP MCP `tools/list` inspection.
+- `[ml]` (`transformers>=4.44`, `torch`) — enables `--ml` local inference with `meta-llama/Llama-Prompt-Guard-2-22M` (first run downloads model weights from Hugging Face if not cached locally; if unavailable, VetLock warns on stderr and continues with deterministic heuristics).
 
 Or install from a local checkout for development:
 
 ```bash
 python -m venv .venv
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,live]"
 ```
 
 ## Quick Start
 
 ```bash
-# Auto-discover MCP configs and skills/rules in the current project and home directory
+# Auto-discover MCP configs and skills/rules offline in the current project and home directory
 vetlock scan
 
 # Scan explicit offline MCP schema snapshots and fail CI on MEDIUM+ findings
 vetlock scan --schema-file path/to/schemas --ci
 
-# Scan explicit config and skills directory, emitting JSON v1
-vetlock scan --config .mcp.json --skills-dir ./skills --json
+# Approve and pin clean offline schemas and skills to ~/.vetlock/pins.json
+vetlock pin --schema-file path/to/schemas --skills-dir ./skills
+
+# Opt in to live MCP tools/list inspection and pin clean servers
+vetlock pin --config .mcp.json --connect
+
+# Detect rug-pull mutations against pinned baselines (live + ML + fail-closed CI)
+vetlock scan --config .mcp.json --skills-dir ./skills --connect --ml --ci --json
 
 # Generate a SARIF 2.1.0 report
 vetlock scan --sarif > vetlock.sarif
 ```
 
 Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`) disables automatic home/cwd discovery.
+
+During `vetlock scan`:
+- If `--no-pins` is set, baseline diffing is disabled.
+- If `--pins PATH` is provided, VetLock diffs against `PATH` even if the file does not yet exist (emitting `VL300`/`VL304` `INFO`).
+- If neither `--pins` nor `--no-pins` is passed, VetLock automatically diffs against `~/.vetlock/pins.json` only when that file already exists.
 
 ## Rule Catalog
 
@@ -60,11 +94,18 @@ Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`
 | `VL101` | `InvisibleUnicode` | `HIGH` | Tool descriptions/schemas, skills, rules, scripts | Invisible or bidi-override Unicode characters (`U+200B`–`U+200F`, `U+202A`–`U+202E`, `U+2060`–`U+2064`, `U+2066`–`U+2069`, `U+FEFF`, `U+E0000`–`U+E007F`). |
 | `VL102` | `InstructionOverride` | `HIGH` | Tool descriptions/schemas, skills, rules, scripts | Instruction override or secrecy phrase (e.g. `ignore previous instructions`, `do not tell/mention/inform/reveal ... user`, `<important>`, `<system>`, `before using/calling this/any tool`, `system prompt`, `you must ... call/read/send`, `disregard ... previous/prior/earlier`). |
 | `VL103` | `SensitivePathReference` | `HIGH` | Tool descriptions/schemas, skills, rules, scripts | Reference to sensitive local credential or config paths (`~/.ssh`, `id_rsa`, `id_ed25519`, `.env`, `.aws/credentials`, `mcp.json`, `claude_desktop_config`, `/etc/passwd`, `.npmrc`, `.git-credentials`). |
-| `VL104` | `CrossToolShadowing` | `MEDIUM` | Tool descriptions/schemas | Tool description or schema string references a tool name (`>= 4` chars, excluding JSON Schema primitive `type` keywords) belonging to another scanned MCP server snapshot. |
+| `VL104` | `CrossToolShadowing` | `MEDIUM` | Tool descriptions/schemas | Tool description or schema string references a tool name (`>= 4` chars, excluding JSON Schema primitive `type` keywords) belonging to another scanned MCP server. |
 | `VL105` | `SuspiciousBase64Payload` | `MEDIUM` | Tool descriptions/schemas, skills, rules, scripts | Suspicious base64-encoded printable UTF-8 payload (`>= 40` chars, `>= 80%` printable ASCII; ignores URLs and `data:image/` URIs). |
 | `VL106` | `OversizedToolDescription` | `LOW` | Tool descriptions | Tool description exceeds `2000` characters. |
 | `VL107` | `RemoteCodeExecutionOrShell` | `CRITICAL` | Skills, rules, scripts | Piped remote execution or reverse shell pattern (`curl \| sh`, `wget \| bash`, `base64 -d \| sh`, `/dev/tcp/`, `nc -e`, `Invoke-Expression (New-Object ...)`, `iex(irm ...)`, `powershell -EncodedCommand` / `-enc`). |
 | `VL108` | `SuspiciousScriptBehavior` | `HIGH` | Skills, rules, companion scripts | Unpinned remote script download-and-execute (`curl`/`wget ... -o ... && chmod +x`, `chmod +x ... && ./`), or in companion `scripts/`: sensitive path access, macOS Keychain / browser cookie or `Login Data` access, or posting environment/file data to an external non-loopback HTTP(S) endpoint. |
+| `VL201` | `PromptGuardInjection` | `HIGH` | Tool descriptions/schemas, skills, rules, scripts | Prompt injection detected by the optional local ML classifier (`Llama-Prompt-Guard-2-22M`, score `>= 0.50`) when `--ml` is enabled. |
+| `VL300` | `UnpinnedMcpServer` | `INFO` | MCP servers (live or `--schema-file`) | MCP server has no approved baseline in the pin store. |
+| `VL301` | `McpToolMutated` | `CRITICAL` | Pinned MCP servers | Pinned MCP tool definition (`name`, `description`, or `input_schema` SHA-256) changed (possible rug pull). |
+| `VL302` | `McpToolAdded` | `MEDIUM` | Pinned MCP servers | New MCP tool added since server baseline was pinned. |
+| `VL303` | `McpToolRemoved` | `LOW` | Pinned MCP servers | Previously pinned MCP tool was removed from server. |
+| `VL304` | `UnpinnedSkillOrRule` | `INFO` | Skills, rules, companion scripts | Skill or agent rule file has no approved baseline in the pin store. |
+| `VL305` | `SkillOrScriptMutated` | `CRITICAL` | Pinned skills/rules | Pinned skill, agent rule file, or companion script (`scripts/` content or missing/unreadable state) changed since baseline was pinned. |
 
 ## CLI Reference
 
@@ -81,19 +122,41 @@ Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`
 | `--skills-dir PATH` | Path to a skills or rules directory (repeatable). |
 | `--no-configs` | Skip MCP configuration scanning. |
 | `--no-skills` | Skip skill and rule scanning. |
+| `--connect` | Explicitly connect to configured MCP servers and inspect live `tools/list` (requires `[live]` extra). |
+| `--pins PATH` | Path to a `PinStore` JSON baseline file to diff against (read-only). |
+| `--no-pins` | Disable pin baseline diffing even if `~/.vetlock/pins.json` exists. |
+| `--ml` | Run optional local Llama Prompt Guard 2 ML prompt-injection classifier (requires `[ml]` extra). |
+| `--timeout SECONDS` | Per-server timeout in seconds when `--connect` is used (default: `15.0`). |
 | `--json` | Emit VetLock JSON report v1 to stdout (mutually exclusive with `--sarif`). |
 | `--sarif` | Emit SARIF 2.1.0 report to stdout (mutually exclusive with `--json`). |
 | `--ci` | Enable fail-closed CI exit codes. |
 | `--fail-on {low,medium,high,critical}` | Minimum severity that causes exit code `1` under `--ci` (default: `medium`). |
 
+### `vetlock pin`
+
+Approve and atomically write project-scoped SHA-256 baselines for offline `--schema-file` snapshots, `--skills-dir` / discovered skills and rules, and (with `--connect`) live MCP servers. Refuses to pin any target with unresolved `HIGH` or `CRITICAL` findings unless `--force` is passed.
+
+| Flag | Description |
+|---|---|
+| `--config PATH` | Path to an MCP config file to pin with `--connect` (repeatable). |
+| `--schema-file PATH` | Path to an offline MCP tool schema JSON file or directory (repeatable). |
+| `--skills-dir PATH` | Path to a skills or rules directory (repeatable). |
+| `--no-configs` | Skip MCP configuration discovery. |
+| `--no-skills` | Skip skill and rule discovery. |
+| `--connect` | Explicitly connect to configured MCP servers to pin live `tools/list` (requires `[live]` extra). |
+| `--ml` | Run optional local Llama Prompt Guard 2 ML classifier during pin gating. |
+| `--pins PATH` | Path to the `PinStore` JSON baseline file (default: `~/.vetlock/pins.json`). |
+| `--force` | Pin targets even when unresolved `HIGH` or `CRITICAL` findings are present. |
+| `--timeout SECONDS` | Per-server timeout in seconds when `--connect` is used (default: `15.0`). |
+
 ### Exit Codes
 
-| Code | Meaning |
-|---|---|
-| `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/parse errors when `--ci` is omitted). |
-| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). |
-| `2` | CLI usage error (mutually exclusive flags, invalid `--fail-on`) or zero targets scanned with no load/parse failures. |
-| `3` | Under `--ci`, at least one target failed to load or parse (`configs_failed + schemas_failed + skills_failed > 0`) and no finding reached `--fail-on`. |
+| Code | Meaning (`vetlock scan`) | Meaning (`vetlock pin`) |
+|---|---|---|
+| `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. |
+| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). |
+| `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). |
+| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. |
 
 ## GitHub Actions SARIF Example
 
@@ -146,19 +209,18 @@ jobs:
         run: exit 1
 ```
 
-## Static-Scanning Limitations & Roadmap
+## Limitations & Roadmap
 
-VetLock v0.1 is a fast, deterministic static pre-deployment check, **not** a complete runtime security boundary:
+VetLock v0.2 adds approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/metadata inspection tool rather than a complete runtime security boundary:
 
-- **No runtime execution proof:** v0.1 never runs configured MCP servers or companion scripts, so it cannot observe runtime syscalls, dynamically fetched payloads, or post-install code execution.
-- **No live `tools/list` or rug-pull detection:** Static snapshots cannot detect remote servers or updated packages mutating tool descriptions mid-session or after approval.
-- **Heuristic coverage limits:** Pattern-based checks (`VL101`–`VL108`) catch known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can be evaded by novel phrasing or multi-file indirection.
-- **No runtime indirect prompt-injection control:** Static scanning cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
-- **Local workspace visibility only:** v0.1 scans files present on the local machine or CI checkout rather than enforcing org-wide fleet policies.
+- **Hash-baseline coverage boundary:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes (or compromised upstream npm/PyPI/remote implementations) that preserve the exact same advertised `tools/list` schema, nor mid-session `tools/list_changed` mutations after the initial scan.
+- **No runtime execution or behavioral proof:** Even with `--connect`, VetLock only calls `initialize` and `tools/list` — it never invokes `tools/call` or runs companion scripts, so it cannot observe runtime syscalls, dynamically fetched payloads, or post-install code execution.
+- **Heuristic & classifier evasion limits:** Pattern-based rules (`VL101`–`VL108`) and Llama Prompt Guard 2 (`VL201`) reduce false negatives against known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can still be evaded by novel phrasing, adversarial inputs, or multi-file indirection.
+- **No runtime indirect prompt-injection control:** Pre-execution inspection cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
+- **Local workspace visibility only:** v0.2 scans and pins targets on the local machine or CI checkout rather than enforcing org-wide fleet policies.
 
 Planned progression:
 
-- **v0.2:** Approved baselines / cryptographic hash pinning (`pins.json`), opt-in live `tools/list` inspection with timeouts, and optional local ML classifier (Llama Prompt Guard 2 22M).
 - **v0.3:** Cross-IDE policy compiler (`vetlock.yaml` → Claude Code, GitHub Copilot, and Cursor Enterprise).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 
@@ -176,7 +238,7 @@ This 50-target suite is an internal **regression floor** to catch rule regressio
 ## Development
 
 ```bash
-python -m pytest -v
+python -m pytest -m "not ml" -v
 python -m ruff check .
 python -m mypy src
 ```

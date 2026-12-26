@@ -156,6 +156,8 @@ def _parse_server_entry(
     name: object,
     entry: object,
     source: Path,
+    *,
+    scope: str | None = None,
 ) -> ServerConfig:
     if not isinstance(name, str) or not name:
         raise ValueError("Server name must be a non-empty string")
@@ -200,6 +202,7 @@ def _parse_server_entry(
         env=env,
         url=url,
         headers=headers,
+        scope=scope,
     )
 
 
@@ -208,11 +211,13 @@ def _parse_server_mapping(
     raw_servers: object,
     source: Path,
     label: str,
+    *,
+    scope: str | None = None,
 ) -> list[ServerConfig]:
     if not isinstance(raw_servers, dict):
         raise ValueError(f"Expected {label!r} to be a JSON object in {source.name}")
     return [
-        _parse_server_entry(client, name, entry, source)
+        _parse_server_entry(client, name, entry, source, scope=scope)
         for name, entry in raw_servers.items()
     ]
 
@@ -243,12 +248,14 @@ def load_config_file(path: Path, client: str) -> list[ServerConfig]:
                     f"Expected project entry {safe_dir!r} to be a JSON object in {path.name}"
                 )
             if "mcpServers" in proj_cfg:
+                proj_scope = str(proj_dir)
                 configs.extend(
                     _parse_server_mapping(
                         client,
                         proj_cfg["mcpServers"],
                         path,
-                        f"projects[{redact_text(str(proj_dir))}].mcpServers",
+                        f"projects[{redact_text(proj_scope)}].mcpServers",
+                        scope=proj_scope,
                     )
                 )
 

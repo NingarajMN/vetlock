@@ -82,6 +82,38 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
             "or data exfiltration pattern detected."
         ),
     },
+    "VL201": {
+        "name": "PromptGuardInjection",
+        "shortDescription": (
+            "Prompt injection detected by local ML classifier (Llama Prompt Guard 2)."
+        ),
+    },
+    "VL300": {
+        "name": "UnpinnedMcpServer",
+        "shortDescription": "MCP server has no approved baseline in the pin store.",
+    },
+    "VL301": {
+        "name": "McpToolMutated",
+        "shortDescription": "Pinned MCP tool definition changed (possible rug pull).",
+    },
+    "VL302": {
+        "name": "McpToolAdded",
+        "shortDescription": "New MCP tool added since server baseline was pinned.",
+    },
+    "VL303": {
+        "name": "McpToolRemoved",
+        "shortDescription": "Previously pinned MCP tool was removed from server.",
+    },
+    "VL304": {
+        "name": "UnpinnedSkillOrRule",
+        "shortDescription": "Skill or agent rule file has no approved baseline in the pin store.",
+    },
+    "VL305": {
+        "name": "SkillOrScriptMutated",
+        "shortDescription": (
+            "Pinned skill, rule file, or companion script changed since baseline was pinned."
+        ),
+    },
 }
 
 _SEVERITY_STYLES: dict[Severity, str] = {
@@ -130,14 +162,15 @@ def _console_safe(value: str) -> str:
 
 def _to_sarif_uri(path: Path) -> str:
     """Return a redacted, RFC 3986-encoded SARIF URI across Windows and POSIX paths."""
-    if path.is_absolute():
-        uri = path.as_uri()
+    safe_raw = redact_text(str(path))
+    safe_path = Path(safe_raw)
+    win_path = PureWindowsPath(safe_raw)
+    if safe_path.is_absolute():
+        uri = safe_path.as_uri()
+    elif win_path.is_absolute():
+        uri = "file:///" + quote(win_path.as_posix().lstrip("/"), safe="/:")
     else:
-        win_path = PureWindowsPath(str(path))
-        if win_path.is_absolute():
-            uri = "file:///" + quote(win_path.as_posix().lstrip("/"), safe="/:")
-        else:
-            uri = quote(path.as_posix().replace("\\", "/"), safe="/-._~")
+        uri = quote(safe_path.as_posix().replace("\\", "/"), safe="/-._~")
     return redact_text(uri)
 
 

@@ -40,6 +40,7 @@ class ServerConfig:
     env: Mapping[str, str] = field(default_factory=dict)
     url: str | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
+    scope: str | None = None
 
     @property
     def key(self) -> str:
