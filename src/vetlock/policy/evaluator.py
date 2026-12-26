@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 from collections.abc import Sequence
+from urllib.parse import SplitResult, urlsplit
 
 from vetlock.models import Finding, ServerConfig, Severity, SkillArtifact
 from vetlock.pins import skill_hash
@@ -14,13 +15,95 @@ __all__ = [
 ]
 
 
+def _default_port(scheme: str) -> int | None:
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _split_url_pattern(pattern: str) -> SplitResult | None:
+    try:
+        parts = urlsplit(pattern)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        return None
+    return parts
+
+
+def _url_matches(url: str, pattern: str) -> bool:
+    """Match URL against a pattern component-by-component without crossing boundaries."""
+    cfg_parts = _split_url_pattern(url)
+    rule_parts = _split_url_pattern(pattern)
+    if cfg_parts is None or rule_parts is None:
+        return False
+
+    cfg_scheme = cfg_parts.scheme.lower()
+    rule_scheme = rule_parts.scheme.lower()
+    if cfg_scheme != rule_scheme:
+        return False
+
+    # Reject userinfo (@) in candidate URL unless the rule explicitly specifies userinfo.
+    rule_has_userinfo = rule_parts.username is not None or rule_parts.password is not None
+    cfg_has_userinfo = cfg_parts.username is not None or cfg_parts.password is not None
+    if cfg_has_userinfo and not rule_has_userinfo:
+        return False
+    if rule_has_userinfo and (
+        cfg_parts.username != rule_parts.username or cfg_parts.password != rule_parts.password
+    ):
+        return False
+
+    cfg_host = (cfg_parts.hostname or "").lower()
+    rule_host = (rule_parts.hostname or "").lower()
+    if not fnmatch.fnmatchcase(cfg_host, rule_host):
+        return False
+
+    try:
+        cfg_port = cfg_parts.port if cfg_parts.port is not None else _default_port(cfg_scheme)
+        rule_port = rule_parts.port if rule_parts.port is not None else _default_port(rule_scheme)
+    except ValueError:
+        return False
+    if rule_parts.port is not None and cfg_port != rule_port:
+        return False
+    if rule_parts.port is None and cfg_parts.port is not None and cfg_port != rule_port:
+        return False
+
+    cfg_path = cfg_parts.path or "/"
+    rule_path = rule_parts.path or "/"
+    if not fnmatch.fnmatchcase(cfg_path, rule_path):
+        return False
+
+    if rule_parts.query and not fnmatch.fnmatchcase(cfg_parts.query, rule_parts.query):
+        return False
+    return not rule_parts.fragment or fnmatch.fnmatchcase(cfg_parts.fragment, rule_parts.fragment)
+
+
 def matches_server_rule(cfg: ServerConfig, rule: ServerRule) -> bool:
     """Return True when a local MCP server configuration matches a policy ServerRule."""
     if rule.server_url is not None:
-        return cfg.url is not None and fnmatch.fnmatchcase(cfg.url, rule.server_url)
+        return cfg.url is not None and _url_matches(cfg.url, rule.server_url)
     if rule.server_command is not None:
         return cfg.command is not None and [cfg.command, *cfg.args] == rule.server_command
     return cfg.name == rule.server_name
+
+
+def _is_server_allowed(cfg: ServerConfig, allow_rules: Sequence[ServerRule]) -> bool:
+    """Return True only when every configured transport on cfg is allowed."""
+    if cfg.url is not None and cfg.command is not None:
+        url_ok = any(
+            (rule.server_url is not None or rule.server_name is not None)
+            and matches_server_rule(cfg, rule)
+            for rule in allow_rules
+        )
+        cmd_ok = any(
+            (rule.server_command is not None or rule.server_name is not None)
+            and matches_server_rule(cfg, rule)
+            for rule in allow_rules
+        )
+        return url_ok and cmd_ok
+    return any(matches_server_rule(cfg, rule) for rule in allow_rules)
 
 
 def _describe_rule(rule: ServerRule) -> str:
@@ -67,9 +150,7 @@ def evaluate_policy(
             )
             continue
 
-        if policy.strict_managed_only and not any(
-            matches_server_rule(cfg, rule) for rule in policy.allow_mcp
-        ):
+        if policy.strict_managed_only and not _is_server_allowed(cfg, policy.allow_mcp):
             findings.append(
                 Finding(
                     rule_id="VL402",

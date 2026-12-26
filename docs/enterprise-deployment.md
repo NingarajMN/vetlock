@@ -90,7 +90,7 @@ No single IDE enforces every governance control natively. Pairing MDM-deployed n
 
 | Policy Control (`vetlock.yaml`) | Claude Code (`managed-settings.json`) | GitHub Copilot (`managed-settings.json`) | Cursor (`permissions.json`) | `vetlock policy check` (CI / Local) |
 |---|---|---|---|---|
-| `allow_mcp` by `server_url` wildcard | **Supported** (`serverUrl`) | **Supported** (`serverUrl`) | **Unsupported** (requires `cursor_name` or Enterprise Admin) | **Supported** (`fnmatch` against configured URLs) |
+| `allow_mcp` by `server_url` wildcard | **Supported** (`serverUrl`) | **Supported** (`serverUrl`) | **Unsupported** (requires `cursor_name` or Enterprise Admin) | **Supported** (component-scoped scheme/host/path match) |
 | `allow_mcp` by exact `server_command` | **Supported** (`serverCommand`) | **Supported** (`serverCommand`) | **Unsupported** (requires `cursor_name` or Enterprise Admin) | **Supported** (exact `[command, *args]` match) |
 | `allow_mcp` by `server_name` | **Partial** (label only; precedence trap if mixed) | **Partial** (label only) | **Supported** (maps to `<name>:<tool>`) | **Supported** (name match) |
 | `deny_mcp` (overrides `allow_mcp`) | **Supported** (`deniedMcpServers`) | **Supported** (`deniedMcpServers`) | **Unsupported** (use Cursor Enterprise Admin) | **Supported** — `VL401` (`HIGH`) |

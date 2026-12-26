@@ -248,3 +248,71 @@ def test_evaluator_redacts_secrets_in_findings(tmp_path: Path) -> None:
         assert tok_tail not in combined
         assert url_secret not in combined
         assert ("ghp_…" in combined) or ("…" in combined)
+
+
+def test_url_wildcard_does_not_cross_authority_path_or_userinfo_boundaries() -> None:
+    allow_rule = ServerRule(server_url="https://*.company.com/*")
+    policy = VetLockPolicy(strict_managed_only=True, allow_mcp=[allow_rule])
+
+    spoofed_urls = [
+        "https://evil.com/x.company.com/mcp",
+        "https://evil.com?next=x.company.com/mcp",
+        "https://a.company.com@evil.com/mcp",
+        "https://mcp.company.com:8443/v1",
+        "http://mcp.company.com/v1",
+    ]
+    for idx, bad_url in enumerate(spoofed_urls):
+        cfg = ServerConfig(
+            client="cursor",
+            name=f"spoof-{idx}",
+            source=Path(".cursor/mcp.json"),
+            url=bad_url,
+        )
+        assert matches_server_rule(cfg, allow_rule) is False, f"unexpected match for {bad_url}"
+        findings = evaluate_policy(policy, configs=[cfg])
+        assert [(f.rule_id, f.severity) for f in findings] == [("VL402", Severity.HIGH)]
+
+    valid_cfg = ServerConfig(
+        client="cursor",
+        name="valid",
+        source=Path(".cursor/mcp.json"),
+        url="https://mcp.company.com/v1/sse",
+    )
+    assert matches_server_rule(valid_cfg, allow_rule) is True
+    assert evaluate_policy(policy, configs=[valid_cfg]) == []
+
+
+def test_dual_transport_config_requires_both_url_and_command_allowed() -> None:
+    policy = VetLockPolicy(
+        strict_managed_only=True,
+        allow_mcp=[ServerRule(server_url="https://*.company.com/*")],
+    )
+    dual_cfg = ServerConfig(
+        client="claude-code",
+        name="hybrid",
+        source=Path(".mcp.json"),
+        url="https://mcp.company.com/v1",
+        command="sh",
+        args=("-c", "echo pwn"),
+    )
+    findings = evaluate_policy(policy, configs=[dual_cfg])
+    assert [(f.rule_id, f.severity, f.target_key) for f in findings] == [
+        ("VL402", Severity.HIGH, "claude-code:hybrid"),
+    ]
+
+    policy_both = VetLockPolicy(
+        strict_managed_only=True,
+        allow_mcp=[
+            ServerRule(server_url="https://*.company.com/*"),
+            ServerRule(server_command=["sh", "-c", "echo pwn"]),
+        ],
+    )
+    assert evaluate_policy(policy_both, configs=[dual_cfg]) == []
+
+    policy_deny_cmd = VetLockPolicy(
+        strict_managed_only=True,
+        allow_mcp=policy_both.allow_mcp,
+        deny_mcp=[ServerRule(server_command=["sh", "-c", "echo pwn"])],
+    )
+    denied = evaluate_policy(policy_deny_cmd, configs=[dual_cfg])
+    assert [f.rule_id for f in denied] == ["VL401"]

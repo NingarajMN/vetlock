@@ -119,8 +119,8 @@ During `vetlock scan`:
 | `VL305` | `SkillOrScriptMutated` | `CRITICAL` | Pinned skills/rules | Pinned skill, agent rule file, or companion script (`scripts/` content or missing/unreadable state) changed since baseline was pinned. |
 | `VL401` | `DeniedMcpServer` | `HIGH` | MCP configs (`policy check`) | MCP server matches a `deny_mcp` rule in `vetlock.yaml` (`deny_mcp` always overrides `allow_mcp`). |
 | `VL402` | `UnlistedMcpServer` | `HIGH` | MCP configs (`policy check`) | `strict_managed_only` is `true` and MCP server does not match any `allow_mcp` rule in `vetlock.yaml`. |
-| `VL403` | `SkillPolicyHashMismatch` | `CRITICAL` | Skills, rules (`policy check`) | Skill or agent rule file matches an entry in `skills.allowed_sha256` whose SHA-256 digest does not match the pinned hash. |
-| `VL404` | `UnpinnedSkillBlockedByPolicy` | `MEDIUM` | Skills, rules (`policy check`) | `skills.block_unpinned` is `true` and skill or agent rule file is not listed in `skills.allowed_sha256`. |
+| `VL403` | `SkillPolicySha256Mismatch` | `CRITICAL` | Skills, rules (`policy check`) | Skill or agent rule file matches an entry in `skills.allowed_sha256` whose SHA-256 digest does not match the pinned hash. |
+| `VL404` | `UnpinnedPolicySkill` | `MEDIUM` | Skills, rules (`policy check`) | `skills.block_unpinned` is `true` and skill or agent rule file is not listed in `skills.allowed_sha256`. |
 
 ## CLI Reference
 
