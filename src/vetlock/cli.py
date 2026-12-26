@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import sys
 import tempfile
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.table import Table
 
 from vetlock import __version__
 from vetlock.checks.classifier import (
@@ -21,6 +24,7 @@ from vetlock.checks.classifier import (
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
 from vetlock.mcp_client import is_live_available
 from vetlock.models import (
+    CoverageStats,
     Finding,
     SchemaSnapshot,
     ServerConfig,
@@ -30,7 +34,18 @@ from vetlock.models import (
     ToolDef,
 )
 from vetlock.pins import PinStore, default_pins_path, project_pin_key
-from vetlock.redaction import redact_text
+from vetlock.policy import (
+    ALL_TARGETS,
+    CompiledPolicyValidationError,
+    CompileResult,
+    PolicyLoadError,
+    TargetIDE,
+    assert_valid_compiled_target,
+    compile_policy,
+    evaluate_policy,
+    load_policy,
+)
+from vetlock.redaction import redact_finding, redact_text
 from vetlock.report import render_json, render_sarif, render_text
 from vetlock.scanner import ScanReport, run_live_scan, run_offline_scan
 from vetlock.skill_discovery import discover_skills
@@ -40,12 +55,25 @@ app = typer.Typer(
     help="Local-first offline static security scanner for AI coding environments.",
     no_args_is_help=True,
 )
+policy_app = typer.Typer(
+    name="policy",
+    help="Compile cross-IDE managed policies and check local targets against vetlock.yaml.",
+    no_args_is_help=True,
+)
+app.add_typer(policy_app, name="policy")
 
 _FAIL_ON_SEVERITIES: dict[str, Severity] = {
     "low": Severity.LOW,
     "medium": Severity.MEDIUM,
     "high": Severity.HIGH,
     "critical": Severity.CRITICAL,
+}
+_VALID_TARGETS: dict[str, TargetIDE] = {target: target for target in ALL_TARGETS}
+_STATUS_STYLES: dict[str, str] = {
+    "supported": "green",
+    "partial": "yellow",
+    "requires_admin_deployment": "cyan",
+    "unsupported": "bold red",
 }
 
 
@@ -735,3 +763,332 @@ def pin(
 
     if report.coverage.has_failures:
         raise typer.Exit(code=3)
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write UTF-8 JSON to path via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_targets(raw_targets: list[str] | None) -> tuple[TargetIDE, ...]:
+    """Validate and deduplicate --target CLI options while preserving order."""
+    if not raw_targets:
+        return ALL_TARGETS
+    resolved: list[TargetIDE] = []
+    seen: set[TargetIDE] = set()
+    for raw in raw_targets:
+        key = raw.strip().lower()
+        target_ide = _VALID_TARGETS.get(key)
+        if target_ide is None:
+            allowed = ", ".join(ALL_TARGETS)
+            typer.echo(
+                redact_text(
+                    f"Error: unknown --target {raw!r}; expected one of: {allowed}."
+                ),
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if target_ide not in seen:
+            seen.add(target_ide)
+            resolved.append(target_ide)
+    return tuple(resolved)
+
+
+def _compile_result_to_json(
+    *,
+    policy_yaml: Path,
+    out_dir: Path,
+    result: CompileResult,
+    written_paths: Sequence[Path],
+    strict: bool,
+    strict_failed: bool,
+) -> str:
+    """Serialize policy compilation and compatibility report to redacted JSON."""
+    written_set = set(written_paths)
+    all_compat: list[dict[str, str]] = []
+    targets_json: list[dict[str, Any]] = []
+    for compiled in result.targets:
+        output_path = out_dir / compiled.filename
+        compat_entries = [
+            {
+                "ide": item.ide,
+                "control": item.control,
+                "status": item.status,
+                "detail": redact_text(item.detail),
+            }
+            for item in compiled.compatibility
+        ]
+        all_compat.extend(compat_entries)
+        targets_json.append(
+            {
+                "ide": compiled.ide,
+                "filename": compiled.filename,
+                "output_path": redact_text(str(output_path)),
+                "written": output_path in written_set,
+                "compatibility": compat_entries,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "version": 1,
+        "policy_path": redact_text(str(policy_yaml)),
+        "out_dir": redact_text(str(out_dir)),
+        "strict": strict,
+        "strict_failed": strict_failed,
+        "has_unsupported": result.has_unsupported,
+        "written_files": [redact_text(str(p)) for p in written_paths],
+        "targets": targets_json,
+        "compatibility": all_compat,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _render_compile_text(
+    *,
+    result: CompileResult,
+    written_paths: Sequence[Path],
+    strict_failed: bool,
+    console: Console,
+) -> None:
+    """Render Policy Compatibility Report table and written paths to console."""
+    table = Table(title="Policy Compatibility Report")
+    table.add_column("IDE", style="bold")
+    table.add_column("Control")
+    table.add_column("Status")
+    table.add_column("Detail")
+
+    for compiled in result.targets:
+        for item in compiled.compatibility:
+            style = _STATUS_STYLES.get(item.status, "")
+            status_cell = f"[{style}]{item.status}[/{style}]" if style else item.status
+            table.add_row(item.ide, item.control, status_cell, redact_text(item.detail))
+
+    console.print(table)
+    if strict_failed:
+        console.print(
+            "[bold red]Strict mode failed:[/bold red] "
+            f"{len(result.unsupported_items)} unsupported control(s) detected; "
+            "wrote 0 files."
+        )
+    elif written_paths:
+        console.print(f"Wrote {len(written_paths)} compiled policy file(s):")
+        for path in written_paths:
+            console.print(f"  - {redact_text(str(path))}")
+
+
+@policy_app.command("compile")
+def policy_compile(
+    policy_yaml: Annotated[
+        Path,
+        typer.Argument(help="Path to a canonical vetlock.yaml policy file."),
+    ],
+    out_dir: Annotated[
+        Path,
+        typer.Option("--out-dir", help="Output directory for compiled IDE policy files."),
+    ] = Path("./compiled-policies"),
+    target: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--target",
+            metavar="{claude-code,copilot,cursor}",
+            help="Target IDE to compile for (repeatable; defaults to all targets).",
+        ),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Fail closed (exit 1) and write zero files if any control is unsupported.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON compilation report to stdout."),
+    ] = False,
+) -> None:
+    """Compile vetlock.yaml into validated native managed configs for supported IDEs."""
+    selected_targets = _resolve_targets(target)
+
+    try:
+        policy = load_policy(policy_yaml)
+    except PolicyLoadError as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    result = compile_policy(policy, targets=selected_targets)
+
+    for compiled in result.targets:
+        try:
+            assert_valid_compiled_target(compiled)
+        except CompiledPolicyValidationError as exc:
+            typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+            raise typer.Exit(code=2) from None
+
+    strict_failed = strict and result.has_unsupported
+    written_paths: list[Path] = []
+    if not strict_failed:
+        for compiled in result.targets:
+            dest = out_dir / compiled.filename
+            try:
+                _write_json_atomic(dest, compiled.payload)
+            except OSError as exc:
+                typer.echo(
+                    f"Error: failed to write compiled policy {redact_text(str(dest))}: "
+                    f"{redact_text(str(exc))}",
+                    err=True,
+                )
+                raise typer.Exit(code=2) from None
+            written_paths.append(dest)
+
+    if json_output:
+        _write_stdout_utf8(
+            _compile_result_to_json(
+                policy_yaml=policy_yaml,
+                out_dir=out_dir,
+                result=result,
+                written_paths=written_paths,
+                strict=strict,
+                strict_failed=strict_failed,
+            )
+        )
+    else:
+        _render_compile_text(
+            result=result,
+            written_paths=written_paths,
+            strict_failed=strict_failed,
+            console=Console(),
+        )
+
+    if strict_failed:
+        raise typer.Exit(code=1)
+
+
+@policy_app.command("check")
+def policy_check(
+    policy_yaml: Annotated[
+        Path,
+        typer.Argument(help="Path to a canonical vetlock.yaml policy file."),
+    ],
+    config: Annotated[
+        list[Path] | None,
+        typer.Option("--config", help="Path to an MCP config file to check (repeatable)."),
+    ] = None,
+    skills_dir: Annotated[
+        list[Path] | None,
+        typer.Option("--skills-dir", help="Path to a skills or rules directory (repeatable)."),
+    ] = None,
+    no_configs: Annotated[
+        bool,
+        typer.Option("--no-configs", help="Skip MCP configuration checking."),
+    ] = False,
+    no_skills: Annotated[
+        bool,
+        typer.Option("--no-skills", help="Skip skill and rule checking."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit VetLock JSON report v1 to stdout."),
+    ] = False,
+    sarif_output: Annotated[
+        bool,
+        typer.Option("--sarif", help="Emit SARIF 2.1.0 report to stdout."),
+    ] = False,
+    ci: Annotated[
+        bool,
+        typer.Option("--ci", help="Enable fail-closed CI exit codes."),
+    ] = False,
+    fail_on: Annotated[
+        str,
+        typer.Option(
+            "--fail-on",
+            metavar="{low,medium,high,critical}",
+            help="Minimum severity that causes exit code 1 under --ci.",
+        ),
+    ] = "medium",
+) -> None:
+    """Evaluate local MCP configs and workspace skills offline against vetlock.yaml."""
+    if json_output and sarif_output:
+        typer.echo("Error: --json and --sarif are mutually exclusive.", err=True)
+        raise typer.Exit(code=2)
+
+    fail_on_severity = _FAIL_ON_SEVERITIES.get(fail_on.lower())
+    if fail_on_severity is None:
+        typer.echo("Error: --fail-on must be one of: low, medium, high, critical.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        policy = load_policy(policy_yaml)
+    except PolicyLoadError as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    configs, _schemas, skills, errors, warnings = _discover_targets(
+        config=config,
+        schema_file=None,
+        skills_dir=skills_dir,
+        no_configs=no_configs,
+        no_skills=no_skills,
+    )
+
+    raw_findings = evaluate_policy(policy, configs=configs, skills=skills)
+    redacted_findings = tuple(
+        sorted(
+            (redact_finding(finding) for finding in raw_findings),
+            key=lambda f: (-int(f.severity), f.rule_id, f.target_key, f.tool or ""),
+        )
+    )
+    redacted_errors = tuple(
+        replace(err, message=redact_text(err.message)) for err in errors
+    )
+    redacted_warnings = tuple(redact_text(w) for w in warnings)
+
+    coverage = CoverageStats(
+        configs_scanned=len(configs),
+        configs_failed=sum(1 for err in redacted_errors if err.target_kind == "config"),
+        schemas_scanned=0,
+        schemas_failed=0,
+        skills_scanned=len(skills),
+        skills_failed=sum(1 for err in redacted_errors if err.target_kind == "skill"),
+    )
+    report = ScanReport(
+        findings=redacted_findings,
+        errors=redacted_errors,
+        warnings=redacted_warnings,
+        coverage=coverage,
+    )
+
+    total_scanned = report.coverage.configs_scanned + report.coverage.skills_scanned
+    if total_scanned == 0 and not report.coverage.has_failures:
+        typer.echo("Error: no MCP configs or skills found to check.", err=True)
+        raise typer.Exit(code=2)
+
+    if json_output:
+        _write_stdout_utf8(render_json(report))
+    elif sarif_output:
+        _write_stdout_utf8(render_sarif(report))
+    else:
+        render_text(report, Console())
+
+    if ci:
+        max_severity = report.max_severity()
+        if max_severity is not None and max_severity >= fail_on_severity:
+            raise typer.Exit(code=1)
+        if report.coverage.has_failures:
+            raise typer.Exit(code=3)

@@ -62,7 +62,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.2.0" in result.output
+    assert "0.3.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -1411,3 +1411,313 @@ def test_pin_does_not_save_skill_with_unreadable_companion_script(
     assert "Access is denied" in result.stderr
     assert save_calls == 0
     assert not pins_path.exists()
+
+
+def _write_policy_yaml(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_policy_compile_writes_three_valid_json_files_and_json_report(tmp_path: Path) -> None:
+    policy_path = _write_policy_yaml(
+        tmp_path / "vetlock.yaml",
+        """
+version: 1
+strict_managed_only: true
+allow_mcp:
+  - server_url: "https://*.mcp.company.com/*"
+    cursor_name: "company-gateway"
+    tools: ["*"]
+  - server_command: ["npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2"]
+    cursor_name: "postgres"
+    tools: ["query_*", "list_tables"]
+deny_mcp:
+  - server_url: "http://*"
+""".strip()
+        + "\n",
+    )
+    out_dir = tmp_path / "compiled"
+    runner = CliRunner()
+
+    result = runner.invoke(
+        app,
+        ["policy", "compile", str(policy_path), "--out-dir", str(out_dir), "--json"],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["version"] == 1
+    assert payload["strict"] is False
+    assert payload["strict_failed"] is False
+    assert len(payload["written_files"]) == 3
+    assert {t["ide"] for t in payload["targets"]} == {"claude-code", "copilot", "cursor"}
+    assert all(t["written"] is True for t in payload["targets"])
+
+    claude_file = out_dir / "claude-code" / "managed-settings.json"
+    copilot_file = out_dir / "copilot" / "managed-settings.json"
+    cursor_file = out_dir / "cursor" / "permissions.json"
+    assert claude_file.exists()
+    assert copilot_file.exists()
+    assert cursor_file.exists()
+
+    claude_data = json.loads(claude_file.read_text(encoding="utf-8"))
+    assert claude_data["allowManagedMcpServersOnly"] is True
+    assert all(len(entry) == 1 for entry in claude_data["allowedMcpServers"])
+    assert claude_data["deniedMcpServers"] == [{"serverUrl": "http://*"}]
+
+    copilot_data = json.loads(copilot_file.read_text(encoding="utf-8"))
+    assert all(len(entry) == 1 for entry in copilot_data["allowedMcpServers"])
+
+    cursor_data = json.loads(cursor_file.read_text(encoding="utf-8"))
+    assert "postgres:query_*" in cursor_data["mcpAllowlist"]
+    assert "company-gateway:*" in cursor_data["mcpAllowlist"]
+
+
+def test_policy_compile_strict_fails_closed_without_writing_files(tmp_path: Path) -> None:
+    policy_path = _write_policy_yaml(
+        tmp_path / "vetlock.yaml",
+        """
+version: 1
+strict_managed_only: true
+allow_mcp:
+  - server_url: "https://mcp.company.com/*"
+    cursor_name: "company"
+deny_mcp:
+  - server_url: "http://*"
+""".strip()
+        + "\n",
+    )
+    out_dir = tmp_path / "strict-out"
+    runner = CliRunner()
+
+    res_json = runner.invoke(
+        app,
+        [
+            "policy",
+            "compile",
+            str(policy_path),
+            "--out-dir",
+            str(out_dir),
+            "--target",
+            "cursor",
+            "--strict",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 1
+    assert not out_dir.exists()
+    payload = json.loads(res_json.stdout)
+    assert payload["strict"] is True
+    assert payload["strict_failed"] is True
+    assert payload["has_unsupported"] is True
+    assert payload["written_files"] == []
+    assert any(item["status"] == "unsupported" for item in payload["compatibility"])
+
+    res_text = runner.invoke(
+        app,
+        [
+            "policy",
+            "compile",
+            str(policy_path),
+            "--out-dir",
+            str(out_dir),
+            "--target",
+            "cursor",
+            "--strict",
+        ],
+    )
+    assert res_text.exit_code == 1
+    assert not out_dir.exists()
+    assert "Policy Compatibility Report" in res_text.stdout
+    assert "unsupported" in res_text.stdout
+
+
+def test_policy_compile_invalid_yaml_exits_2(tmp_path: Path) -> None:
+    secret_tok = "ghp_" + "Z" * 36
+    bad_policy = _write_policy_yaml(
+        tmp_path / "bad.yaml",
+        f"""
+version: 1
+allow_mcp:
+  - server_url: "https://mcp.company.com/?token={secret_tok}"
+    server_command: ["npx", "foo"]
+""".strip()
+        + "\n",
+    )
+    out_dir = tmp_path / "out"
+    result = CliRunner().invoke(
+        app,
+        ["policy", "compile", str(bad_policy), "--out-dir", str(out_dir)],
+    )
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert not out_dir.exists()
+    assert secret_tok not in result.stderr
+
+
+def test_policy_compile_unknown_target_exits_2(tmp_path: Path) -> None:
+    policy_path = _write_policy_yaml(tmp_path / "vetlock.yaml", "version: 1\n")
+    result = CliRunner().invoke(
+        app,
+        ["policy", "compile", str(policy_path), "--target", "windsurf"],
+    )
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "unknown --target" in result.stderr
+
+
+def test_policy_compile_examples_vetlock_yaml_succeeds(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    example_policy = repo_root / "examples" / "vetlock.yaml"
+    assert example_policy.exists()
+
+    out_dir = tmp_path / "example-out"
+    result = CliRunner().invoke(
+        app,
+        ["policy", "compile", str(example_policy), "--out-dir", str(out_dir), "--json"],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert len(payload["written_files"]) == 3
+    assert (out_dir / "claude-code" / "managed-settings.json").exists()
+    assert (out_dir / "copilot" / "managed-settings.json").exists()
+    assert (out_dir / "cursor" / "permissions.json").exists()
+
+
+def test_policy_check_ci_blocks_denied_and_unlisted_servers_and_passes_approved(
+    tmp_path: Path,
+) -> None:
+    policy_path = _write_policy_yaml(
+        tmp_path / "vetlock.yaml",
+        """
+version: 1
+strict_managed_only: true
+allow_mcp:
+  - server_url: "https://*.mcp.company.com/*"
+  - server_command: ["npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2"]
+deny_mcp:
+  - server_url: "https://blocked.mcp.company.com/*"
+""".strip()
+        + "\n",
+    )
+
+    approved_cfg = _write_json(
+        tmp_path / "approved.json",
+        {
+            "mcpServers": {
+                "gw": {"url": "https://api.mcp.company.com/v1"},
+                "pg": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-postgres@0.6.2"],
+                },
+            }
+        },
+    )
+    bad_cfg = _write_json(
+        tmp_path / "bad.json",
+        {
+            "mcpServers": {
+                "denied-gw": {"url": "https://blocked.mcp.company.com/v1"},
+                "shadow": {"command": "npx", "args": ["-y", "unapproved-mcp"]},
+            }
+        },
+    )
+    runner = CliRunner()
+
+    res_ok = runner.invoke(
+        app,
+        ["policy", "check", str(policy_path), "--config", str(approved_cfg), "--ci", "--json"],
+    )
+    assert res_ok.exit_code == 0
+    ok_payload = json.loads(res_ok.stdout)
+    assert ok_payload["findings"] == []
+    assert ok_payload["coverage"]["configs_scanned"] == 2
+
+    res_bad = runner.invoke(
+        app,
+        ["policy", "check", str(policy_path), "--config", str(bad_cfg), "--ci", "--json"],
+    )
+    assert res_bad.exit_code == 1
+    bad_payload = json.loads(res_bad.stdout)
+    rule_ids = {f["rule_id"] for f in bad_payload["findings"]}
+    assert "VL401" in rule_ids
+    assert "VL402" in rule_ids
+
+
+def test_policy_check_sarif_and_json_pure_stdout(tmp_path: Path) -> None:
+    policy_path = _write_policy_yaml(
+        tmp_path / "vetlock.yaml",
+        """
+version: 1
+strict_managed_only: true
+allow_mcp:
+  - server_command: ["node", "server.js"]
+""".strip()
+        + "\n",
+    )
+    cfg = _clean_config(tmp_path / "mcp.json")
+    runner = CliRunner()
+
+    res_json = runner.invoke(
+        app,
+        ["policy", "check", str(policy_path), "--config", str(cfg), "--json"],
+    )
+    assert res_json.exit_code == 0
+    json_payload = json.loads(res_json.stdout)
+    assert json_payload["version"] == 1
+    assert json_payload["coverage"]["configs_scanned"] == 1
+
+    res_sarif = runner.invoke(
+        app,
+        ["policy", "check", str(policy_path), "--config", str(cfg), "--sarif"],
+    )
+    assert res_sarif.exit_code == 0
+    sarif_payload = json.loads(res_sarif.stdout)
+    assert sarif_payload["version"] == "2.1.0"
+    assert len(sarif_payload["runs"]) == 1
+
+    res_both = runner.invoke(
+        app,
+        ["policy", "check", str(policy_path), "--config", str(cfg), "--json", "--sarif"],
+    )
+    assert res_both.exit_code == 2
+    assert res_both.stdout == ""
+    assert "mutually exclusive" in res_both.stderr
+
+
+def test_policy_check_invalid_policy_malformed_config_and_zero_targets(
+    tmp_path: Path,
+) -> None:
+    bad_policy = _write_policy_yaml(tmp_path / "bad.yaml", "version: 99\n")
+    valid_policy = _write_policy_yaml(tmp_path / "good.yaml", "version: 1\n")
+    cfg = _clean_config(tmp_path / "mcp.json")
+    bad_cfg = tmp_path / "broken.json"
+    bad_cfg.write_text("{not-json", encoding="utf-8")
+    runner = CliRunner()
+
+    res_invalid = runner.invoke(
+        app,
+        ["policy", "check", str(bad_policy), "--config", str(cfg)],
+    )
+    assert res_invalid.exit_code == 2
+    assert res_invalid.stdout == ""
+
+    res_broken = runner.invoke(
+        app,
+        ["policy", "check", str(valid_policy), "--config", str(bad_cfg), "--ci", "--json"],
+    )
+    assert res_broken.exit_code == 3
+    broken_payload = json.loads(res_broken.stdout)
+    assert broken_payload["coverage"]["configs_failed"] == 1
+
+    res_zero = runner.invoke(
+        app,
+        ["policy", "check", str(valid_policy), "--no-configs", "--no-skills"],
+    )
+    assert res_zero.exit_code == 2
+    assert res_zero.stdout == ""
+    assert "no MCP configs or skills" in res_zero.stderr
