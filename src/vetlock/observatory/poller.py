@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from vetlock.mcp_client import LiveDependencyError, fetch_tools
+from vetlock.mcp_client import LiveDependencyError, fetch_tools_with_info
 from vetlock.models import ServerConfig, ToolDef
 from vetlock.observatory.drift import Tier3Reviewer, classify_tool_diff
 from vetlock.observatory.models import DriftEvent, TargetRecord
@@ -128,7 +129,23 @@ def is_opted_out(target: TargetRecord, opt_out_patterns: Sequence[str]) -> bool:
 
         candidate = pattern.rstrip("/")
         if candidate.startswith("*."):
-            domain = candidate[2:].strip(".")
+            rest = candidate[2:]
+            if "/" in rest:
+                if target_parts is None:
+                    continue
+                pat_parts = _normalize_url_parts(f"{target_parts[0]}://{rest}")
+                if pat_parts is None:
+                    continue
+                domain = pat_parts[2]
+                if (
+                    domain
+                    and _matches_domain(target_parts[2], domain)
+                    and target_parts[3] == pat_parts[3]
+                    and (not pat_parts[4] or target_parts[4] == pat_parts[4])
+                ):
+                    return True
+                continue
+            domain = rest.strip(".")
             if domain and target_host is not None and _matches_domain(target_host, domain):
                 return True
             continue
@@ -202,16 +219,46 @@ def _deserialize_tools(tools_json: str, server_key: str) -> list[ToolDef]:
             continue
         raw_schema = item.get("input_schema")
         input_schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else {}
+        raw_name = item.get("name")
+        raw_desc = item.get("description")
         tools.append(
             ToolDef(
                 server_key=server_key,
-                name=str(item.get("name", "")),
-                description=str(item.get("description", "")),
+                name="" if raw_name is None else str(raw_name),
+                description="" if raw_desc is None else str(raw_desc),
                 input_schema=input_schema,
                 source=_OBSERVATORY_SOURCE,
             )
         )
     return tools
+
+
+def _validate_poll_url(url: str) -> str | None:
+    """Reject non-HTTP(S) schemes and non-global IP literals before polling."""
+    cleaned = url.strip()
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        return f"Invalid remote URL: {exc}"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return f"Unsupported remote URL scheme: {scheme or '<missing>'}"
+    host = parsed.hostname
+    if not host:
+        return "Remote URL missing hostname"
+    cleaned_host = host.lower().rstrip(".").strip("[]")
+    try:
+        ip = ipaddress.ip_address(cleaned_host)
+    except ValueError:
+        return None
+    is_global = (
+        ip.ipv4_mapped.is_global
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+        else ip.is_global
+    )
+    if not is_global:
+        return f"Refusing to poll non-global IP address: {cleaned_host}"
+    return None
 
 
 async def poll_targets(
@@ -225,7 +272,6 @@ async def poll_targets(
     concurrency: int = 8,
 ) -> PollSummary:
     """Poll remote MCP targets read-only (initialize + tools/list) and record drift events."""
-    active_fetcher: ToolFetcher = fetch_tools if fetcher is None else fetcher
     selected_targets = (
         store.list_targets(kind="remote_mcp", active_only=True)
         if targets is None
@@ -255,6 +301,17 @@ async def poll_targets(
 
     async def _poll_one(target: TargetRecord) -> tuple[int, int, int, int]:
         async with semaphore:
+            validation_error = _validate_poll_url(target.endpoint_or_pkg)
+            if validation_error is not None:
+                store.record_snapshot(
+                    target.canonical_id,
+                    server_version=None,
+                    tools_sha256="",
+                    tools_json="[]",
+                    error=redact_text(validation_error),
+                )
+                return (1, 0, 1, 0)
+
             cfg = ServerConfig(
                 client="observatory",
                 name=target.canonical_id,
@@ -262,8 +319,12 @@ async def poll_targets(
                 url=target.endpoint_or_pkg,
                 headers={"User-Agent": RESEARCH_USER_AGENT},
             )
+            new_version: str | None = None
             try:
-                fetched_tools = await active_fetcher(cfg, timeout_s)
+                if fetcher is None:
+                    fetched_tools, new_version = await fetch_tools_with_info(cfg, timeout_s)
+                else:
+                    fetched_tools = await fetcher(cfg, timeout_s)
             except LiveDependencyError:
                 raise
             except Exception as exc:
@@ -280,7 +341,6 @@ async def poll_targets(
             ordered_tools = _sort_tools(fetched_tools)
             tools_json = _serialize_tools(ordered_tools)
             new_sha256 = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()
-            new_version: str | None = None
 
             # Perform DB reads/writes synchronously on the event loop thread with no awaits.
             prev = store.latest_successful_snapshot(target.canonical_id)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -64,6 +65,17 @@ def _contains_template_or_space(value: str) -> bool:
     return any(ch in _TEMPLATE_CHARS or ch.isspace() for ch in value)
 
 
+def _is_non_global_ip(host: str) -> bool:
+    cleaned = host.strip("[]")
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return not ip.ipv4_mapped.is_global
+    return not ip.is_global
+
+
 def _is_placeholder_host(host: str, path: str) -> bool:
     if host in _PLACEHOLDER_HOSTS:
         return True
@@ -72,6 +84,8 @@ def _is_placeholder_host(host: str, path: str) -> bool:
     if host.startswith("your-") and host.endswith(".example.com"):
         return True
     if host == "example.com" and not path:
+        return True
+    if _is_non_global_ip(host):
         return True
     # Bare single-label hosts (no dot and not IPv6) cannot be valid public remote hosts.
     return ":" not in host and "." not in host

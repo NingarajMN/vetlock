@@ -59,7 +59,7 @@ _REMOTE_EXEC_RE = re.compile(
 # Non-loopback external HTTP(S) URLs introduced in a schema or description diff.
 _EXTERNAL_URL_RE = re.compile(
     r"https?://(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:/|\s|[\"')]|$))"
-    r"[A-Za-z0-9.-]+",
+    r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])",
     re.IGNORECASE,
 )
 
@@ -296,12 +296,12 @@ def is_benign_typo_or_whitespace(old_text: str, new_text: str) -> bool:
         if _increases_match_count(pattern, old_text, new_text):
             return False
 
-    # Reject any newly added non-alphanumeric symbol outside benign sentence punctuation.
+    # Reject any newly added non-ASCII or non-alphanumeric symbol outside benign punctuation.
     added_counts = Counter(ch for ch in new_text if not ch.isspace()) - Counter(
         ch for ch in old_text if not ch.isspace()
     )
     for ch in added_counts:
-        if not ch.isalnum() and ch not in _BENIGN_PUNCT_CHARS:
+        if not ch.isascii() or (not ch.isalnum() and ch not in _BENIGN_PUNCT_CHARS):
             return False
 
     old_words = list(_WORD_RE.finditer(old_text))
@@ -591,15 +591,17 @@ def _classify_single_tool(
     # Tier 3: optional semantic intent-delta review for suspicious or malicious diffs.
     if reviewer is not None and tier in ("suspicious", "malicious"):
         reviewed_tier, reviewed_summary = reviewer.review_diff(
-            new_tool.name,
-            old_desc,
-            new_tool.description,
+            redact_text(new_tool.name),
+            redact_text(old_desc),
+            redact_text(new_tool.description),
             redacted_added_text,
         )
         tier = reviewed_tier
         summary = reviewed_summary
         if tier == "malicious":
             severity = max(severity, Severity.HIGH)
+        elif tier == "suspicious":
+            severity = Severity.MEDIUM
         elif tier == "noise":
             severity = Severity.INFO
 

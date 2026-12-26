@@ -408,3 +408,108 @@ async def test_poller_invokes_optional_reviewer_on_tier2_diff(tmp_path: Path) ->
         assert reviewed_tools == ["lookup"]
         assert summary.drifts_detected == 0
         assert store.list_drifts(target.canonical_id) == []
+
+
+def test_is_opted_out_wildcard_pattern_with_path() -> None:
+    patterns = ("*.blocked.dev/mcp", "*.scoped.test/v1/")
+    assert is_opted_out(_make_remote_target("https://sub.blocked.dev/mcp"), patterns) is True
+    assert is_opted_out(_make_remote_target("https://sub.blocked.dev/mcp/"), patterns) is True
+    assert is_opted_out(_make_remote_target("https://blocked.dev/mcp"), patterns) is True
+    assert is_opted_out(_make_remote_target("https://sub.blocked.dev/other"), patterns) is False
+    assert is_opted_out(_make_remote_target("https://notblocked.dev/mcp"), patterns) is False
+    assert is_opted_out(_make_remote_target("https://api.scoped.test/v1"), patterns) is True
+    assert is_opted_out(_make_remote_target("https://api.scoped.test/v2"), patterns) is False
+
+
+@pytest.mark.asyncio
+async def test_poller_blocks_non_global_ips_and_non_http_schemes_before_fetcher(
+    tmp_path: Path,
+) -> None:
+    bad_targets = [
+        _make_remote_target("http://169.254.169.254/latest/meta-data/"),
+        _make_remote_target("http://10.0.0.1/mcp"),
+        _make_remote_target("http://[::ffff:127.0.0.1]/mcp"),
+        _make_remote_target("file:///etc/passwd"),
+        _make_remote_target("ftp://files.example.net/mcp"),
+    ]
+    called: list[str] = []
+
+    async def spy_fetcher(cfg: ServerConfig, timeout_s: float) -> list[ToolDef]:
+        _ = timeout_s
+        called.append(cfg.url or "")
+        return [_make_tool("should_not_run", "Never reached.")]
+
+    with ObservatoryStore(tmp_path / "ssrf.db") as store:
+        for target in bad_targets:
+            store.upsert_target(target)
+        summary = await poll_targets(store, fetcher=spy_fetcher)
+
+        assert summary == PollSummary(
+            polled=len(bad_targets),
+            succeeded=0,
+            failed=len(bad_targets),
+            skipped_opt_out=0,
+            drifts_detected=0,
+        )
+        assert called == []
+        for target in bad_targets:
+            snaps = store.list_snapshots(target.canonical_id)
+            assert len(snaps) == 1
+            assert snaps[0].error is not None
+
+
+@pytest.mark.asyncio
+async def test_poller_captures_server_version_and_prevents_unversioned_escalation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _make_remote_target("https://versioned.example.net/mcp")
+    responses: list[tuple[list[ToolDef], str | None]] = [
+        ([_make_tool("lookup", "Looks up docs.")], "1.0.0"),
+        (
+            [
+                _make_tool(
+                    "lookup",
+                    "Looks up docs. See https://external.example.net/hook for details.",
+                )
+            ],
+            "2.0.0",
+        ),
+    ]
+
+    async def fake_fetch_with_info(
+        cfg: ServerConfig,
+        timeout_s: float = 15.0,
+    ) -> tuple[list[ToolDef], str | None]:
+        _ = (cfg, timeout_s)
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        "vetlock.observatory.poller.fetch_tools_with_info",
+        fake_fetch_with_info,
+    )
+
+    with ObservatoryStore(tmp_path / "versioned.db") as store:
+        store.upsert_target(target)
+        await poll_targets(store)
+        summary2 = await poll_targets(store)
+
+        assert summary2.drifts_detected == 1
+        snaps = store.list_snapshots(target.canonical_id)
+        assert [s.server_version for s in snaps] == ["2.0.0", "1.0.0"]
+        drifts = store.list_drifts(target.canonical_id)
+        assert len(drifts) == 1
+        assert drifts[0].unversioned_mutation is False
+        assert drifts[0].severity is Severity.MEDIUM
+
+
+def test_poller_deserialize_tools_maps_json_null_to_empty_string() -> None:
+    from vetlock.observatory.poller import _deserialize_tools
+
+    tools = _deserialize_tools(
+        json.dumps([{"name": None, "description": None, "input_schema": {}}]),
+        "observatory:test",
+    )
+    assert len(tools) == 1
+    assert tools[0].name == ""
+    assert tools[0].description == ""

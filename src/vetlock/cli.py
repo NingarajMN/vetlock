@@ -15,6 +15,7 @@ from typing import Annotated, Any
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from vetlock import __version__
 from vetlock.checks.classifier import (
@@ -54,7 +55,7 @@ from vetlock.policy import (
     load_policy,
 )
 from vetlock.redaction import redact_finding, redact_text
-from vetlock.report import render_json, render_sarif, render_text
+from vetlock.report import _console_safe, render_json, render_sarif, render_text
 from vetlock.scanner import ScanReport, run_live_scan, run_offline_scan
 from vetlock.skill_discovery import discover_skills
 
@@ -1153,9 +1154,13 @@ def observatory_import(
         raise typer.Exit(code=2) from None
 
     Console().print(
-        redact_text(
-            f"Imported/updated {imported} target(s) from {source} "
-            f"(skipped {skipped} invalid) into {db_path}."
+        Text(
+            _console_safe(
+                redact_text(
+                    f"Imported/updated {imported} target(s) from {source} "
+                    f"(skipped {skipped} invalid) into {db_path}."
+                )
+            )
         )
     )
 
@@ -1204,7 +1209,7 @@ def observatory_poll(
     if opt_out_file is not None:
         try:
             opt_out_patterns = load_opt_out_patterns(opt_out_file)
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             typer.echo(
                 f"Error: failed to read opt-out file {redact_text(str(opt_out_file))}: "
                 f"{redact_text(str(exc))}",
@@ -1242,10 +1247,16 @@ def observatory_poll(
         return
 
     Console().print(
-        f"Polled {summary.polled} target(s): "
-        f"{summary.succeeded} succeeded, {summary.failed} failed, "
-        f"{summary.skipped_opt_out} opted out, "
-        f"{summary.drifts_detected} drift event(s) detected."
+        Text(
+            _console_safe(
+                redact_text(
+                    f"Polled {summary.polled} target(s): "
+                    f"{summary.succeeded} succeeded, {summary.failed} failed, "
+                    f"{summary.skipped_opt_out} opted out, "
+                    f"{summary.drifts_detected} drift event(s) detected."
+                )
+            )
+        )
     )
 
 
@@ -1331,12 +1342,12 @@ def observatory_diffs(
         rules_text = redact_text(", ".join(event.rule_ids)) if event.rule_ids else "-"
         unversioned_tag = " [unversioned]" if event.unversioned_mutation else ""
         table.add_row(
-            event.severity.name.lower(),
-            event.tier,
-            redact_text(event.canonical_id),
-            redact_text(event.tool_name),
-            rules_text,
-            f"{redact_text(event.summary)}{unversioned_tag}",
+            Text(_console_safe(event.severity.name.lower())),
+            Text(_console_safe(event.tier)),
+            Text(_console_safe(redact_text(event.canonical_id))),
+            Text(_console_safe(redact_text(event.tool_name))),
+            Text(_console_safe(rules_text)),
+            Text(_console_safe(f"{redact_text(event.summary)}{unversioned_tag}")),
         )
     console.print(table)
 
@@ -1367,4 +1378,6 @@ def observatory_export(
         typer.echo(f"Error: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from None
 
-    Console().print(f"Exported registry index to {redact_text(str(index_path))}")
+    Console().print(
+        Text(_console_safe(redact_text(f"Exported registry index to {index_path}")))
+    )

@@ -17,6 +17,7 @@ __all__ = [
     "LiveDependencyError",
     "ServerConnectError",
     "fetch_tools",
+    "fetch_tools_with_info",
     "is_live_available",
 ]
 
@@ -135,13 +136,22 @@ async def _list_tools_page(
     return await session.list_tools(cursor=cursor)
 
 
+def _extract_server_version(init_result: Any) -> str | None:
+    """Extract a non-empty advertised serverInfo.version string from InitializeResult."""
+    raw_version = getattr(getattr(init_result, "serverInfo", None), "version", None)
+    if isinstance(raw_version, str) and raw_version.strip():
+        return raw_version
+    return None
+
+
 async def _collect_tools(
     session: Any,
     cfg: ServerConfig,
     paginated_params_cls: Any | None = None,
-) -> list[ToolDef]:
+) -> tuple[list[ToolDef], str | None]:
     """Initialize an MCP ClientSession and paginate through ``tools/list``."""
-    await session.initialize()
+    init_result = await session.initialize()
+    server_version = _extract_server_version(init_result)
 
     tools: list[ToolDef] = []
     cursor: str | None = None
@@ -176,7 +186,7 @@ async def _collect_tools(
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 
-    return tools
+    return tools, server_version
 
 
 def _target_description(cfg: ServerConfig) -> str:
@@ -233,8 +243,11 @@ def _raise_mapped_error(
     ) from exc
 
 
-async def fetch_tools(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
-    """Explicitly connect to a configured MCP server and return its advertised tools."""
+async def fetch_tools_with_info(
+    cfg: ServerConfig,
+    timeout_s: float = 15.0,
+) -> tuple[list[ToolDef], str | None]:
+    """Connect to an MCP server and return ``(tools, serverInfo.version)``."""
     if not is_live_available():
         raise LiveDependencyError()
 
@@ -322,3 +335,9 @@ async def fetch_tools(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDe
             exc, cfg=cfg, timeout_s=timeout_s, timed_out=timeout_ctx.expired()
         )
         raise  # pragma: no cover - _raise_mapped_error always raises
+
+
+async def fetch_tools(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
+    """Explicitly connect to a configured MCP server and return its advertised tools."""
+    tools, _ = await fetch_tools_with_info(cfg, timeout_s=timeout_s)
+    return tools

@@ -19,6 +19,7 @@ from vetlock.mcp_client import (
     LiveDependencyError,
     ServerConnectError,
     fetch_tools,
+    fetch_tools_with_info,
     is_live_available,
 )
 from vetlock.models import ServerConfig
@@ -932,3 +933,62 @@ async def test_live_missing_binary_redacts_secret() -> None:
     msg = str(exc_info.value)
     assert secret not in msg
     assert "ghp_…" in msg
+
+
+async def test_fetch_tools_with_info_captures_server_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_responses: list[Any] = [
+        SimpleNamespace(serverInfo=SimpleNamespace(version="1.2.3")),
+        SimpleNamespace(serverInfo=SimpleNamespace(version="")),
+        SimpleNamespace(serverInfo=SimpleNamespace(version="   ")),
+        SimpleNamespace(serverInfo=None),
+        None,
+    ]
+
+    class _VersionedSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _VersionedSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> Any:
+            return init_responses.pop(0)
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name="ping",
+                        description="Pong.",
+                        inputSchema={"type": "object"},
+                    )
+                ],
+                nextCursor=None,
+            )
+
+    _install_modules(monkeypatch, _make_fake_mcp_modules(session_factory=_VersionedSession))
+    cfg = ServerConfig(
+        client="observatory",
+        name="ver-srv",
+        source=Path("mcp.json"),
+        command="python",
+    )
+
+    tools, version = await fetch_tools_with_info(cfg)
+    assert [t.name for t in tools] == ["ping"]
+    assert version == "1.2.3"
+
+    for _ in range(3):
+        tools_none, version_none = await fetch_tools_with_info(cfg)
+        assert [t.name for t in tools_none] == ["ping"]
+        assert version_none is None
+
+    # fetch_tools keeps returning list[ToolDef] unchanged.
+    plain_tools = await fetch_tools(cfg)
+    assert [t.name for t in plain_tools] == ["ping"]

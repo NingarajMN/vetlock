@@ -91,11 +91,13 @@ def _deserialize_tools(tools_json: str, server_key: str) -> list[ToolDef]:
             continue
         raw_schema = item.get("input_schema")
         input_schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else {}
+        raw_name = item.get("name")
+        raw_desc = item.get("description")
         tools.append(
             ToolDef(
                 server_key=server_key,
-                name=str(item.get("name", "")),
-                description=str(item.get("description", "")),
+                name="" if raw_name is None else str(raw_name),
+                description="" if raw_desc is None else str(raw_desc),
                 input_schema=input_schema,
                 source=_OBSERVATORY_SOURCE,
             )
@@ -244,11 +246,14 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
     targets_dir.mkdir(parents=True, exist_ok=True)
 
     index_targets: list[dict[str, Any]] = []
+    active_target_files: set[str] = set()
     for target in targets:
         trust = compute_trust_score(target, store)
         drifts = store.list_drifts(canonical_id=target.canonical_id, limit=_DRIFT_QUERY_LIMIT)
         sha256_prefix = hashlib.sha256(target.canonical_id.encode("utf-8")).hexdigest()[:16]
-        detail_rel_path = f"targets/{sha256_prefix}.json"
+        detail_filename = f"{sha256_prefix}.json"
+        detail_rel_path = f"targets/{detail_filename}"
+        active_target_files.add(detail_filename)
 
         safe_canonical_id = redact_text(target.canonical_id)
         safe_display_name = redact_text(target.display_name)
@@ -299,4 +304,7 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
         "targets": index_targets,
     }
     _write_json_atomic(index_path, index_payload)
+    for existing_file in targets_dir.glob("*.json"):
+        if existing_file.name not in active_target_files:
+            existing_file.unlink(missing_ok=True)
     return index_path

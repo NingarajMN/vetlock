@@ -485,3 +485,66 @@ def test_scoring_grade_boundaries_clamping_and_malformed_tools_json(tmp_path: Pa
         assert clamped_score.score == 0
         assert clamped_score.grade == "F"
         assert clamped_score.drift_count == 3
+
+
+def test_export_registry_json_removes_stale_target_files(tmp_path: Path) -> None:
+    active_target = TargetRecord(
+        canonical_id="remote:https://active.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Active MCP",
+        endpoint_or_pkg="https://active.example.com/mcp",
+        sources=("registry",),
+        active=True,
+    )
+    retired_target = TargetRecord(
+        canonical_id="remote:https://retired.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Retired MCP",
+        endpoint_or_pkg="https://retired.example.com/mcp",
+        sources=("registry",),
+        active=True,
+    )
+    out_dir = tmp_path / "registry-export"
+    db_path = tmp_path / "observatory.db"
+
+    with ObservatoryStore(db_path) as store:
+        store.upsert_target(active_target)
+        store.upsert_target(retired_target)
+        export_registry_json(store, out_dir)
+
+    active_file = out_dir / "targets" / f"{_sha256_prefix(active_target.canonical_id)}.json"
+    retired_file = out_dir / "targets" / f"{_sha256_prefix(retired_target.canonical_id)}.json"
+    stale_orphan = out_dir / "targets" / "deadbeef01234567.json"
+    stale_orphan.write_text("{}", encoding="utf-8")
+    assert active_file.exists()
+    assert retired_file.exists()
+    assert stale_orphan.exists()
+
+    with ObservatoryStore(db_path) as store:
+        store.upsert_target(
+            TargetRecord(
+                canonical_id=retired_target.canonical_id,
+                kind=retired_target.kind,
+                display_name=retired_target.display_name,
+                endpoint_or_pkg=retired_target.endpoint_or_pkg,
+                sources=retired_target.sources,
+                active=False,
+            )
+        )
+        export_registry_json(store, out_dir)
+
+    assert active_file.exists()
+    assert not retired_file.exists()
+    assert not stale_orphan.exists()
+
+
+def test_scoring_deserialize_tools_maps_json_null_to_empty_string() -> None:
+    from vetlock.observatory.scoring import _deserialize_tools
+
+    tools = _deserialize_tools(
+        json.dumps([{"name": None, "description": None, "input_schema": {}}]),
+        "remote:test",
+    )
+    assert len(tools) == 1
+    assert tools[0].name == ""
+    assert tools[0].description == ""

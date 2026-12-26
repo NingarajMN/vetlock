@@ -325,3 +325,27 @@ def test_import_catalog_file_redacts_secrets_in_errors(tmp_path: Path) -> None:
         import_catalog_file(bad_file, "broken", store)
 
     assert "aB3dE6gH9jK1mN4pQ7sT0vW3yZ6cF9iL2oP5" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/mcp",
+        "http://172.16.0.1/mcp",
+        "http://192.168.1.10/mcp",
+        "http://127.0.0.2/mcp",
+        "http://100.64.0.1/mcp",
+        "http://[::ffff:127.0.0.1]/mcp",
+        "http://[::ffff:169.254.169.254]/mcp",
+        "http://[fe80::1]/mcp",
+        "http://[fc00::1]/mcp",
+    ],
+)
+def test_normalize_remote_url_rejects_non_global_ip_literals(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_remote_url(bad_url)
+
+
+def test_normalize_remote_url_allows_public_global_ip() -> None:
+    assert normalize_remote_url("https://93.184.216.34/mcp/") == "https://93.184.216.34/mcp"
