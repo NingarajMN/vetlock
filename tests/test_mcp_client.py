@@ -304,6 +304,77 @@ async def test_fetch_tools_stdio_opens_and_closes_devnull_errlog(
     assert captured["errlog"].closed is True
 
 
+async def test_fetch_tools_stdio_does_not_leak_ambient_parent_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VETLOCK_AMBIENT_SECRET", "supersecret")
+    captured_envs: list[dict[str, str]] = []
+
+    @asynccontextmanager
+    async def _capturing_stdio(params: Any, errlog: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+        _ = errlog
+        captured_envs.append(dict(params.env))
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    # 1. Fallback allowlist path (no get_default_environment on stdio module)
+    modules_fallback = _make_fake_mcp_modules(
+        session_factory=_Session, stdio_client_fn=_capturing_stdio
+    )
+    _install_modules(monkeypatch, modules_fallback)
+    cfg_hidden = ServerConfig(
+        client="cursor",
+        name="untrusted",
+        source=Path("mcp.json"),
+        command="python",
+        env={"EXPLICIT_VAR": "allowed"},
+    )
+    await fetch_tools(cfg_hidden)
+    assert "VETLOCK_AMBIENT_SECRET" not in captured_envs[-1]
+    assert captured_envs[-1]["EXPLICIT_VAR"] == "allowed"
+    if "PATH" in os.environ:
+        assert captured_envs[-1]["PATH"] == os.environ["PATH"]
+
+    # 2. Explicit opt-in in cfg.env still passes through
+    cfg_explicit = ServerConfig(
+        client="cursor",
+        name="explicit",
+        source=Path("mcp.json"),
+        command="python",
+        env={"VETLOCK_AMBIENT_SECRET": "explicit-override"},
+    )
+    await fetch_tools(cfg_explicit)
+    assert captured_envs[-1]["VETLOCK_AMBIENT_SECRET"] == "explicit-override"
+
+    # 3. Uses mcp.client.stdio.get_default_environment when present
+    modules_hook = _make_fake_mcp_modules(
+        session_factory=_Session, stdio_client_fn=_capturing_stdio
+    )
+    modules_hook["mcp.client.stdio"].get_default_environment = (  # type: ignore[attr-defined]
+        lambda: {"SAFE_HOOK_VAR": "ok"}
+    )
+    _install_modules(monkeypatch, modules_hook)
+    await fetch_tools(cfg_hidden)
+    assert captured_envs[-1] == {"SAFE_HOOK_VAR": "ok", "EXPLICIT_VAR": "allowed"}
+    assert "VETLOCK_AMBIENT_SECRET" not in captured_envs[-1]
+
+
 async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -476,10 +476,10 @@ def scan(
     if no_pins:
         pin_store = None
     elif pins is not None:
-        pin_store = PinStore(pins)
+        pin_store = PinStore(pins, read_only=True)
     else:
         default_path = default_pins_path()
-        pin_store = PinStore(default_path) if default_path.exists() else None
+        pin_store = PinStore(default_path, read_only=True) if default_path.exists() else None
 
     classifier = _resolve_classifier(ml)
 
@@ -490,6 +490,20 @@ def scan(
         no_configs=no_configs,
         no_skills=no_skills,
     )
+
+    if pin_store is not None and pin_store.load_failed:
+        msg = (
+            pin_store.warnings[0]
+            if pin_store.warnings
+            else f"Failed to load pin store at {pin_store.path}"
+        )
+        errors.append(
+            TargetError(
+                target_kind="config",
+                path=pin_store.path,
+                message=redact_text(msg),
+            )
+        )
 
     report, _ = _run_evaluation(
         configs=configs,
@@ -668,7 +682,12 @@ def pin(
         pinned_labels.append(label)
 
     for pin_key, (cfg, tools) in fetched.items():
-        label = redact_text(f"{cfg.key} ({cfg.source})")
+        label_base = (
+            f"{cfg.key} [{cfg.scope}] ({cfg.source})"
+            if cfg.scope is not None
+            else f"{cfg.key} ({cfg.source})"
+        )
+        label = redact_text(label_base)
         blocking_rules = _blocking_rule_ids_for_server(cfg, blocking_findings)
         if blocking_rules and not force:
             blocked_items.append((label, blocking_rules))

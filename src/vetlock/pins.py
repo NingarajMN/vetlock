@@ -44,13 +44,22 @@ def _safe_resolve_posix(path: Path) -> str:
         return path.as_posix()
 
 
-def project_pin_key(target_key: str, source: Path | None) -> str:
-    """Build a project-scoped pin key incorporating the canonical source path digest."""
+def project_pin_key(
+    target_key: str,
+    source: Path | None,
+    scope: str | None = None,
+) -> str:
+    """Build a project-scoped pin key incorporating canonical source path and optional scope."""
+    safe_target_key = redact_text(target_key)
     if source is None:
-        return f"nosource:{target_key}"
+        if scope is None:
+            return f"nosource:{safe_target_key}"
+        scope_digest = hashlib.sha256(f"nosource\x00{scope}".encode()).hexdigest()[:12]
+        return f"{scope_digest}:{safe_target_key}"
     resolved_posix = _safe_resolve_posix(source)
-    digest = hashlib.sha256(resolved_posix.encode("utf-8")).hexdigest()[:12]
-    return f"{digest}:{target_key}"
+    hash_input = resolved_posix if scope is None else f"{resolved_posix}\x00{scope}"
+    digest = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:12]
+    return f"{digest}:{safe_target_key}"
 
 
 def tool_hash(tool: ToolDef) -> str:
@@ -159,16 +168,49 @@ def _parse_store_data(
     return servers, skills
 
 
+def _tool_digests_by_name(
+    tools: Sequence[ToolDef],
+) -> tuple[dict[str, str], dict[str, int], dict[str, Path | None]]:
+    """Compute per-name digests (hashing sorted duplicates), counts, and first source."""
+    grouped: dict[str, list[str]] = {}
+    sources: dict[str, Path | None] = {}
+    for tool in tools:
+        grouped.setdefault(tool.name, []).append(tool_hash(tool))
+        sources.setdefault(tool.name, tool.source)
+
+    digests: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for name, item_digests in sorted(grouped.items()):
+        counts[name] = len(item_digests)
+        if len(item_digests) == 1:
+            digests[name] = item_digests[0]
+        else:
+            payload = "dup:" + ",".join(sorted(item_digests))
+            digests[name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digests, counts, sources
+
+
 class PinStore:
     """Persistent, project-scoped hash baseline store for MCP servers and skills."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = path
+        self.read_only = read_only
+        self.load_failed = False
         self.warnings: list[str] = []
         self._servers: dict[str, _ServerEntry] = {}
         self._skills: dict[str, _SkillEntry] = {}
 
-        if not self.path.exists():
+        try:
+            exists = self.path.exists()
+        except OSError as exc:
+            self.load_failed = True
+            self.warnings.append(
+                redact_text(f"Unable to read pin store at {self.path}: {exc}")
+            )
+            return
+
+        if not exists:
             return
 
         try:
@@ -178,6 +220,7 @@ class PinStore:
             self._handle_corrupt_store("Corrupt or unreadable pin store")
             return
         except OSError as exc:
+            self.load_failed = True
             self.warnings.append(
                 redact_text(f"Unable to read pin store at {self.path}: {exc}")
             )
@@ -191,14 +234,29 @@ class PinStore:
         self._servers, self._skills = validated
 
     def _handle_corrupt_store(self, reason: str) -> None:
-        backup = self._backup_corrupt_file()
+        self.load_failed = True
+        self._servers = {}
+        self._skills = {}
+        if self.read_only:
+            self.warnings.append(
+                redact_text(f"{reason} at {self.path}; left untouched in read-only mode")
+            )
+            return
+        try:
+            backup = self._backup_corrupt_file()
+        except OSError as exc:
+            self.warnings.append(
+                redact_text(
+                    f"{reason} at {self.path}; failed to back up ({exc}) "
+                    "and initialized empty baseline"
+                )
+            )
+            return
         self.warnings.append(
             redact_text(
                 f"{reason} at {self.path}; backed up to {backup} and initialized empty baseline"
             )
         )
-        self._servers = {}
-        self._skills = {}
 
     def _backup_corrupt_file(self) -> Path:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -222,8 +280,11 @@ class PinStore:
         source: Path | None = None,
     ) -> list[Finding]:
         """Compare observed MCP tools against the pinned baseline without mutating store."""
+        current_digests, current_counts, current_sources = _tool_digests_by_name(tools)
+        findings: list[Finding] = []
+
         if pin_key not in self._servers:
-            return [
+            findings.append(
                 Finding(
                     rule_id="VL300",
                     severity=Severity.INFO,
@@ -233,16 +294,52 @@ class PinStore:
                     tool=None,
                     source=source,
                 )
-            ]
+            )
+            for name, count in current_counts.items():
+                if count > 1:
+                    findings.append(
+                        Finding(
+                            rule_id="VL301",
+                            severity=Severity.CRITICAL,
+                            target_key=target_key,
+                            message=(
+                                f"Duplicate tool name '{name}' advertised by server "
+                                "(integrity ambiguity)"
+                            ),
+                            evidence=f"count={count} actual={current_digests[name][:12]}",
+                            tool=name,
+                            source=current_sources[name] or source,
+                        )
+                    )
+            return findings
 
         pinned_tools = self._servers[pin_key]["tools"]
-        current_tools = {tool.name: tool for tool in tools}
-        findings: list[Finding] = []
-
-        for name in sorted(set(current_tools) | set(pinned_tools)):
-            if name in current_tools and name in pinned_tools:
-                tool = current_tools[name]
-                actual_digest = tool_hash(tool)
+        for name in sorted(set(current_digests) | set(pinned_tools)):
+            if name in current_digests and current_counts[name] > 1:
+                actual_digest = current_digests[name]
+                ev = (
+                    f"count={current_counts[name]} "
+                    f"expected={pinned_tools[name][:12]} actual={actual_digest[:12]}"
+                    if name in pinned_tools
+                    else f"count={current_counts[name]} actual={actual_digest[:12]}"
+                )
+                findings.append(
+                    Finding(
+                        rule_id="VL301",
+                        severity=Severity.CRITICAL,
+                        target_key=target_key,
+                        message=(
+                            f"Duplicate tool name '{name}' advertised by server "
+                            "(integrity ambiguity)"
+                        ),
+                        evidence=ev,
+                        tool=name,
+                        source=current_sources[name] or source,
+                    )
+                )
+                continue
+            if name in current_digests and name in pinned_tools:
+                actual_digest = current_digests[name]
                 expected_digest = pinned_tools[name]
                 if actual_digest != expected_digest:
                     findings.append(
@@ -258,12 +355,11 @@ class PinStore:
                                 f"expected={expected_digest[:12]} actual={actual_digest[:12]}"
                             ),
                             tool=name,
-                            source=tool.source or source,
+                            source=current_sources[name] or source,
                         )
                     )
-            elif name in current_tools:
-                tool = current_tools[name]
-                actual_digest = tool_hash(tool)
+            elif name in current_digests:
+                actual_digest = current_digests[name]
                 findings.append(
                     Finding(
                         rule_id="VL302",
@@ -272,7 +368,7 @@ class PinStore:
                         message=f"New MCP tool '{name}' added since baseline was pinned",
                         evidence=f"sha256={actual_digest[:12]}",
                         tool=name,
-                        source=tool.source or source,
+                        source=current_sources[name] or source,
                     )
                 )
             else:
@@ -299,10 +395,7 @@ class PinStore:
     ) -> None:
         """Record or update the baseline tool digests for a project-scoped server key."""
         stored_source = redact_text(_safe_resolve_posix(source)) if source is not None else ""
-        stored_tools = {
-            tool.name: tool_hash(tool)
-            for tool in sorted(tools, key=lambda item: item.name)
-        }
+        stored_tools, _, _ = _tool_digests_by_name(tools)
         self._servers[pin_key] = {
             "source": stored_source,
             "tools": stored_tools,

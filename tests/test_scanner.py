@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from vetlock.discovery import load_config_file
 from vetlock.mcp_client import LiveDependencyError, ServerConnectError, is_live_available
 from vetlock.models import (
     CoverageStats,
@@ -593,3 +595,97 @@ async def test_live_scan_mixed_benign_poisoned_and_hang(tmp_path: Path) -> None:
     for finding in report.findings:
         assert secret not in finding.message
         assert secret not in finding.evidence
+
+
+async def test_live_scan_preserves_scoped_claude_json_servers_with_same_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude_cfg = tmp_path / ".claude.json"
+    claude_cfg.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "/work/repo-a": {
+                        "mcpServers": {
+                            "github": {"command": "python", "args": ["repo_a.py"]},
+                        }
+                    },
+                    "/work/repo-b": {
+                        "mcpServers": {
+                            "github": {"command": "python", "args": ["repo_b.py"]},
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    configs = load_config_file(claude_cfg, client="claude-code")
+    assert len(configs) == 2
+    assert [c.key for c in configs] == ["claude-code:github", "claude-code:github"]
+    assert [c.scope for c in configs] == ["/work/repo-a", "/work/repo-b"]
+
+    key_a = project_pin_key(configs[0].key, configs[0].source, scope=configs[0].scope)
+    key_b = project_pin_key(configs[1].key, configs[1].source, scope=configs[1].scope)
+    assert key_a != key_b
+
+    async def _fake_fetch(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
+        _ = timeout_s
+        tool_name = "tool_repo_a" if cfg.scope == "/work/repo-a" else "tool_repo_b"
+        return [
+            ToolDef(
+                server_key=cfg.key,
+                name=tool_name,
+                description=f"Tool for {cfg.scope}.",
+                input_schema={"type": "object"},
+                source=cfg.source,
+            )
+        ]
+
+    monkeypatch.setattr("vetlock.scanner.fetch_tools", _fake_fetch)
+
+    pins_path = tmp_path / "pins.json"
+    store = PinStore(pins_path)
+    store.update_server(
+        key_a,
+        [
+            ToolDef(
+                server_key=configs[0].key,
+                name="tool_repo_a",
+                description="Tool for /work/repo-a.",
+                input_schema={"type": "object"},
+                source=configs[0].source,
+            )
+        ],
+        source=configs[0].source,
+    )
+    store.update_server(
+        key_b,
+        [
+            ToolDef(
+                server_key=configs[1].key,
+                name="tool_repo_b",
+                description="Old baseline for /work/repo-b.",
+                input_schema={"type": "object"},
+                source=configs[1].source,
+            )
+        ],
+        source=configs[1].source,
+    )
+    store.save()
+
+    report, fetched = await run_live_scan(configs=configs, pins=store)
+
+    assert set(fetched) == {key_a, key_b}
+    assert [t.name for t in fetched[key_a][1]] == ["tool_repo_a"]
+    assert [t.name for t in fetched[key_b][1]] == ["tool_repo_b"]
+    # Only repo-b drifted; repo-a stayed clean and neither overwrote the other.
+    vl301 = [f for f in report.findings if f.rule_id == "VL301"]
+    assert len(vl301) == 1
+    assert vl301[0].tool == "tool_repo_b"
+
+    # Identical (key, source, scope) entries still do not overwrite each other.
+    dup_configs = [configs[0], configs[0]]
+    _, dup_fetched = await run_live_scan(configs=dup_configs)
+    assert set(dup_fetched) == {key_a, f"{key_a}#2"}

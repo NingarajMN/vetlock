@@ -195,7 +195,7 @@ async def run_live_scan(
                     path=cfg.source,
                     message=redact_text(msg),
                 )
-            return (project_pin_key(cfg.key, cfg.source), cfg, tuple(tools))
+            return (project_pin_key(cfg.key, cfg.source, scope=cfg.scope), cfg, tuple(tools))
 
     tasks = [asyncio.create_task(_fetch_one(cfg)) for cfg in configs]
     try:
@@ -214,7 +214,13 @@ async def run_live_scan(
         if isinstance(item, TargetError):
             live_errors.append(item)
         else:
-            pin_key, cfg, tools = item
+            base_pin_key, cfg, tools = item
+            pin_key = base_pin_key
+            if pin_key in fetched:
+                suffix = 2
+                while f"{base_pin_key}#{suffix}" in fetched:
+                    suffix += 1
+                pin_key = f"{base_pin_key}#{suffix}"
             fetched[pin_key] = (cfg, tools)
 
     report = _evaluate_targets(

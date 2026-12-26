@@ -36,10 +36,7 @@ def _server_entry(script_name: str, env: dict[str, str] | None = None) -> dict[s
     return entry
 
 
-def test_live_rugpull_two_stage_e2e(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_live_rugpull_two_stage_e2e(tmp_path: Path) -> None:
     pins_path = tmp_path / "pins.json"
     cfg_path = _write_mcp_config(
         tmp_path / "rugpull.json",
@@ -58,7 +55,10 @@ def test_live_rugpull_two_stage_e2e(
     assert store.is_server_pinned(project_pin_key("custom:rugpull", cfg_path))
 
     # Stage 2: server mutates its tool definition to include prompt-injection payload.
-    monkeypatch.setenv("RUGPULL_STAGE", "2")
+    _write_mcp_config(
+        cfg_path,
+        {"rugpull": _server_entry("rugpull_server.py", env={"RUGPULL_STAGE": "2"})},
+    )
     scan_result = runner.invoke(
         app,
         [

@@ -9,7 +9,7 @@ Local-first, **offline-by-default** static security scanner for AI coding enviro
 By default, `vetlock scan` is **strictly offline**:
 
 - It **never** executes configured MCP server commands, **never** opens network sockets, and **never** downloads or loads ML models unless you explicitly pass `--connect` and/or `--ml`.
-- It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json`; baselines are written only when you explicitly run `vetlock pin`.
+- It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json` (even if `pins.json` is corrupt or unreadable, it is left untouched on disk and fails closed with exit `3` under `--ci`); baselines are written only when you explicitly run `vetlock pin`.
 - Under `--connect`, VetLock prints a redacted launch notice (`Connecting to N server(s); this launches: ...`) and any ML fallback warnings to **stderr** only, and redirects child stdio server `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure machine-readable output.
 
 ## Scope (v0.2)
@@ -156,7 +156,7 @@ Approve and atomically write project-scoped SHA-256 baselines for offline `--sch
 | `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. |
 | `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). |
 | `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). |
-| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`) and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. |
+| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. |
 
 ## GitHub Actions SARIF Example
 

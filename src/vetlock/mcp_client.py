@@ -23,6 +23,37 @@ __all__ = [
 _DEFAULT_LIVE_ERROR_MSG = (
     "Live MCP inspection requires the [live] extra: pip install vetlock[live]"
 )
+_SAFE_FALLBACK_ENV_VARS: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "WINDIR",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+)
+
+
+def _build_stdio_env(stdio_mod: ModuleType, extra_env: Mapping[str, str]) -> dict[str, str]:
+    """Build a minimal safe stdio subprocess environment merged with explicit cfg.env."""
+    get_default_env = getattr(stdio_mod, "get_default_environment", None)
+    if callable(get_default_env):
+        raw_base = get_default_env()
+        base_env = dict(raw_base) if isinstance(raw_base, Mapping) else {}
+    else:
+        base_env = {}
+        for key in _SAFE_FALLBACK_ENV_VARS:
+            value = os.environ.get(key)
+            if value is not None and not value.startswith("()"):
+                base_env[key] = value
+    return {**base_env, **extra_env}
 
 
 class LiveDependencyError(RuntimeError):
@@ -279,7 +310,7 @@ async def fetch_tools(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDe
             params = stdio_params_cls(
                 command=cfg.command,
                 args=list(cfg.args),
-                env={**os.environ, **cfg.env},
+                env=_build_stdio_env(stdio_mod, cfg.env),
             )
             with open(os.devnull, "w", encoding="utf-8") as devnull:
                 async with stdio_client(params, errlog=devnull) as streams:
