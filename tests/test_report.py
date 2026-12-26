@@ -38,6 +38,10 @@ def test_rule_catalog_contains_all_v01_rules() -> None:
         "VL303",
         "VL304",
         "VL305",
+        "VL401",
+        "VL402",
+        "VL403",
+        "VL404",
     }
     assert set(RULE_CATALOG) == expected
     for rule_id, meta in RULE_CATALOG.items():

@@ -1,0 +1,94 @@
+# VetLock Canonical Policy Example (v0.3.0)
+#
+# Compile this single policy into native managed configs for Claude Code,
+# GitHub Copilot, and Cursor:
+#   vetlock policy compile examples/vetlock.yaml --out-dir ./compiled-policies
+#
+# Validate local MCP configs and workspace skills/rules in CI (offline-only):
+#   vetlock policy check examples/vetlock.yaml --ci
+#
+# Schema rules enforced by `vetlock.policy.schema.load_policy()`:
+# - Each `allow_mcp` / `deny_mcp` entry MUST specify EXACTLY ONE transport matcher:
+#     `server_url` XOR `server_command` XOR `server_name`
+# - Optional `cursor_name` and `tools` are stored separately so Claude Code and
+#   GitHub Copilot matchers remain single-key objects.
+# - `deny_mcp` always overrides `allow_mcp` (`VL401`).
+
+version: 1
+
+# Fail-closed default: block any MCP server not explicitly matched by `allow_mcp`.
+# - Claude Code: maps to `"allowManagedMcpServersOnly": true` (requires MDM/admin deployment)
+# - GitHub Copilot: managed `allowedMcpServers` is fail-closed when deployed
+# - Cursor: requires Enterprise Admin MCP controls alongside `permissions.json`
+# - Local CI (`vetlock policy check`): flags unlisted servers with `VL402` (HIGH)
+strict_managed_only: true
+
+# Approved MCP servers.
+# Prefer structural matchers (`server_url` or `server_command`) over `server_name`:
+# `server_name` is a user-chosen label and mixing it with structural matchers in
+# Claude Code causes `serverName` fallback to be ignored for that transport.
+allow_mcp:
+  # 1. Internal remote MCP gateway over HTTPS using wildcard URL matching.
+  #    - Claude Code / Copilot: {"serverUrl": "https://*.mcp.company.com/*"}
+  #    - Cursor permissions.json: "company-gateway:*" (via `cursor_name`)
+  - server_url: "https://*.mcp.company.com/*"
+    cursor_name: "company-gateway"
+    tools:
+      - "*"
+
+  # 2. Version-pinned read-only PostgreSQL stdio server with per-tool scoping.
+  #    - Exact argv array match prevents unpinned `npx` tag drift or extra flags.
+  #    - Claude Code / Copilot: {"serverCommand": ["npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2"]}
+  #      (Note: per-tool globs are unsupported natively in Claude Code / Copilot;
+  #      `--strict` will flag this so teams know tool-level restriction is Cursor-only.)
+  #    - Cursor permissions.json: "postgres:query_*", "postgres:describe_table", "postgres:list_tables"
+  - server_command:
+      - "npx"
+      - "-y"
+      - "@modelcontextprotocol/server-postgres@0.6.2"
+    cursor_name: "postgres"
+    tools:
+      - "query_*"
+      - "describe_table"
+      - "list_tables"
+
+  # 3. Version-pinned local Git MCP server via `uvx`.
+  - server_command:
+      - "uvx"
+      - "mcp-server-git==2025.12.1"
+    cursor_name: "git"
+    tools:
+      - "git_status"
+      - "git_diff*"
+      - "git_log"
+
+# Explicitly denied MCP servers (`deny_mcp` always overrides `allow_mcp`).
+# - Enforced natively by Claude Code & GitHub Copilot (`deniedMcpServers`).
+# - Unsupported in Cursor `permissions.json` (allowlist-only; use Cursor Enterprise
+#   Admin MCP controls) and enforced deterministically in CI via `VL401` (HIGH).
+deny_mcp:
+  # Block all plaintext HTTP MCP endpoints (require TLS).
+  - server_url: "http://*"
+
+  # Block overly broad root-filesystem stdio server.
+  - server_command:
+      - "npx"
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem"
+      - "/"
+
+# Cryptographic SHA-256 pinning for AI agent skills (`SKILL.md` + companion `scripts/`)
+# and workspace instruction files (`CLAUDE.md`, `.cursor/rules/*.mdc`, etc.).
+# Native IDE MCP settings do not enforce skill hashes; VetLock enforces these
+# deterministically in CI via `vetlock policy check` (`VL403` / `VL404`).
+skills:
+  # Map skill/rule name (or artifact key) to its 64-character lowercase hex SHA-256.
+  # Generate real digests for your workspace with `vetlock pin` or `sha256sum`.
+  # A mismatched digest raises `VL403` (CRITICAL).
+  allowed_sha256:
+    code-review: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    CLAUDE.md: "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+
+  # Set to `true` to flag any workspace skill or rule file not listed in
+  # `allowed_sha256` with `VL404` (MEDIUM) during `vetlock policy check`.
+  block_unpinned: false
