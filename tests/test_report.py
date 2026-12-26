@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from vetlock import __version__
 from vetlock.models import CoverageStats, Finding, Severity, TargetError
 from vetlock.report import RULE_CATALOG, render_json, render_sarif, render_text
 from vetlock.scanner import ScanReport
@@ -30,6 +31,13 @@ def test_rule_catalog_contains_all_v01_rules() -> None:
         "VL106",
         "VL107",
         "VL108",
+        "VL201",
+        "VL300",
+        "VL301",
+        "VL302",
+        "VL303",
+        "VL304",
+        "VL305",
     }
     assert set(RULE_CATALOG) == expected
     for rule_id, meta in RULE_CATALOG.items():
@@ -120,7 +128,7 @@ def test_sarif_210_structure_and_forward_slash_uris() -> None:
     run = sarif["runs"][0]
     driver = run["tool"]["driver"]
     assert driver["name"] == "VetLock"
-    assert driver["version"] == "0.1.0"
+    assert driver["version"] == __version__
     assert {r["id"] for r in driver["rules"]} == set(RULE_CATALOG)
 
     assert run["invocations"][0]["executionSuccessful"] is True
@@ -421,3 +429,47 @@ def test_to_sarif_uri_handles_windows_drive_path_when_not_native_absolute(
         _to_sarif_uri(Path(r"C:\Users\dev\my project\mcp.json"))
         == "file:///C:/Users/dev/my%20project/mcp.json"
     )
+
+
+def test_sarif_uri_redacts_bearer_token_with_space_before_encoding(tmp_path: Path) -> None:
+    from vetlock.report import _to_sarif_uri
+
+    bearer_secret = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_SecretBearerTail"
+    rel_path = Path(f"configs/Bearer {bearer_secret}/mcp.json")
+    abs_path = tmp_path / f"Bearer {bearer_secret}" / "mcp.json"
+
+    rel_uri = _to_sarif_uri(rel_path)
+    abs_uri = _to_sarif_uri(abs_path)
+
+    for uri in (rel_uri, abs_uri):
+        assert bearer_secret not in uri
+        assert "SecretBearerTail" not in uri
+        assert "Bearer%20eyJh%E2%80%A6" in uri
+        assert "\\" not in uri
+
+    report = ScanReport(
+        findings=(
+            Finding(
+                rule_id="VL001",
+                severity=Severity.HIGH,
+                target_key="cursor:demo",
+                message="secret in path",
+                evidence="Bearer …",
+                tool=None,
+                source=rel_path,
+            ),
+        ),
+        errors=(
+            TargetError(
+                target_kind="config",
+                path=abs_path,
+                message="failed",
+            ),
+        ),
+        warnings=(),
+        coverage=CoverageStats(configs_scanned=1, configs_failed=1),
+    )
+    sarif_out = render_sarif(report)
+    assert bearer_secret not in sarif_out
+    assert "SecretBearerTail" not in sarif_out
+    assert "Bearer%20eyJh%E2%80%A6" in sarif_out
