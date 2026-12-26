@@ -114,6 +114,32 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
             "Pinned skill, rule file, or companion script changed since baseline was pinned."
         ),
     },
+    "VL401": {
+        "name": "DeniedMcpServer",
+        "shortDescription": (
+            "MCP server configuration matches a deny_mcp rule in vetlock.yaml."
+        ),
+    },
+    "VL402": {
+        "name": "UnlistedMcpServer",
+        "shortDescription": (
+            "MCP server configuration is not listed in allow_mcp while "
+            "strict_managed_only is enabled."
+        ),
+    },
+    "VL403": {
+        "name": "SkillPolicySha256Mismatch",
+        "shortDescription": (
+            "Skill or agent rule SHA-256 digest does not match policy.skills.allowed_sha256."
+        ),
+    },
+    "VL404": {
+        "name": "UnpinnedPolicySkill",
+        "shortDescription": (
+            "Skill or agent rule is not listed in policy.skills.allowed_sha256 while "
+            "block_unpinned is enabled."
+        ),
+    },
 }
 
 _SEVERITY_STYLES: dict[Severity, str] = {

@@ -2,18 +2,20 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.2.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings.
+> **Version:** `0.3.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
 ## Offline-by-Default Guarantee
 
-By default, `vetlock scan` is **strictly offline**:
+By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check` are **strictly offline**:
 
 - It **never** executes configured MCP server commands, **never** opens network sockets, and **never** downloads or loads ML models unless you explicitly pass `--connect` and/or `--ml`.
 - It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json` (even if `pins.json` is corrupt or unreadable, it is left untouched on disk and fails closed with exit `3` under `--ci`); baselines are written only when you explicitly run `vetlock pin`.
 - Under `--connect`, VetLock prints a redacted launch notice (`Connecting to N server(s); this launches: ...`) and any ML fallback warnings to **stderr** only, and redirects child stdio server `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure machine-readable output.
 
-## Scope (v0.2)
+## Scope (v0.3)
 
+- **Cross-IDE Managed Policy Compiler (`vetlock policy compile`)**: compiles one canonical [`vetlock.yaml`](examples/vetlock.yaml) into validated native managed JSON configs for **Claude Code** (`claude-code/managed-settings.json`), **GitHub Copilot** (`copilot/managed-settings.json`), and **Cursor** (`cursor/permissions.json`), enforcing single-key transport matchers (`server_url` XOR `server_command` XOR `server_name`), atomic file writes, a structured **Policy Compatibility Report** (`supported`, `partial`, `unsupported`, `requires_admin_deployment`), and fail-closed `--strict` mode (exits `1` and writes zero files on any unsupported control)
+- **Local Policy Compliance Checker (`vetlock policy check`)**: evaluates local MCP configs and workspace skills/rules offline against `vetlock.yaml` (`VL401`–`VL404`) with Rich, JSON, and SARIF 2.1.0 output and fail-closed CI exit codes (`0/1/2/3`)
 - **MCP config discovery** (JSON and JSONC with comments/trailing commas):
   - Claude Desktop (`claude_desktop_config.json`)
   - Claude Code (`~/.claude.json`, `.mcp.json`)
@@ -76,6 +78,15 @@ vetlock scan --config .mcp.json --skills-dir ./skills --connect --ml --ci --json
 
 # Generate a SARIF 2.1.0 report
 vetlock scan --sarif > vetlock.sarif
+
+# Compile a single vetlock.yaml into native managed configs for Claude Code, Copilot, and Cursor
+vetlock policy compile examples/vetlock.yaml --out-dir ./compiled-policies
+
+# Fail closed (exit 1, write zero files) if any control is unsupported on selected targets
+vetlock policy compile examples/vetlock.yaml --target claude-code --strict --json
+
+# Check local MCP configs and skills offline against vetlock.yaml in CI
+vetlock policy check examples/vetlock.yaml --ci --sarif > policy.sarif
 ```
 
 Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`) disables automatic home/cwd discovery.
@@ -106,6 +117,10 @@ During `vetlock scan`:
 | `VL303` | `McpToolRemoved` | `LOW` | Pinned MCP servers | Previously pinned MCP tool was removed from server. |
 | `VL304` | `UnpinnedSkillOrRule` | `INFO` | Skills, rules, companion scripts | Skill or agent rule file has no approved baseline in the pin store. |
 | `VL305` | `SkillOrScriptMutated` | `CRITICAL` | Pinned skills/rules | Pinned skill, agent rule file, or companion script (`scripts/` content or missing/unreadable state) changed since baseline was pinned. |
+| `VL401` | `DeniedMcpServer` | `HIGH` | MCP configs (`policy check`) | MCP server matches a `deny_mcp` rule in `vetlock.yaml` (`deny_mcp` always overrides `allow_mcp`). |
+| `VL402` | `UnlistedMcpServer` | `HIGH` | MCP configs (`policy check`) | `strict_managed_only` is `true` and MCP server does not match any `allow_mcp` rule in `vetlock.yaml`. |
+| `VL403` | `SkillPolicySha256Mismatch` | `CRITICAL` | Skills, rules (`policy check`) | Skill or agent rule file matches an entry in `skills.allowed_sha256` whose SHA-256 digest does not match the pinned hash. |
+| `VL404` | `UnpinnedPolicySkill` | `MEDIUM` | Skills, rules (`policy check`) | `skills.block_unpinned` is `true` and skill or agent rule file is not listed in `skills.allowed_sha256`. |
 
 ## CLI Reference
 
@@ -149,14 +164,42 @@ Approve and atomically write project-scoped SHA-256 baselines for offline `--sch
 | `--force` | Pin targets even when unresolved `HIGH` or `CRITICAL` findings are present. |
 | `--timeout SECONDS` | Per-server timeout in seconds when `--connect` is used (default: `15.0`). |
 
+### `vetlock policy compile`
+
+Compile a canonical [`vetlock.yaml`](examples/vetlock.yaml) policy into validated native managed JSON configs for Claude Code, GitHub Copilot, and Cursor alongside a structured Policy Compatibility Report.
+
+| Flag | Description |
+|---|---|
+| `POLICY_YAML` | Path to a canonical `vetlock.yaml` policy file. |
+| `--out-dir PATH` | Output directory for compiled IDE policy files (default: `./compiled-policies`). |
+| `--target {claude-code,copilot,cursor}` | Target IDE to compile for (repeatable; defaults to all three). |
+| `--strict` | Fail closed (exit `1`) and write **zero** files if any control is `unsupported` on the selected targets. |
+| `--json` | Emit machine-readable JSON compilation and compatibility report to stdout. |
+
+### `vetlock policy check`
+
+Evaluate local MCP configurations and workspace skills/rules offline against `vetlock.yaml` (`VL401`–`VL404`).
+
+| Flag | Description |
+|---|---|
+| `POLICY_YAML` | Path to a canonical `vetlock.yaml` policy file. |
+| `--config PATH` | Path to an MCP config file to check (repeatable). |
+| `--skills-dir PATH` | Path to a skills or rules directory (repeatable). |
+| `--no-configs` | Skip MCP configuration checking. |
+| `--no-skills` | Skip skill and rule checking. |
+| `--json` | Emit VetLock JSON report v1 to stdout (mutually exclusive with `--sarif`). |
+| `--sarif` | Emit SARIF 2.1.0 report to stdout (mutually exclusive with `--json`). |
+| `--ci` | Enable fail-closed CI exit codes (`0/1/2/3`). |
+| `--fail-on {low,medium,high,critical}` | Minimum severity that causes exit code `1` under `--ci` (default: `medium`). |
+
 ### Exit Codes
 
-| Code | Meaning (`vetlock scan`) | Meaning (`vetlock pin`) |
-|---|---|---|
-| `0` | Scan completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. |
-| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). |
-| `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). |
-| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. |
+| Code | Meaning (`vetlock scan` / `vetlock policy check`) | Meaning (`vetlock pin`) | Meaning (`vetlock policy compile`) |
+|---|---|---|---|
+| `0` | Scan/check completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. | All requested IDE policy files validated and written atomically. |
+| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). | `--strict` was set and at least one control is `unsupported` (zero files written). |
+| `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), invalid `vetlock.yaml`, `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). | Invalid `vetlock.yaml`, unknown `--target`, native validation error, or filesystem write failure. |
+| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. | — |
 
 ## GitHub Actions SARIF Example
 
@@ -211,17 +254,18 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.2 adds approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/metadata inspection tool rather than a complete runtime security boundary:
+VetLock v0.3 adds the Cross-IDE Managed Policy Compiler (`vetlock policy compile`) and local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`) on top of approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/configuration governance tool rather than a complete runtime security boundary:
 
+- **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
 - **Hash-baseline coverage boundary:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes (or compromised upstream npm/PyPI/remote implementations) that preserve the exact same advertised `tools/list` schema, nor mid-session `tools/list_changed` mutations after the initial scan.
 - **No runtime execution or behavioral proof:** Even with `--connect`, VetLock only calls `initialize` and `tools/list` — it never invokes `tools/call` or runs companion scripts, so it cannot observe runtime syscalls, dynamically fetched payloads, or post-install code execution.
 - **Heuristic & classifier evasion limits:** Pattern-based rules (`VL101`–`VL108`) and Llama Prompt Guard 2 (`VL201`) reduce false negatives against known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can still be evaded by novel phrasing, adversarial inputs, or multi-file indirection.
 - **No runtime indirect prompt-injection control:** Pre-execution inspection cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
-- **Local workspace visibility only:** v0.2 scans and pins targets on the local machine or CI checkout rather than enforcing org-wide fleet policies.
 
 Planned progression:
 
-- **v0.3:** Cross-IDE policy compiler (`vetlock.yaml` → Claude Code, GitHub Copilot, and Cursor Enterprise).
+- **Phase 2:** Behavioral Observatory & Honeytoken Sandbox (daily longitudinal drift crawler, gVisor sandbox, Public Trust Registry).
+- **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 
 See [docs/threat-model.md](docs/threat-model.md) for the complete roadmap including the Phase 2 behavioral observatory/sandbox and Phase 3 team governance layer.
