@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -56,6 +57,14 @@ from vetlock.policy import (
 )
 from vetlock.redaction import redact_finding, redact_text
 from vetlock.report import _console_safe, render_json, render_sarif, render_text
+from vetlock.sandbox import (
+    GVisorConfig,
+    SandboxReport,
+    build_gvisor_command,
+    build_honeytoken_env,
+    report_to_dict,
+    run_sandbox_local,
+)
 from vetlock.scanner import ScanReport, run_live_scan, run_offline_scan
 from vetlock.skill_discovery import discover_skills
 
@@ -76,6 +85,12 @@ observatory_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(observatory_app, name="observatory")
+sandbox_app = typer.Typer(
+    name="sandbox",
+    help="Honeytoken environment extraction and isolated behavioral MCP sandbox.",
+    no_args_is_help=True,
+)
+app.add_typer(sandbox_app, name="sandbox")
 
 _FAIL_ON_SEVERITIES: dict[str, Severity] = {
     "low": Severity.LOW,
@@ -1381,3 +1396,253 @@ def observatory_export(
     Console().print(
         Text(_console_safe(redact_text(f"Exported registry index to {index_path}")))
     )
+
+
+_VALID_SANDBOX_RUNTIMES: frozenset[str] = frozenset({"local", "gvisor"})
+
+
+def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None:
+    """Render a sanitized Rich summary and behavioral event table for a SandboxReport."""
+    console.print(
+        Text(_console_safe(redact_text(f"Verdict: {report.verdict.upper()}")))
+    )
+    console.print(
+        Text(_console_safe(redact_text(f"Runtime: {report.runtime}")))
+    )
+    console.print(
+        Text(_console_safe(redact_text(f"Target: {report.target_cmd}")))
+    )
+    console.print(
+        Text(_console_safe(f"Duration: {report.duration_ms} ms"))
+    )
+    if report.injected_env_vars:
+        env_csv = ", ".join(report.injected_env_vars)
+        console.print(
+            Text(_console_safe(redact_text(f"Injected honeytoken env vars: {env_csv}")))
+        )
+    if report.error:
+        console.print(
+            Text(_console_safe(redact_text(f"Error: {report.error}")))
+        )
+
+    if not report.events:
+        if not report.error:
+            console.print(Text(_console_safe("No suspicious behavioral events detected.")))
+        return
+
+    table = Table(title="Sandbox Behavioral Events")
+    table.add_column("Severity", no_wrap=True)
+    table.add_column("Rule", no_wrap=True)
+    table.add_column("Kind", no_wrap=True)
+    table.add_column("Target", overflow="fold")
+    table.add_column("Message", overflow="fold")
+    table.add_column("Evidence", overflow="fold")
+
+    for event in report.events:
+        table.add_row(
+            Text(_console_safe(redact_text(event.severity.name.lower()))),
+            Text(_console_safe(redact_text(event.rule_id))),
+            Text(_console_safe(redact_text(event.kind))),
+            Text(_console_safe(redact_text(event.target or "-"))),
+            Text(_console_safe(redact_text(event.message))),
+            Text(_console_safe(redact_text(event.evidence or "-"))),
+        )
+    console.print(table)
+
+
+@sandbox_app.command("extract-env")
+def sandbox_extract_env(
+    path: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to a project directory to inspect for required environment variables.",
+        ),
+    ],
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable JSON honeytoken metadata (never raw values) to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Extract required env vars from a project and show synthesized honeytoken metadata."""
+    if not path.exists() or not path.is_dir():
+        typer.echo(
+            redact_text(f"Error: path does not exist or is not a directory: {path}"),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    specs = build_honeytoken_env(path)
+
+    if json_output:
+        payload = [
+            {
+                "env_var": redact_text(spec.env_var),
+                "token_kind": redact_text(spec.token_kind),
+                "canary_id": redact_text(spec.canary_id),
+                "source": redact_text(spec.source),
+            }
+            for spec in specs
+        ]
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    console = Console()
+    if not specs:
+        console.print(
+            Text(_console_safe("No required environment variables discovered."))
+        )
+        return
+
+    table = Table(title="Synthesized Honeytoken Environment")
+    table.add_column("Env Var", no_wrap=True)
+    table.add_column("Token Kind", no_wrap=True)
+    table.add_column("Canary ID", no_wrap=True)
+    table.add_column("Source", overflow="fold")
+
+    for spec in specs:
+        table.add_row(
+            Text(_console_safe(redact_text(spec.env_var))),
+            Text(_console_safe(redact_text(spec.token_kind))),
+            Text(_console_safe(redact_text(spec.canary_id))),
+            Text(_console_safe(redact_text(spec.source))),
+        )
+    console.print(table)
+
+
+@sandbox_app.command("run")
+def sandbox_run(
+    cmd: Annotated[
+        str,
+        typer.Option("--cmd", help="MCP server executable to run inside the sandbox."),
+    ],
+    arg: Annotated[
+        list[str] | None,
+        typer.Option("--arg", help="Argument passed to --cmd (repeatable)."),
+    ] = None,
+    workdir: Annotated[
+        Path | None,
+        typer.Option(
+            "--workdir",
+            help="Optional project directory used to synthesize honeytoken environment variables.",
+        ),
+    ] = None,
+    runtime: Annotated[
+        str,
+        typer.Option(
+            "--runtime",
+            metavar="{local,gvisor}",
+            help="Sandbox runtime: 'local' (isolated honeypot probe) or 'gvisor' (docker command).",
+        ),
+    ] = "local",
+    image: Annotated[
+        str,
+        typer.Option("--image", help="Container image for --runtime gvisor."),
+    ] = "python:3.12-slim",
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Sandbox execution timeout in seconds."),
+    ] = 20.0,
+    no_invoke: Annotated[
+        bool,
+        typer.Option(
+            "--no-invoke",
+            help="Skip active tools/call invocation during local stateful probing.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
+    ] = False,
+) -> None:
+    """Run an MCP server in a local honeypot sandbox or generate a hardened gVisor command."""
+    if not cmd.strip():
+        typer.echo("Error: --cmd must be a non-empty command.", err=True)
+        raise typer.Exit(code=2)
+
+    runtime_norm = runtime.strip().lower()
+    if runtime_norm not in _VALID_SANDBOX_RUNTIMES:
+        typer.echo(
+            redact_text(
+                f"Error: invalid --runtime {runtime!r}; expected one of: local, gvisor."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo(
+            "Error: --timeout must be a positive finite number of seconds.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if workdir is not None and (not workdir.exists() or not workdir.is_dir()):
+        typer.echo(
+            redact_text(f"Error: --workdir does not exist or is not a directory: {workdir}"),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    args = tuple(arg or ())
+
+    if runtime_norm == "gvisor":
+        gvisor_env: dict[str, str] = {}
+        if workdir is not None:
+            for spec in build_honeytoken_env(workdir):
+                gvisor_env[spec.env_var] = f"<HONEYTOKEN:{spec.canary_id}>"
+        try:
+            gvisor_cmd = build_gvisor_command(
+                GVisorConfig(
+                    image=image,
+                    command=(cmd, *args),
+                    honeypot_dir=Path("/tmp/vetlock-honeypot"),
+                    env=gvisor_env,
+                    timeout_s=timeout,
+                )
+            )
+        except ValueError as exc:
+            typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+            raise typer.Exit(code=2) from None
+
+        safe_cmd = [redact_text(part) for part in gvisor_cmd]
+        if json_output:
+            _write_stdout_utf8(
+                json.dumps(
+                    {"runtime": "gvisor", "command": safe_cmd},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+        Console().print(Text(_console_safe(shlex.join(safe_cmd))))
+        return
+
+    try:
+        report = asyncio.run(
+            run_sandbox_local(
+                cmd,
+                args,
+                workdir=workdir,
+                timeout_s=timeout,
+                invoke_tools=not no_invoke,
+            )
+        )
+    except LiveDependencyError as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if json_output:
+        _write_stdout_utf8(
+            json.dumps(report_to_dict(report), indent=2, ensure_ascii=False)
+        )
+    else:
+        _render_sandbox_report_text(report, Console())
+
+    if report.verdict in ("suspicious", "malicious"):
+        raise typer.Exit(code=1)
+    if report.verdict == "error":
+        raise typer.Exit(code=2)

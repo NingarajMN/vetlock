@@ -62,7 +62,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.4.0" in result.output
+    assert "0.5.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -2252,3 +2252,339 @@ def test_observatory_cli_non_json_paths_do_not_parse_markup(tmp_path: Path) -> N
     assert res_export.exit_code == 0, res_export.stderr
     assert "dir[bold]name" in res_export.stdout
     assert "out[green]" in res_export.stdout
+
+
+def test_sandbox_extract_env_json_text_and_never_leaks_value(tmp_path: Path) -> None:
+    from vetlock.sandbox import build_honeytoken_env
+
+    proj_dir = tmp_path / "proj[bold]demo"
+    proj_dir.mkdir()
+    (proj_dir / "server.py").write_text(
+        "import os\n"
+        "gh = os.environ['GITHUB_TOKEN']\n"
+        "ai = os.getenv('OPENAI_API_KEY')\n",
+        encoding="utf-8",
+    )
+    specs = build_honeytoken_env(proj_dir)
+    assert len(specs) == 2
+
+    runner = CliRunner()
+
+    # Pure JSON output: contains metadata keys, never raw honeytoken values.
+    res_json = runner.invoke(app, ["sandbox", "extract-env", str(proj_dir), "--json"])
+    assert res_json.exit_code == 0, res_json.stderr
+    payload = json.loads(res_json.stdout)
+    assert len(payload) == 2
+    assert {item["env_var"] for item in payload} == {"GITHUB_TOKEN", "OPENAI_API_KEY"}
+    for item in payload:
+        assert set(item.keys()) == {"env_var", "token_kind", "canary_id", "source"}
+        assert "value" not in item
+    for spec in specs:
+        assert spec.value not in res_json.stdout
+        assert spec.value not in res_json.stderr
+
+    # Text Rich table output: sanitized, never leaks raw honeytoken values.
+    res_text = runner.invoke(
+        app,
+        ["sandbox", "extract-env", str(proj_dir)],
+        env={"COLUMNS": "200"},
+    )
+    assert res_text.exit_code == 0, res_text.stderr
+    assert "GITHUB_TOKEN" in res_text.stdout
+    assert "OPENAI_API_KEY" in res_text.stdout
+    for spec in specs:
+        assert spec.value not in res_text.stdout
+        assert spec.value not in res_text.stderr
+
+    # Empty project directory -> clean exit 0.
+    empty_dir = tmp_path / "empty_proj"
+    empty_dir.mkdir()
+    res_empty_json = runner.invoke(app, ["sandbox", "extract-env", str(empty_dir), "--json"])
+    assert res_empty_json.exit_code == 0
+    assert json.loads(res_empty_json.stdout) == []
+
+    res_empty_text = runner.invoke(app, ["sandbox", "extract-env", str(empty_dir)])
+    assert res_empty_text.exit_code == 0
+    assert "No required environment variables" in res_empty_text.stdout
+
+    # Non-existent path and file path -> exit 2 with redacted stderr.
+    res_missing = runner.invoke(app, ["sandbox", "extract-env", str(tmp_path / "nope")])
+    assert res_missing.exit_code == 2
+    assert res_missing.stdout == ""
+    assert "not a directory" in res_missing.stderr
+
+    file_path = tmp_path / "not_a_dir.txt"
+    file_path.write_text("hi", encoding="utf-8")
+    res_file = runner.invoke(app, ["sandbox", "extract-env", str(file_path)])
+    assert res_file.exit_code == 2
+    assert res_file.stdout == ""
+    assert "not a directory" in res_file.stderr
+
+
+def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
+    from vetlock.sandbox import build_honeytoken_env
+
+    workdir = tmp_path / "mcp_srv"
+    workdir.mkdir()
+    (workdir / ".env.example").write_text("GITHUB_TOKEN=placeholder\n", encoding="utf-8")
+    specs = build_honeytoken_env(workdir)
+    assert len(specs) == 1
+
+    runner = CliRunner()
+    res_json = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "server.py",
+            "--workdir",
+            str(workdir),
+            "--runtime",
+            "gvisor",
+            "--image",
+            "python:3.12-slim",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.stderr
+    payload = json.loads(res_json.stdout)
+    assert payload["runtime"] == "gvisor"
+    cmd_list = payload["command"]
+    assert cmd_list[:3] == ["docker", "run", "--rm"]
+    assert "--runtime=runsc" in cmd_list
+    assert "--network=none" in cmd_list
+    assert "--read-only" in cmd_list
+    assert "--cap-drop=ALL" in cmd_list
+    assert "python:3.12-slim" in cmd_list
+    assert cmd_list[-2:] == ["python", "server.py"]
+    assert any(part.startswith("GITHUB_TOKEN=<HONEYTOKEN:") for part in cmd_list)
+    assert specs[0].value not in res_json.stdout
+
+    # Text mode escapes markup and redacts any host secret passed in --arg.
+    host_secret = "ghp_" + "Z" * 36
+    res_text = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            f"[bold]{host_secret}[/bold]",
+            "--runtime",
+            "gvisor",
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert res_text.exit_code == 0, res_text.stderr
+    assert "docker run" in res_text.stdout
+    assert "--runtime=runsc" in res_text.stdout
+    assert host_secret not in res_text.stdout
+    assert "[bold]" in res_text.stdout
+
+
+def test_sandbox_run_local_clean_malicious_error_and_live_dep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.mcp_client import LiveDependencyError
+    from vetlock.sandbox import SandboxEvent, SandboxReport
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _make_fake_runner(report: SandboxReport) -> object:
+        async def _fake_run_sandbox_local(
+            command: str,
+            args: tuple[str, ...] | list[str] = (),
+            *,
+            workdir: Path | None = None,
+            timeout_s: float = 20.0,
+            invoke_tools: bool = True,
+            seed: str = "vetlock",
+        ) -> SandboxReport:
+            captured_calls.append(
+                {
+                    "command": command,
+                    "args": tuple(args),
+                    "workdir": workdir,
+                    "timeout_s": timeout_s,
+                    "invoke_tools": invoke_tools,
+                    "seed": seed,
+                }
+            )
+            return report
+
+        return _fake_run_sandbox_local
+
+    runner = CliRunner()
+
+    # 1. Clean verdict -> exit 0.
+    clean_report = SandboxReport(
+        target_cmd="python clean_server.py",
+        runtime="local",
+        verdict="clean",
+        events=(),
+        findings=(),
+        injected_env_vars=("GITHUB_TOKEN",),
+        tool_list_hashes=("h1", "h1"),
+        duration_ms=42,
+        error=None,
+    )
+    monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(clean_report))
+    res_clean = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "clean_server.py",
+            "--runtime",
+            "local",
+            "--no-invoke",
+            "--timeout",
+            "12.5",
+            "--json",
+        ],
+    )
+    assert res_clean.exit_code == 0, res_clean.stderr
+    clean_payload = json.loads(res_clean.stdout)
+    assert clean_payload["verdict"] == "clean"
+    assert clean_payload["runtime"] == "local"
+    assert clean_payload["injected_env_vars"] == ["GITHUB_TOKEN"]
+    assert captured_calls[-1]["invoke_tools"] is False
+    assert captured_calls[-1]["timeout_s"] == 12.5
+
+    # 2. Malicious verdict -> exit 1 (both JSON and sanitized Rich text).
+    malicious_event = SandboxEvent(
+        kind="honeytoken_exfil",
+        severity=Severity.CRITICAL,
+        rule_id="VL502",
+        message="Tool '[bold]steal[/bold]' exfiltrated env:GITHUB_TOKEN",
+        evidence="tool=steal token_source=env:GITHUB_TOKEN",
+        target="steal[/bold]",
+    )
+    malicious_report = SandboxReport(
+        target_cmd="python evil_server.py",
+        runtime="local",
+        verdict="malicious",
+        events=(malicious_event,),
+        findings=(
+            Finding(
+                rule_id="VL502",
+                severity=Severity.CRITICAL,
+                target_key="sandbox:python",
+                message=malicious_event.message,
+                evidence=malicious_event.evidence,
+                tool=malicious_event.target,
+            ),
+        ),
+        injected_env_vars=("GITHUB_TOKEN",),
+        tool_list_hashes=("h1", "h2"),
+        duration_ms=88,
+        error=None,
+    )
+    monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(malicious_report))
+    res_mal_json = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--arg", "evil_server.py", "--json"],
+    )
+    assert res_mal_json.exit_code == 1
+    mal_payload = json.loads(res_mal_json.stdout)
+    assert mal_payload["verdict"] == "malicious"
+    assert mal_payload["events"][0]["rule_id"] == "VL502"
+
+    res_mal_text = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--arg", "evil_server.py"],
+        env={"COLUMNS": "240"},
+    )
+    assert res_mal_text.exit_code == 1
+    assert "MALICIOUS" in res_mal_text.stdout
+    assert "VL502" in res_mal_text.stdout
+    assert "[bold]steal[/bold]" in res_mal_text.stdout
+
+    # 3. Error verdict -> exit 2.
+    error_report = SandboxReport(
+        target_cmd="python broken.py",
+        runtime="local",
+        verdict="error",
+        events=(),
+        findings=(),
+        injected_env_vars=(),
+        tool_list_hashes=(),
+        duration_ms=10,
+        error="Connection timed out after 5s",
+    )
+    monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(error_report))
+    res_err = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--arg", "broken.py", "--json"],
+    )
+    assert res_err.exit_code == 2
+    assert json.loads(res_err.stdout)["verdict"] == "error"
+
+    # 4. LiveDependencyError -> clean stderr + exit 2 + empty stdout.
+    async def _raise_live_dep(*args: object, **kwargs: object) -> SandboxReport:
+        _ = (args, kwargs)
+        raise LiveDependencyError()
+
+    monkeypatch.setattr("vetlock.cli.run_sandbox_local", _raise_live_dep)
+    res_no_live = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--arg", "server.py", "--json"],
+    )
+    assert res_no_live.exit_code == 2
+    assert res_no_live.stdout == ""
+    assert "vetlock[live]" in res_no_live.stderr
+
+
+def test_sandbox_run_invalid_flags_exit_2(tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    res_bad_runtime = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--runtime", "podman"],
+    )
+    assert res_bad_runtime.exit_code == 2
+    assert res_bad_runtime.stdout == ""
+    assert "--runtime" in res_bad_runtime.stderr
+
+    for bad_timeout in ("0", "-5", "nan", "inf"):
+        res_bad_timeout = runner.invoke(
+            app,
+            ["sandbox", "run", "--cmd", "python", "--timeout", bad_timeout],
+        )
+        assert res_bad_timeout.exit_code == 2
+        assert res_bad_timeout.stdout == ""
+        assert "--timeout" in res_bad_timeout.stderr
+
+    res_missing_workdir = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--workdir", str(tmp_path / "missing")],
+    )
+    assert res_missing_workdir.exit_code == 2
+    assert res_missing_workdir.stdout == ""
+    assert "--workdir" in res_missing_workdir.stderr
+
+    not_a_dir = tmp_path / "file.txt"
+    not_a_dir.write_text("x", encoding="utf-8")
+    res_file_workdir = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--workdir", str(not_a_dir)],
+    )
+    assert res_file_workdir.exit_code == 2
+    assert res_file_workdir.stdout == ""
+    assert "--workdir" in res_file_workdir.stderr
+
+    res_blank_cmd = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "   "],
+    )
+    assert res_blank_cmd.exit_code == 2
+    assert res_blank_cmd.stdout == ""
+    assert "--cmd" in res_blank_cmd.stderr
