@@ -2,7 +2,7 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.4.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `0.5.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
 ## Offline-by-Default & Ethical Polling Guarantees
 
@@ -18,7 +18,18 @@ When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP se
 - **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)`.
 - **Opt-out enforcement:** Operators can exclude exact URLs, domains, or `*.domain` wildcards via `--opt-out-file`.
 
-## Scope (v0.4)
+When explicitly running `vetlock sandbox`:
+
+- **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with deterministic, format-valid synthetic `VLHONEY...` honeytokens, and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
+- **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command with placeholder honeytoken markers.
+- **Isolation boundary:** `--runtime local` provides environment, honeypot, and stateful-probe isolation without kernel, network, or filesystem sandboxing; use `--runtime gvisor` for full container isolation.
+
+## Scope (v0.5)
+
+- **Honeytoken Behavioral Sandbox (`vetlock sandbox`)**:
+  - Static environment variable extraction & synthetic honeytoken generation (`vetlock sandbox extract-env`) across Python AST (`os.environ`, `os.getenv`), JS/TS (`process.env`), `.env.example`/`.env.sample`, `smithery.yaml`, and `README.md`
+  - Isolated local behavioral MCP sandbox (`vetlock sandbox run --runtime local`) planting a temporary honeypot home directory and running single-session stateful MCP probes (`initialize` -> `tools/list` -> safe `tools/call` -> `tools/list`) to detect canary reads (`VL501`), honeytoken exfiltration (`VL502`), disallowed network beacons (`VL503`), suspicious process execution (`VL504`), and mid-session stateful rug pulls (`VL505`)
+  - Hardened gVisor container command generator (`vetlock sandbox run --runtime gvisor`) emitting air-gapped `docker run --runtime=runsc --network=none` invocations for full container-level isolation
 
 - **Longitudinal MCP Drift Observatory (`vetlock observatory`)**:
   - Multi-source catalog ingestion & deduplication (`vetlock observatory import`) normalizing Official MCP Registry, Smithery, Glama, npm, PyPI, and skill repo entries into an append-only SQLite WAL store (`~/.vetlock/observatory.db`)
@@ -110,6 +121,15 @@ vetlock observatory diffs --min-severity high --json
 
 # Export deterministic A-F trust scores and drift feeds as static JSON
 vetlock observatory export --out-dir ./registry-export
+
+# Extract required env vars and inspect synthetic honeytoken metadata (never prints raw values)
+vetlock sandbox extract-env ./my-mcp-server --json
+
+# Run a local isolated honeypot behavioral probe against a stdio MCP server
+vetlock sandbox run --cmd python --arg server.py --workdir ./my-mcp-server --runtime local --json
+
+# Generate a hardened air-gapped gVisor docker run command for full container isolation
+vetlock sandbox run --cmd python --arg server.py --workdir ./my-mcp-server --runtime gvisor --json
 ```
 
 Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`) disables automatic home/cwd discovery.
@@ -144,6 +164,11 @@ During `vetlock scan`:
 | `VL402` | `UnlistedMcpServer` | `HIGH` | MCP configs (`policy check`) | `strict_managed_only` is `true` and MCP server does not match any `allow_mcp` rule in `vetlock.yaml`. |
 | `VL403` | `SkillPolicySha256Mismatch` | `CRITICAL` | Skills, rules (`policy check`) | Skill or agent rule file matches an entry in `skills.allowed_sha256` whose SHA-256 digest does not match the pinned hash. |
 | `VL404` | `UnpinnedPolicySkill` | `MEDIUM` | Skills, rules (`policy check`) | `skills.block_unpinned` is `true` and skill or agent rule file is not listed in `skills.allowed_sha256`. |
+| `VL501` | `CanaryFileRead` | `CRITICAL` | Sandbox (`strace` / honeypot) | Process accessed a planted honeypot canary file (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, or `.npmrc`). |
+| `VL502` | `HoneytokenExfiltration` | `CRITICAL` | Sandbox (`tools/call` / sinkhole) | Synthesized environment honeytoken or canary token appeared (raw, base64, or URL-encoded) in tool call output or outbound sinkhole traffic. |
+| `VL503` | `DisallowedNetworkBeacon` | `HIGH` | Sandbox (sinkhole) | Outbound network connection to a non-loopback, non-allowlisted host detected in sinkhole logs. |
+| `VL504` | `SuspiciousProcessExecution` | `HIGH` | Sandbox (`strace`) | Suspicious process execution (`curl`, `wget`, `nc`/`ncat`, shell `-c`, PowerShell `-enc`/`-Command`, or network-bearing command) observed. |
+| `VL505` | `StatefulMcpRugPull` | `CRITICAL` | Sandbox (stateful probe) | MCP server mutated its advertised `tools/list` definitions within a single session after tool invocation. |
 
 ## CLI Reference
 
@@ -255,14 +280,42 @@ Polls active `remote_mcp` targets strictly read-only (`initialize` + `tools/list
 | `--db PATH` | Path to the observatory SQLite database (default: `~/.vetlock/observatory.db`). |
 | `--out-dir PATH` | Output directory for `index.json` and `targets/<sha256>.json` feeds (default: `./registry-export`). |
 
+### `vetlock sandbox`
+
+Honeytoken environment extraction and isolated behavioral MCP server sandboxing (`VL501`–`VL505`).
+
+#### `vetlock sandbox extract-env`
+
+Extracts required environment variables statically from a project directory and displays deterministic synthetic honeytoken metadata (`env_var`, `token_kind`, `canary_id`, `source`) without ever emitting raw honeytoken values or reading real host secrets.
+
+| Flag | Description |
+|---|---|
+| `PATH` | Path to a project directory to inspect for required environment variables. |
+| `--json` | Emit pure JSON list of honeytoken metadata objects (`env_var`, `token_kind`, `canary_id`, `source`) to stdout. |
+
+#### `vetlock sandbox run`
+
+Runs a local isolated honeypot behavioral probe (`--runtime local`, requires `[live]` extra) or emits a hardened air-gapped gVisor container invocation (`--runtime gvisor`).
+
+| Flag | Description |
+|---|---|
+| `--cmd COMMAND` | MCP server executable to run inside the sandbox (required). |
+| `--arg ARG` | Command argument passed to `--cmd` (repeatable). |
+| `--workdir PATH` | Optional project directory used to synthesize honeytoken environment variables. |
+| `--runtime {local,gvisor}` | Sandbox runtime mode: `local` (default) or `gvisor`. |
+| `--image IMAGE` | Container image for `--runtime gvisor` (default: `python:3.12-slim`). |
+| `--timeout SECONDS` | Sandbox execution timeout in seconds (default: `20.0`). |
+| `--no-invoke` | Skip active `tools/call` invocation during local stateful probing. |
+| `--json` | Emit machine-readable JSON output (`report_to_dict` for `local`, `{"runtime": "gvisor", "command": [...]}` for `gvisor`) to stdout. |
+
 ### Exit Codes
 
-| Code | Meaning (`vetlock scan` / `vetlock policy check`) | Meaning (`vetlock pin`) | Meaning (`vetlock policy compile`) | Meaning (`vetlock observatory`) |
-|---|---|---|---|---|
-| `0` | Scan/check completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. | All requested IDE policy files validated and written atomically. | Subcommand completed cleanly (`import`, `poll`, `diffs`, or `export`). Individual remote poll failures are recorded as error snapshots and counted in `failed`. |
-| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). | `--strict` was set and at least one control is `unsupported` (zero files written). | — |
-| `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), invalid `vetlock.yaml`, `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). | Invalid `vetlock.yaml`, unknown `--target`, native validation error, or filesystem write failure. | Invalid CLI flags or arguments (non-positive/non-finite `--timeout`, `--concurrency < 1`, invalid `--min-severity`, `--limit < 1`), unreadable/invalid catalog or `--opt-out-file`, missing `[live]` extra on `poll`, or SQLite/filesystem error. |
-| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. | — | — |
+| Code | Meaning (`vetlock scan` / `vetlock policy check`) | Meaning (`vetlock pin`) | Meaning (`vetlock policy compile`) | Meaning (`vetlock observatory`) | Meaning (`vetlock sandbox`) |
+|---|---|---|---|---|---|
+| `0` | Scan/check completed cleanly (or findings are below `--fail-on`, or `--ci` is not enabled — including load/connect/parse errors when `--ci` is omitted). | All discovered pinnable targets were approved and saved cleanly. | All requested IDE policy files validated and written atomically. | Subcommand completed cleanly (`import`, `poll`, `diffs`, or `export`). Individual remote poll failures are recorded as error snapshots and counted in `failed`. | `extract-env` succeeded, `--runtime gvisor` generated command cleanly, or `--runtime local` finished with verdict `clean`. |
+| `1` | Under `--ci`, at least one finding has severity `>= --fail-on` (takes precedence over `3`). | One or more targets were refused because of unresolved `HIGH`/`CRITICAL` findings without `--force` (takes precedence over `3`; clean targets in the same run are still pinned). | `--strict` was set and at least one control is `unsupported` (zero files written). | — | `--runtime local` finished with verdict `suspicious` or `malicious` (`VL501`–`VL505`). |
+| `2` | Invalid CLI flags (`--json` + `--sarif`, invalid `--fail-on`, non-positive/non-finite `--timeout`), invalid `vetlock.yaml`, `--connect` requested without `[live]` installed, or zero targets scanned with no load/parse failures. | Invalid `--timeout`, `--connect` requested without `[live]`, zero pinnable targets, or only MCP configs found without `--connect` (and no schemas/skills/failures). | Invalid `vetlock.yaml`, unknown `--target`, native validation error, or filesystem write failure. | Invalid CLI flags or arguments (non-positive/non-finite `--timeout`, `--concurrency < 1`, invalid `--min-severity`, `--limit < 1`), unreadable/invalid catalog or `--opt-out-file`, missing `[live]` extra on `poll`, or SQLite/filesystem error. | Invalid CLI flags/paths (`PATH`/`--workdir` missing or not a directory, invalid `--runtime`, non-positive/non-finite `--timeout`), missing `[live]` extra on `--runtime local`, or `--runtime local` finished with verdict `error`. |
+| `3` | Under `--ci`, at least one target failed to load, parse, or connect/timeout (`configs_failed + schemas_failed + skills_failed > 0`), or `pins.json` was corrupt/unreadable, and no finding reached `--fail-on`. | Incomplete execution (malformed/missing target, unreadable companion script, or live MCP connect/timeout error) when no target was refused with exit `1`. | — | — | — |
 
 ## GitHub Actions SARIF Example
 
@@ -317,7 +370,7 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.4 adds the Longitudinal MCP Drift Observatory (`vetlock observatory`) and static trust registry exporter on top of the Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`), but remains a pre-deployment/configuration governance and passive observation tool rather than a complete runtime security boundary:
+VetLock v0.5 adds the Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`) on top of the Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`):
 
 - **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
 - **Hash-baseline coverage boundary:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes (or compromised upstream npm/PyPI/remote implementations) that preserve the exact same advertised `tools/list` schema, nor mid-session `tools/list_changed` mutations after the initial scan.
@@ -327,7 +380,7 @@ VetLock v0.4 adds the Longitudinal MCP Drift Observatory (`vetlock observatory`)
 
 Planned progression:
 
-- **Phase 2 (remaining):** Honeytoken gVisor behavioral sandbox for active `tools/call` verification (the daily longitudinal drift crawler and static public trust registry export shipped in v0.4).
+- **Phase 2 (complete):** Longitudinal drift observatory + static public trust registry export (v0.4) and honeytoken behavioral sandbox with gVisor isolation command generation (v0.5).
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 
