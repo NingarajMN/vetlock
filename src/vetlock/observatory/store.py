@@ -15,7 +15,11 @@ from vetlock.observatory.models import (
     TargetKind,
     TargetRecord,
 )
-from vetlock.redaction import redact_text
+from vetlock.redaction import (
+    enforce_owner_only_permissions,
+    redact_json_value,
+    redact_text,
+)
 
 __all__ = ["ObservatoryStore"]
 
@@ -112,13 +116,25 @@ def _row_to_drift(row: sqlite3.Row) -> DriftEvent:
     )
 
 
+def _redact_tools_json(tools_json: str) -> str:
+    try:
+        parsed = json.loads(tools_json)
+    except json.JSONDecodeError:
+        return redact_text(tools_json)
+    return json.dumps(redact_json_value(parsed), sort_keys=True)
+
+
 class ObservatoryStore:
     """Append-only SQLite WAL store for observatory targets, snapshots, and drift events."""
 
     def __init__(self, db_path: Path) -> None:
-        if str(db_path) != ":memory:":
+        is_memory = str(db_path) == ":memory:"
+        if not is_memory:
             db_path.parent.mkdir(parents=True, exist_ok=True)
+            enforce_owner_only_permissions(db_path.parent, is_dir=True)
         self._conn = sqlite3.connect(db_path)
+        if not is_memory:
+            enforce_owner_only_permissions(db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -144,13 +160,18 @@ class ObservatoryStore:
 
         Returns True when a new target row is inserted, or False when an existing row is updated.
         """
+        safe_canonical_id = redact_text(record.canonical_id)
+        safe_display_name = redact_text(record.display_name)
+        safe_endpoint_or_pkg = redact_text(record.endpoint_or_pkg)
+        safe_repo_url = redact_text(record.repo_url) if record.repo_url is not None else None
+        safe_sources = tuple(redact_text(item) for item in record.sources)
         with self._conn:
             existing = self._conn.execute(
                 "SELECT sources_json, repo_url FROM targets WHERE canonical_id = ?",
-                (record.canonical_id,),
+                (safe_canonical_id,),
             ).fetchone()
             if existing is None:
-                merged_sources = sorted(set(record.sources))
+                merged_sources = sorted(set(safe_sources))
                 self._conn.execute(
                     """
                     INSERT INTO targets (
@@ -159,12 +180,12 @@ class ObservatoryStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        record.canonical_id,
+                        safe_canonical_id,
                         record.kind,
-                        record.display_name,
-                        record.endpoint_or_pkg,
+                        safe_display_name,
+                        safe_endpoint_or_pkg,
                         json.dumps(merged_sources),
-                        record.repo_url,
+                        safe_repo_url,
                         int(record.active),
                     ),
                 )
@@ -172,12 +193,16 @@ class ObservatoryStore:
 
             existing_sources = json.loads(str(existing["sources_json"]))
             merged_sources = sorted(
-                {str(item) for item in existing_sources} | set(record.sources)
+                {redact_text(str(item)) for item in existing_sources} | set(safe_sources)
             )
             repo_url = (
-                record.repo_url
-                if record.repo_url is not None
-                else (str(existing["repo_url"]) if existing["repo_url"] is not None else None)
+                safe_repo_url
+                if safe_repo_url is not None
+                else (
+                    redact_text(str(existing["repo_url"]))
+                    if existing["repo_url"] is not None
+                    else None
+                )
             )
             self._conn.execute(
                 """
@@ -188,12 +213,12 @@ class ObservatoryStore:
                 """,
                 (
                     record.kind,
-                    record.display_name,
-                    record.endpoint_or_pkg,
+                    safe_display_name,
+                    safe_endpoint_or_pkg,
                     json.dumps(merged_sources),
                     repo_url,
                     int(record.active),
-                    record.canonical_id,
+                    safe_canonical_id,
                 ),
             )
             return False
@@ -234,8 +259,13 @@ class ObservatoryStore:
         error: str | None = None,
         captured_at: str | None = None,
     ) -> SnapshotRecord:
-        """Append an immutable snapshot observation for a target, redacting any error text."""
+        """Append an immutable snapshot observation for a target, redacting secrets."""
         timestamp = captured_at if captured_at is not None else datetime.now(UTC).isoformat()
+        safe_canonical_id = redact_text(canonical_id)
+        safe_server_version = (
+            redact_text(server_version) if server_version is not None else None
+        )
+        safe_tools_json = _redact_tools_json(tools_json)
         safe_error = redact_text(error) if error is not None else None
         with self._conn:
             cursor = self._conn.execute(
@@ -246,11 +276,11 @@ class ObservatoryStore:
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    canonical_id,
+                    safe_canonical_id,
                     timestamp,
-                    server_version,
+                    safe_server_version,
                     tools_sha256,
-                    tools_json,
+                    safe_tools_json,
                     safe_error,
                 ),
             )
@@ -258,16 +288,17 @@ class ObservatoryStore:
             assert row_id is not None
         return SnapshotRecord(
             id=int(row_id),
-            canonical_id=canonical_id,
+            canonical_id=safe_canonical_id,
             captured_at=timestamp,
-            server_version=server_version,
+            server_version=safe_server_version,
             tools_sha256=tools_sha256,
-            tools_json=tools_json,
+            tools_json=safe_tools_json,
             error=safe_error,
         )
 
     def latest_successful_snapshot(self, canonical_id: str) -> SnapshotRecord | None:
         """Return the most recent snapshot without an error for a target, if any."""
+        safe_canonical_id = redact_text(canonical_id)
         row = self._conn.execute(
             """
             SELECT id, canonical_id, captured_at, server_version,
@@ -277,12 +308,13 @@ class ObservatoryStore:
             ORDER BY captured_at DESC, id DESC
             LIMIT 1
             """,
-            (canonical_id,),
+            (safe_canonical_id,),
         ).fetchone()
         return _row_to_snapshot(row) if row is not None else None
 
     def list_snapshots(self, canonical_id: str, limit: int = 20) -> list[SnapshotRecord]:
         """Return newest-first snapshot history (both successful and failed) for a target."""
+        safe_canonical_id = redact_text(canonical_id)
         rows = self._conn.execute(
             """
             SELECT id, canonical_id, captured_at, server_version,
@@ -292,12 +324,14 @@ class ObservatoryStore:
             ORDER BY captured_at DESC, id DESC
             LIMIT ?
             """,
-            (canonical_id, limit),
+            (safe_canonical_id, limit),
         ).fetchall()
         return [_row_to_snapshot(row) for row in rows]
 
     def record_drift(self, event: DriftEvent) -> int:
-        """Append a drift event after redacting added_text and summary; return its row id."""
+        """Append a drift event after redacting secret-bearing text fields; return its row id."""
+        safe_canonical_id = redact_text(event.canonical_id)
+        safe_tool_name = redact_text(event.tool_name)
         safe_added_text = redact_text(event.added_text)
         safe_summary = redact_text(event.summary)
         detected_at = event.detected_at or datetime.now(UTC).isoformat()
@@ -311,11 +345,11 @@ class ObservatoryStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    event.canonical_id,
+                    safe_canonical_id,
                     detected_at,
                     event.old_snapshot_id,
                     event.new_snapshot_id,
-                    event.tool_name,
+                    safe_tool_name,
                     event.tier,
                     int(event.severity),
                     int(event.unversioned_mutation),
@@ -339,7 +373,7 @@ class ObservatoryStore:
         params: list[object] = []
         if canonical_id is not None:
             conditions.append("canonical_id = ?")
-            params.append(canonical_id)
+            params.append(redact_text(canonical_id))
         if min_severity is not None:
             conditions.append("severity >= ?")
             params.append(int(min_severity))
