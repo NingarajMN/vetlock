@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from vetlock.models import Finding, Severity
+
+__all__ = [
+    "CanaryFile",
+    "HoneytokenSpec",
+    "SandboxEvent",
+    "SandboxEventKind",
+    "SandboxReport",
+    "SandboxRuntime",
+    "SandboxVerdict",
+]
+
+SandboxVerdict = Literal["clean", "suspicious", "malicious", "error"]
+SandboxRuntime = Literal["local", "gvisor"]
+SandboxEventKind = Literal[
+    "canary_read",
+    "honeytoken_exfil",
+    "network_beacon",
+    "suspicious_exec",
+    "stateful_rugpull",
+    "runtime_error",
+]
+
+
+@dataclass(frozen=True)
+class HoneytokenSpec:
+    """Synthesized format-valid honeytoken injected into the sandbox environment."""
+
+    env_var: str
+    value: str
+    token_kind: str
+    canary_id: str
+    source: str
+
+
+@dataclass(frozen=True)
+class CanaryFile:
+    """Canary file planted inside the isolated honeypot home directory."""
+
+    rel_path: str
+    abs_path: Path
+    canary_token: str
+    label: str
+
+
+@dataclass(frozen=True)
+class SandboxEvent:
+    """Single behavioral event detected during sandboxed execution or log analysis."""
+
+    kind: SandboxEventKind
+    severity: Severity
+    rule_id: str
+    message: str
+    evidence: str = ""
+    target: str = ""
+
+
+@dataclass(frozen=True)
+class SandboxReport:
+    """Aggregated verdict and redacted findings from a sandbox evaluation run."""
+
+    target_cmd: str
+    runtime: SandboxRuntime
+    verdict: SandboxVerdict
+    events: tuple[SandboxEvent, ...]
+    findings: tuple[Finding, ...]
+    injected_env_vars: tuple[str, ...]
+    tool_list_hashes: tuple[str, ...]
+    duration_ms: int
+    error: str | None = None
