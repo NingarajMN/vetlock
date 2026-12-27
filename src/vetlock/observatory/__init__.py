@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+from vetlock.observatory.client import (
+    RegistryEntry,
+    TrustRegistryClient,
+    infer_candidate_ids,
+)
 from vetlock.observatory.drift import (
     DiffFinding,
     Tier3Reviewer,
     classify_tool_diff,
     extract_added_text,
     is_benign_typo_or_whitespace,
+)
+from vetlock.observatory.harvesters import (
+    DEFAULT_REGISTRY_ENDPOINTS,
+    MAX_RESPONSE_BYTES,
+    HarvestSource,
+    HttpFetcher,
+    default_http_fetch,
+    fetch_npm_latest_version,
+    fetch_pypi_latest_version,
+    fetch_registry_pages,
+    harvest_registry,
+    validate_http_url,
 )
 from vetlock.observatory.models import (
     DriftEvent,
@@ -38,25 +55,37 @@ from vetlock.observatory.scoring import (
 from vetlock.observatory.store import ObservatoryStore
 
 __all__ = [
+    "DEFAULT_REGISTRY_ENDPOINTS",
+    "MAX_RESPONSE_BYTES",
     "RESEARCH_USER_AGENT",
     "DiffFinding",
     "DriftEvent",
     "DriftTier",
     "Grade",
+    "HarvestSource",
+    "HttpFetcher",
     "ObservatoryStore",
     "PollSummary",
+    "RegistryEntry",
     "SnapshotRecord",
     "TargetKind",
     "TargetRecord",
     "Tier3Reviewer",
     "ToolFetcher",
+    "TrustRegistryClient",
     "TrustScore",
     "canonical_target_id",
     "classify_tool_diff",
     "compute_trust_score",
+    "default_http_fetch",
     "export_registry_json",
     "extract_added_text",
+    "fetch_npm_latest_version",
+    "fetch_pypi_latest_version",
+    "fetch_registry_pages",
+    "harvest_registry",
     "import_catalog_file",
+    "infer_candidate_ids",
     "is_benign_typo_or_whitespace",
     "is_opted_out",
     "load_opt_out_patterns",
@@ -64,4 +93,5 @@ __all__ = [
     "normalize_repo_url",
     "parse_catalog_entries",
     "poll_targets",
+    "validate_http_url",
 ]

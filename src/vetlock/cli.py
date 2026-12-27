@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -37,8 +38,11 @@ from vetlock.models import (
     ToolDef,
 )
 from vetlock.observatory import (
+    HarvestSource,
     ObservatoryStore,
+    TrustRegistryClient,
     export_registry_json,
+    harvest_registry,
     import_catalog_file,
     load_opt_out_patterns,
     poll_targets,
@@ -104,6 +108,11 @@ _OBSERVATORY_SEVERITIES: dict[str, Severity] = {
     "medium": Severity.MEDIUM,
     "high": Severity.HIGH,
     "critical": Severity.CRITICAL,
+}
+_VALID_HARVEST_SOURCES: dict[str, HarvestSource] = {
+    "official": "official",
+    "smithery": "smithery",
+    "glama": "glama",
 }
 _VALID_TARGETS: dict[str, TargetIDE] = {target: target for target in ALL_TARGETS}
 _STATUS_STYLES: dict[str, str] = {
@@ -524,6 +533,13 @@ def scan(
         float,
         typer.Option("--timeout", help="Per-server timeout in seconds when --connect is used."),
     ] = 15.0,
+    registry: Annotated[
+        str | None,
+        typer.Option(
+            "--registry",
+            help="Path to a local Observatory index.json/dir or HTTP(S) Trust Registry URL.",
+        ),
+    ] = None,
 ) -> None:
     """Run an offline static security scan (or explicit --connect/--ml scan) across targets."""
     if json_output and sarif_output:
@@ -570,6 +586,30 @@ def scan(
             )
         )
 
+    registry_client: TrustRegistryClient | None = None
+    if registry is not None:
+        registry_raw = registry.strip()
+        try:
+            if not registry_raw:
+                raise ValueError("Registry path or URL must not be empty.")
+            if registry_raw.lower().startswith(("http://", "https://")):
+                url_key = hashlib.sha256(registry_raw.encode("utf-8")).hexdigest()[:16]
+                cache_path = Path.home() / ".vetlock" / "registry-cache" / f"{url_key}.json"
+                registry_client = TrustRegistryClient.from_url(
+                    registry_raw,
+                    cache_path=cache_path,
+                )
+            else:
+                registry_client = TrustRegistryClient.from_path(Path(registry_raw))
+        except (OSError, ValueError) as exc:
+            errors.append(
+                TargetError(
+                    target_kind="config",
+                    path=Path(redact_text(registry)),
+                    message=redact_text(str(exc)),
+                )
+            )
+
     report, _ = _run_evaluation(
         configs=configs,
         schemas=schemas,
@@ -581,6 +621,20 @@ def scan(
         connect=connect,
         timeout=timeout,
     )
+
+    if registry_client is not None and configs:
+        registry_findings = registry_client.check_configs(configs)
+        if registry_findings:
+            merged_findings = tuple(
+                sorted(
+                    (
+                        *report.findings,
+                        *(redact_finding(finding) for finding in registry_findings),
+                    ),
+                    key=lambda f: (-int(f.severity), f.rule_id, f.target_key, f.tool or ""),
+                )
+            )
+            report = replace(report, findings=merged_findings)
 
     total_scanned = (
         report.coverage.configs_scanned
@@ -1173,6 +1227,99 @@ def observatory_import(
             _console_safe(
                 redact_text(
                     f"Imported/updated {imported} target(s) from {source} "
+                    f"(skipped {skipped} invalid) into {db_path}."
+                )
+            )
+        ),
+        soft_wrap=True,
+    )
+
+
+@observatory_app.command("harvest")
+def observatory_harvest(
+    source: Annotated[
+        str,
+        typer.Option(
+            "--source",
+            metavar="{official,smithery,glama}",
+            help="Public MCP registry source to harvest.",
+        ),
+    ],
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            help="Path to the observatory SQLite DB (defaults to ~/.vetlock/observatory.db).",
+        ),
+    ] = None,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            help="Optional override HTTP(S) registry endpoint URL.",
+        ),
+    ] = None,
+    max_pages: Annotated[
+        int,
+        typer.Option("--max-pages", help="Maximum number of paginated pages to fetch."),
+    ] = 10,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="HTTP request timeout in seconds."),
+    ] = 15.0,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON harvest summary to stdout."),
+    ] = False,
+) -> None:
+    """Harvest paginated MCP server entries from a public registry API into the observatory DB."""
+    harvest_source = _VALID_HARVEST_SOURCES.get(source.strip().lower())
+    if harvest_source is None:
+        typer.echo(
+            redact_text(
+                f"Error: invalid --source {source!r}; expected one of: official, smithery, glama."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if max_pages < 1:
+        typer.echo("Error: --max-pages must be at least 1.", err=True)
+        raise typer.Exit(code=2)
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 30.0:
+        typer.echo(
+            "Error: --timeout must be a positive finite number of seconds (at most 30).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    db_path = _resolve_observatory_db(db)
+    try:
+        with ObservatoryStore(db_path) as store:
+            imported, skipped = harvest_registry(
+                harvest_source,
+                store,
+                base_url=url,
+                max_pages=max_pages,
+                timeout_s=timeout,
+            )
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if json_output:
+        payload = {
+            "source": harvest_source,
+            "imported": imported,
+            "skipped": skipped,
+        }
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    Console().print(
+        Text(
+            _console_safe(
+                redact_text(
+                    f"Harvested {imported} target(s) from {harvest_source} "
                     f"(skipped {skipped} invalid) into {db_path}."
                 )
             )

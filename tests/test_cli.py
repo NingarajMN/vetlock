@@ -1,5 +1,7 @@
+import hashlib
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -62,7 +64,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.5.0" in result.output
+    assert "0.6.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -2640,3 +2642,402 @@ def test_cli_soft_wrap_and_gvisor_invalid_image(tmp_path: Path) -> None:
     assert res_bad_img.stdout == ""
     assert "image" in res_bad_img.stderr
     assert host_secret not in res_bad_img.stderr
+
+
+def test_scan_registry_local_index_blocks_grade_f_and_emits_sarif(tmp_path: Path) -> None:
+    index_path = _write_json(
+        tmp_path / "registry" / "index.json",
+        {
+            "version": 1,
+            "targets": [
+                {
+                    "canonical_id": "npm:@evil/bad-pkg",
+                    "kind": "npm_mcp",
+                    "display_name": "Evil NPM Server",
+                    "grade": "F",
+                    "score": 12,
+                    "drift_count": 3,
+                    "latest_snapshot_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "canonical_id": "pypi:risky-mcp",
+                    "kind": "pypi_mcp",
+                    "display_name": "Risky PyPI Server",
+                    "grade": "D",
+                    "score": 45,
+                    "drift_count": 1,
+                    "latest_snapshot_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "canonical_id": "remote:https://c.example.com/mcp",
+                    "kind": "remote_mcp",
+                    "display_name": "Caution Remote Server",
+                    "grade": "C",
+                    "score": 68,
+                    "drift_count": 0,
+                    "latest_snapshot_at": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "canonical_id": "npm:@safe/good-pkg",
+                    "kind": "npm_mcp",
+                    "display_name": "Safe NPM Server",
+                    "grade": "A",
+                    "score": 98,
+                    "drift_count": 0,
+                    "latest_snapshot_at": "2026-01-01T00:00:00Z",
+                },
+            ],
+        },
+    )
+    cfg_path = _write_json(
+        tmp_path / "mcp.json",
+        {
+            "mcpServers": {
+                "bad-npm": {
+                    "command": "npx",
+                    "args": ["-y", "@evil/bad-pkg@1.0.0"],
+                    "env": {"API_TOKEN": "plainplaceholdersecretvalue123"},
+                },
+                "risky-pypi": {
+                    "command": "uvx",
+                    "args": ["risky-mcp>=0.1.0"],
+                },
+                "caution-remote": {
+                    "url": "https://c.example.com/mcp",
+                },
+                "safe-npm": {
+                    "command": "npx",
+                    "args": ["@safe/good-pkg"],
+                },
+            }
+        },
+    )
+    runner = CliRunner()
+
+    res_ci = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--registry",
+            str(index_path),
+            "--ci",
+            "--fail-on",
+            "critical",
+            "--json",
+        ],
+    )
+    assert res_ci.exit_code == 1, res_ci.stderr
+    payload = json.loads(res_ci.stdout)
+    findings = payload["findings"]
+    assert [(f["rule_id"], f["severity"]) for f in findings] == [
+        ("VL601", "critical"),
+        ("VL602", "high"),
+        ("VL002", "medium"),
+        ("VL603", "medium"),
+    ]
+    assert not any("safe-npm" in f["target_key"] for f in findings)
+
+    res_sarif = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--registry",
+            str(index_path),
+            "--sarif",
+        ],
+    )
+    assert res_sarif.exit_code == 0, res_sarif.stderr
+    sarif = json.loads(res_sarif.stdout)
+    rule_ids_catalog = {r["id"] for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
+    for expected_rule in ("VL501", "VL502", "VL503", "VL504", "VL505", "VL601", "VL602", "VL603"):
+        assert expected_rule in rule_ids_catalog
+    result_rules = [r["ruleId"] for r in sarif["runs"][0]["results"]]
+    assert "VL601" in result_rules
+    assert "VL602" in result_rules
+    assert "VL603" in result_rules
+
+
+def test_scan_registry_missing_corrupt_and_url_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.observatory import TrustRegistryClient
+
+    cfg_path = _clean_config(tmp_path / "mcp.json")
+    runner = CliRunner()
+
+    # 1. Missing registry fails closed with exit 3 under --ci (no traceback).
+    missing_registry = tmp_path / "missing_index.json"
+    res_missing = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--registry", str(missing_registry), "--ci", "--json"],
+    )
+    assert res_missing.exit_code == 3
+    missing_payload = json.loads(res_missing.stdout)
+    assert missing_payload["coverage"]["configs_failed"] == 1
+    assert len(missing_payload["errors"]) == 1
+    assert missing_payload["errors"][0]["target_kind"] == "config"
+
+    # 2. Corrupt registry fails closed with exit 3 under --ci and redacts secrets.
+    secret_tok = "ghp_" + "C" * 36
+    bad_registry = tmp_path / f"corrupt_{secret_tok}.json"
+    bad_registry.write_text("{not-json", encoding="utf-8")
+    res_corrupt = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--registry", str(bad_registry), "--ci", "--json"],
+    )
+    assert res_corrupt.exit_code == 3
+    corrupt_payload = json.loads(res_corrupt.stdout)
+    assert corrupt_payload["coverage"]["configs_failed"] == 1
+    assert len(corrupt_payload["errors"]) == 1
+    assert secret_tok not in res_corrupt.stdout
+    assert "ghp_…" in res_corrupt.stdout
+
+    # 3. HTTP(S) registry URL resolves per-URL cache_path via Path.home() at runtime.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    seen_calls: list[tuple[str, Path | None]] = []
+
+    def _fake_from_url(
+        cls: type[TrustRegistryClient],
+        url: str,
+        *,
+        cache_path: Path | None = None,
+        cache_ttl_s: float = 3600.0,
+        timeout_s: float = 15.0,
+        fetcher: object = None,
+    ) -> TrustRegistryClient:
+        _ = (cls, cache_ttl_s, timeout_s, fetcher)
+        seen_calls.append((url, cache_path))
+        return TrustRegistryClient({})
+
+    monkeypatch.setattr(TrustRegistryClient, "from_url", classmethod(_fake_from_url))
+    registry_url = "https://registry.example.com/index.json"
+    expected_key = hashlib.sha256(registry_url.encode("utf-8")).hexdigest()[:16]
+    res_url = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--registry",
+            registry_url,
+            "--ci",
+            "--json",
+        ],
+    )
+    assert res_url.exit_code == 0, res_url.stderr
+    assert seen_calls == [
+        (
+            registry_url,
+            fake_home / ".vetlock" / "registry-cache" / f"{expected_key}.json",
+        )
+    ]
+
+
+def test_scan_registry_url_password_redacted_and_empty_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.observatory import TrustRegistryClient
+
+    cfg_path = _clean_config(tmp_path / "mcp.json")
+    runner = CliRunner()
+    secret_url = "https://user:supersecret@registry.example/index.json"
+
+    def _fail_from_url(
+        cls: type[TrustRegistryClient],
+        url: str,
+        *,
+        cache_path: Path | None = None,
+        cache_ttl_s: float = 3600.0,
+        timeout_s: float = 15.0,
+        fetcher: object = None,
+    ) -> TrustRegistryClient:
+        _ = (cls, cache_path, cache_ttl_s, timeout_s, fetcher)
+        raise OSError(f"Failed to fetch {url}")
+
+    monkeypatch.setattr(TrustRegistryClient, "from_url", classmethod(_fail_from_url))
+
+    for fmt_args in ([], ["--json"], ["--sarif"]):
+        res = runner.invoke(
+            app,
+            ["scan", "--config", str(cfg_path), "--registry", secret_url, "--ci", *fmt_args],
+        )
+        assert res.exit_code == 3
+        assert "supersecret" not in res.stdout
+        assert "supersecret" not in res.stderr
+
+    for empty_val in ("", "   "):
+        res_empty = runner.invoke(
+            app,
+            ["scan", "--config", str(cfg_path), "--registry", empty_val, "--ci", "--json"],
+        )
+        assert res_empty.exit_code == 3
+        empty_payload = json.loads(res_empty.stdout)
+        assert empty_payload["coverage"]["configs_failed"] == 1
+        assert "empty" in empty_payload["errors"][0]["message"].lower()
+
+
+def test_pin_rejects_unknown_registry_option(tmp_path: Path) -> None:
+    index_path = _write_json(tmp_path / "index.json", {"targets": []})
+    result = CliRunner().invoke(app, ["pin", "--registry", str(index_path)])
+    assert result.exit_code == 2
+    plain_stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert "--registry" in plain_stderr
+
+
+def test_observatory_harvest_cli_json_text_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.observatory import ObservatoryStore
+
+    db_path = tmp_path / "obs.db"
+    captured: list[dict[str, object]] = []
+
+    def _fake_fetch_registry_pages(
+        source: str,
+        *,
+        base_url: str | None = None,
+        max_pages: int = 10,
+        timeout_s: float = 15.0,
+        fetcher: object = None,
+    ) -> list[dict[str, object]]:
+        captured.append(
+            {
+                "source": source,
+                "base_url": base_url,
+                "max_pages": max_pages,
+                "timeout_s": timeout_s,
+                "fetcher": fetcher,
+            }
+        )
+        return [
+            {
+                "name": "Alpha Remote",
+                "remotes": [{"url": "https://alpha.example.com/mcp"}],
+            },
+            {
+                "name": "Beta NPM",
+                "packages": [{"registry_name": "npm", "name": "@beta/mcp"}],
+            },
+            {
+                "name": "Invalid Entry Without Endpoint Or Package",
+            },
+        ]
+
+    monkeypatch.setattr(
+        "vetlock.observatory.harvesters.fetch_registry_pages",
+        _fake_fetch_registry_pages,
+    )
+    runner = CliRunner()
+
+    res_json = runner.invoke(
+        app,
+        [
+            "observatory",
+            "harvest",
+            "--source",
+            "official",
+            "--db",
+            str(db_path),
+            "--url",
+            "https://registry.example.com/v0/servers",
+            "--max-pages",
+            "3",
+            "--timeout",
+            "12.5",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.stderr
+    payload = json.loads(res_json.stdout)
+    assert payload == {"source": "official", "imported": 2, "skipped": 1}
+    assert captured[-1]["source"] == "official"
+    assert captured[-1]["base_url"] == "https://registry.example.com/v0/servers"
+    assert captured[-1]["max_pages"] == 3
+    assert captured[-1]["timeout_s"] == 12.5
+
+    with ObservatoryStore(db_path) as store:
+        targets = store.list_targets()
+        assert len(targets) == 2
+
+    # Text mode wraps cleanly with soft_wrap=True and escapes Rich markup.
+    markup_db = tmp_path / "dir[red]" / "obs.db"
+    res_text = runner.invoke(
+        app,
+        ["observatory", "harvest", "--source", "smithery", "--db", str(markup_db)],
+        env={"COLUMNS": "40"},
+    )
+    assert res_text.exit_code == 0, res_text.stderr
+    assert "Harvested 2 target(s) from smithery" in res_text.stdout
+    assert "dir[red]" in res_text.stdout
+
+    # Invalid --source -> exit 2, redacted stderr, empty stdout.
+    secret_tok = "ghp_" + "S" * 36
+    res_bad_src = runner.invoke(
+        app,
+        ["observatory", "harvest", "--source", f"unknown-{secret_tok}", "--db", str(db_path)],
+    )
+    assert res_bad_src.exit_code == 2
+    assert res_bad_src.stdout == ""
+    assert "--source" in res_bad_src.stderr
+    assert secret_tok not in res_bad_src.stderr
+
+    # Invalid --max-pages -> exit 2.
+    res_bad_pages = runner.invoke(
+        app,
+        [
+            "observatory",
+            "harvest",
+            "--source",
+            "official",
+            "--max-pages",
+            "0",
+            "--db",
+            str(db_path),
+        ],
+    )
+    assert res_bad_pages.exit_code == 2
+    assert res_bad_pages.stdout == ""
+    assert "--max-pages" in res_bad_pages.stderr
+
+    # Invalid --timeout -> exit 2.
+    for bad_timeout in ("0", "-1", "30.1", "nan", "inf"):
+        res_bad_timeout = runner.invoke(
+            app,
+            [
+                "observatory",
+                "harvest",
+                "--source",
+                "official",
+                "--timeout",
+                bad_timeout,
+                "--db",
+                str(db_path),
+            ],
+        )
+        assert res_bad_timeout.exit_code == 2
+        assert res_bad_timeout.stdout == ""
+        assert "--timeout" in res_bad_timeout.stderr
+
+    # Runtime harvest error (e.g. SSRF rejection) -> redacted stderr + exit 2.
+    def _raise_harvest_error(*args: object, **kwargs: object) -> tuple[int, int]:
+        _ = (args, kwargs)
+        raise ValueError(f"Refusing localhost URL with token {secret_tok}")
+
+    monkeypatch.setattr("vetlock.cli.harvest_registry", _raise_harvest_error)
+    res_err = runner.invoke(
+        app,
+        ["observatory", "harvest", "--source", "glama", "--db", str(db_path), "--json"],
+    )
+    assert res_err.exit_code == 2
+    assert res_err.stdout == ""
+    assert "Refusing localhost URL" in res_err.stderr
+    assert secret_tok not in res_err.stderr

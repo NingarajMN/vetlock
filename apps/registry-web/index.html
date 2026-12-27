@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="VetLock Public Trust Registry — behavioral trust scores, grades, and drift history for MCP servers and AI agent skill repositories.">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';">
+  <title>VetLock Public Trust Registry</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to registry table</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">VL</div>
+        <div class="brand-text">
+          <h1>VetLock Public Trust Registry</h1>
+          <p class="subtitle">Behavioral trust scores and drift telemetry for MCP servers and AI skill repositories</p>
+        </div>
+      </div>
+      <div class="feed-meta" aria-live="polite">
+        <span id="feed-updated" class="meta-pill">Loading feed…</span>
+        <span id="feed-schema" class="meta-pill meta-pill-muted" hidden></span>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="kpi-grid" aria-label="Registry summary metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Total Servers</span>
+        <strong id="kpi-total" class="kpi-value">—</strong>
+      </article>
+      <article class="kpi-card kpi-card-good">
+        <span class="kpi-label">Grade A–B</span>
+        <strong id="kpi-ab" class="kpi-value">—</strong>
+      </article>
+      <article class="kpi-card kpi-card-risk">
+        <span class="kpi-label">Grade D–F</span>
+        <strong id="kpi-df" class="kpi-value">—</strong>
+      </article>
+      <article class="kpi-card kpi-card-drift">
+        <span class="kpi-label">Total Drift Events</span>
+        <strong id="kpi-drifts" class="kpi-value">—</strong>
+      </article>
+    </section>
+
+    <section class="controls-bar" aria-label="Filter and search registry">
+      <div class="control-group search-group">
+        <label class="control-label" for="search-input">Search</label>
+        <input
+          id="search-input"
+          class="text-input"
+          type="search"
+          placeholder="Filter by server name, canonical ID, or kind…"
+          autocomplete="off"
+          spellcheck="false"
+        >
+      </div>
+
+      <div class="control-group kind-group">
+        <label class="control-label" for="kind-filter">Kind</label>
+        <select id="kind-filter" class="select-input">
+          <option value="all">All kinds</option>
+          <option value="remote_mcp">remote_mcp</option>
+          <option value="npm_mcp">npm_mcp</option>
+          <option value="pypi_mcp">pypi_mcp</option>
+          <option value="skill_repo">skill_repo</option>
+        </select>
+      </div>
+
+      <div class="control-group grade-group">
+        <span class="control-label" id="grade-filter-label">Grade</span>
+        <div id="grade-pills" class="grade-pills" role="group" aria-labelledby="grade-filter-label">
+          <button type="button" class="grade-pill is-active" data-grade="ALL" aria-pressed="true">ALL</button>
+          <button type="button" class="grade-pill grade-pill-a" data-grade="A" aria-pressed="false">A</button>
+          <button type="button" class="grade-pill grade-pill-b" data-grade="B" aria-pressed="false">B</button>
+          <button type="button" class="grade-pill grade-pill-c" data-grade="C" aria-pressed="false">C</button>
+          <button type="button" class="grade-pill grade-pill-d" data-grade="D" aria-pressed="false">D</button>
+          <button type="button" class="grade-pill grade-pill-f" data-grade="F" aria-pressed="false">F</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="status-panel" class="status-panel" role="status" aria-live="polite" hidden></section>
+
+    <section id="table-section" class="table-section" aria-label="Registered targets">
+      <div class="table-toolbar">
+        <p id="results-count" class="results-count">Showing 0 targets</p>
+        <button id="reset-filters-btn" type="button" class="btn-secondary" hidden>Reset filters</button>
+      </div>
+
+      <div class="table-wrapper">
+        <table class="registry-table">
+          <thead>
+            <tr>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="display_name">
+                  <span>Server</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="kind">
+                  <span>Kind</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="grade">
+                  <span>Grade</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="descending">
+                <button type="button" class="sort-btn" data-sort="score">
+                  <span>Score</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="drift_count">
+                  <span>Drifts</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="latest_snapshot_at">
+                  <span>Latest Snapshot</span>
+                  <span class="sort-indicator" aria-hidden="true"></span>
+                </button>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="registry-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>VetLock Observatory Static Registry</span>
+      <span>Redacted behavioral telemetry · Zero external runtime dependencies</span>
+    </div>
+  </footer>
+
+  <div id="detail-backdrop" class="drawer-backdrop" hidden></div>
+  <aside
+    id="detail-drawer"
+    class="detail-drawer"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-title"
+    tabindex="-1"
+    hidden
+  >
+    <div class="drawer-header">
+      <div class="drawer-title-group">
+        <h2 id="drawer-title" class="drawer-title">Target Details</h2>
+        <p id="drawer-subtitle" class="drawer-subtitle"></p>
+      </div>
+      <button id="drawer-close-btn" type="button" class="drawer-close" aria-label="Close target details">
+        ×
+      </button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+</body>
+</html>
