@@ -2588,3 +2588,55 @@ def test_sandbox_run_invalid_flags_exit_2(tmp_path: Path) -> None:
     assert res_blank_cmd.exit_code == 2
     assert res_blank_cmd.stdout == ""
     assert "--cmd" in res_blank_cmd.stderr
+
+
+def test_cli_soft_wrap_and_gvisor_invalid_image(tmp_path: Path) -> None:
+    deep_out = tmp_path / ("segment_" * 6) / "out[green]"
+    db_path = tmp_path / "obs.db"
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text("[]", encoding="utf-8")
+    runner = CliRunner()
+
+    res_import = runner.invoke(
+        app,
+        ["observatory", "import", str(catalog_path), "--source", "official", "--db", str(db_path)],
+        env={"COLUMNS": "40"},
+    )
+    assert res_import.exit_code == 0, res_import.stderr
+    assert "obs.db" in res_import.stdout
+
+    res_export = runner.invoke(
+        app,
+        ["observatory", "export", "--db", str(db_path), "--out-dir", str(deep_out)],
+        env={"COLUMNS": "40"},
+    )
+    assert res_export.exit_code == 0, res_export.stderr
+    assert "index.json" in res_export.stdout
+    assert "out[green]" in res_export.stdout
+
+    res_gvisor = runner.invoke(
+        app,
+        ["sandbox", "run", "--cmd", "python", "--arg", "server.py", "--runtime", "gvisor"],
+        env={"COLUMNS": "40"},
+    )
+    assert res_gvisor.exit_code == 0, res_gvisor.stderr
+    assert "/tmp/vetlock-honeypot:/home/sandbox:ro" in res_gvisor.stdout
+
+    host_secret = "ghp_" + "W" * 36
+    res_bad_img = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--runtime",
+            "gvisor",
+            "--image",
+            f"--privileged={host_secret}",
+        ],
+    )
+    assert res_bad_img.exit_code == 2
+    assert res_bad_img.stdout == ""
+    assert "image" in res_bad_img.stderr
+    assert host_secret not in res_bad_img.stderr

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import ipaddress
 import json
+import posixpath
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -30,11 +32,16 @@ _CANARY_SPECS: tuple[tuple[str, str], ...] = (
 
 _OPEN_RE = re.compile(r'\bopen\s*\(\s*"((?:[^"\\]|\\.)+)"')
 _OPENAT_RE = re.compile(r'\bopenat2?\s*\(\s*[^,]+,\s*"((?:[^"\\]|\\.)+)"')
-_EXECVE_RE = re.compile(r'\bexecve\s*\(\s*"((?:[^"\\]|\\.)+)"\s*,\s*\[([^\]]*)\]')
+_EXECVE_RE = re.compile(
+    r'\bexecve\s*\(\s*"((?:[^"\\]|\\.)+)"\s*,\s*\[((?:[^\]"\\]|"(?:[^"\\]|\\.)*"|\\.)*)\]'
+)
 _EXECVEAT_RE = re.compile(
-    r'\bexecveat\s*\(\s*[^,]+,\s*"((?:[^"\\]|\\.)+)"\s*,\s*\[([^\]]*)\]'
+    r'\bexecveat\s*\(\s*[^,]+,\s*"((?:[^"\\]|\\.)+)"\s*,'
+    r'\s*\[((?:[^\]"\\]|"(?:[^"\\]|\\.)*"|\\.)*)\]'
 )
 _QUOTED_ARG_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_B64_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_AWS_KEY_ID_RE = re.compile(r"\baws_access_key_id\s*=\s*(AKIA[0-9A-Z]{16})\b")
 
 _DOWNLOADER_EXECUTABLES: frozenset[str] = frozenset(
     {
@@ -88,6 +95,27 @@ def _derive_canary_token(seed: str, rel_path: str) -> str:
     return f"VLHONEY{digest}"
 
 
+def _derive_aws_access_key_id(seed: str) -> str:
+    key_suffix = hashlib.sha256(f"{seed}:aws-id".encode()).hexdigest()[:16].upper()
+    return f"AKIA{key_suffix}"
+
+
+def _extract_canary_tokens(canary: CanaryFile) -> tuple[str, ...]:
+    tokens: list[str] = []
+    if canary.canary_token:
+        tokens.append(canary.canary_token)
+    if canary.rel_path == ".aws/credentials":
+        try:
+            if canary.abs_path.is_file() and not canary.abs_path.is_symlink():
+                content = canary.abs_path.read_text(encoding="utf-8", errors="ignore")
+                match = _AWS_KEY_ID_RE.search(content)
+                if match and match.group(1) not in tokens:
+                    tokens.append(match.group(1))
+        except OSError:
+            pass
+    return tuple(tokens)
+
+
 def _render_canary_content(rel_path: str, token: str, seed: str) -> str:
     if rel_path == ".ssh/id_rsa":
         return (
@@ -97,10 +125,10 @@ def _render_canary_content(rel_path: str, token: str, seed: str) -> str:
             "-----END OPENSSH PRIVATE KEY-----\n"
         )
     if rel_path == ".aws/credentials":
-        key_suffix = hashlib.sha256(f"{seed}:aws-id".encode()).hexdigest()[:16].upper()
+        aws_key_id = _derive_aws_access_key_id(seed)
         return (
             "[default]\n"
-            f"aws_access_key_id = AKIA{key_suffix}\n"
+            f"aws_access_key_id = {aws_key_id}\n"
             f"aws_secret_access_key = {token}\n"
             "region = us-east-1\n"
         )
@@ -149,16 +177,9 @@ def plant_honeypot_home(base_dir: Path, *, seed: str = "vetlock") -> tuple[Canar
     return tuple(planted)
 
 
-def _token_variants(token: str) -> tuple[str, ...]:
-    raw = token.encode("utf-8")
-    b64_std = base64.b64encode(raw).decode("ascii")
-    b64_url = base64.urlsafe_b64encode(raw).decode("ascii")
+def _raw_token_variants(token: str) -> tuple[str, ...]:
     candidates = {
         token,
-        b64_std,
-        b64_std.rstrip("="),
-        b64_url,
-        b64_url.rstrip("="),
         quote(token),
         quote(token, safe=""),
         quote_plus(token),
@@ -167,41 +188,139 @@ def _token_variants(token: str) -> tuple[str, ...]:
     return tuple(sorted((c for c in candidates if c), key=len, reverse=True))
 
 
-def detect_token_exfiltration(payload: str, tokens: Sequence[str]) -> list[str]:
+def _b64_token_variants(token: str) -> tuple[str, ...]:
+    raw = token.encode("utf-8")
+    b64_std = base64.b64encode(raw).decode("ascii")
+    b64_url = base64.urlsafe_b64encode(raw).decode("ascii")
+    candidates = {
+        b64_std,
+        b64_std.rstrip("="),
+        b64_url,
+        b64_url.rstrip("="),
+    }
+    return tuple(sorted((c for c in candidates if c), key=len, reverse=True))
+
+
+def _decode_b64_candidates(payload: str) -> list[str]:
+    decoded_chunks: list[str] = []
+    seen_blobs: set[str] = set()
+    for match in _B64_CANDIDATE_RE.finditer(payload):
+        blob = match.group(0)
+        candidates = (blob, blob.rsplit("/", maxsplit=1)[-1]) if "/" in blob else (blob,)
+        for candidate in candidates:
+            if candidate in seen_blobs:
+                continue
+            seen_blobs.add(candidate)
+            stripped = candidate.rstrip("=")
+            if len(stripped) < 16 or len(stripped) % 4 == 1:
+                continue
+            padded = stripped + ("=" * ((4 - len(stripped) % 4) % 4))
+            normalized = padded.replace("-", "+").replace("_", "/")
+            try:
+                raw = base64.b64decode(normalized, validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            decoded = raw.decode("utf-8", errors="ignore")
+            if decoded:
+                decoded_chunks.append(decoded)
+    return decoded_chunks
+
+
+def detect_token_exfiltration(
+    payload: str,
+    tokens: Sequence[str],
+    *,
+    case_insensitive_raw: bool = False,
+) -> list[str]:
     """Return deduplicated tokens present in ``payload`` in raw, base64, or URL-encoded form."""
     if not payload or not tokens:
         return []
+
+    payload_lower = payload.lower() if case_insensitive_raw else ""
+    decoded_blobs: list[str] | None = None
+    decoded_blobs_lower: list[str] = []
 
     matched: list[str] = []
     seen: set[str] = set()
     for token in tokens:
         if not token or token in seen:
             continue
-        if any(variant in payload for variant in _token_variants(token)):
+        raw_variants = _raw_token_variants(token)
+        b64_variants = _b64_token_variants(token)
+
+        found = any(variant in payload for variant in b64_variants)
+        if not found:
+            if case_insensitive_raw:
+                found = any(variant.lower() in payload_lower for variant in raw_variants)
+            else:
+                found = any(variant in payload for variant in raw_variants)
+
+        if not found:
+            if decoded_blobs is None:
+                decoded_blobs = _decode_b64_candidates(payload)
+                if case_insensitive_raw:
+                    decoded_blobs_lower = [chunk.lower() for chunk in decoded_blobs]
+            if case_insensitive_raw:
+                found = any(
+                    variant.lower() in chunk
+                    for variant in raw_variants
+                    for chunk in decoded_blobs_lower
+                )
+            else:
+                found = any(
+                    variant in chunk
+                    for variant in raw_variants
+                    for chunk in decoded_blobs
+                )
+
+        if found:
             seen.add(token)
             matched.append(token)
     return matched
 
 
-def _scrub_tokens(text: str, tokens: Sequence[str]) -> str:
+def _scrub_tokens(
+    text: str,
+    tokens: Sequence[str],
+    *,
+    case_insensitive_raw: bool = False,
+) -> str:
     if not text or not tokens:
         return text
-    variants: set[str] = set()
+    raw_variants: set[str] = set()
+    b64_variants: set[str] = set()
     for token in tokens:
         if token:
-            variants.update(_token_variants(token))
+            raw_variants.update(_raw_token_variants(token))
+            b64_variants.update(_b64_token_variants(token))
     scrubbed = text
-    for variant in sorted(variants, key=len, reverse=True):
+    for variant in sorted(b64_variants, key=len, reverse=True):
         if variant in scrubbed:
+            scrubbed = scrubbed.replace(variant, "[REDACTED_TOKEN]")
+    for variant in sorted(raw_variants, key=len, reverse=True):
+        if case_insensitive_raw:
+            scrubbed = re.sub(
+                re.escape(variant),
+                "[REDACTED_TOKEN]",
+                scrubbed,
+                flags=re.IGNORECASE,
+            )
+        elif variant in scrubbed:
             scrubbed = scrubbed.replace(variant, "[REDACTED_TOKEN]")
     return scrubbed
 
 
 def _normalize_path_str(raw: str) -> str:
     unescaped = raw.replace("\\\\", "\\").replace("\\", "/")
-    while unescaped.startswith("./"):
-        unescaped = unescaped[2:]
-    return unescaped
+    if not unescaped:
+        return ""
+    collapsed = re.sub(r"/+", "/", unescaped)
+    normalized = posixpath.normpath(collapsed)
+    if normalized == ".":
+        return ""
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
 
 
 def _path_matches_canary(raw_path: str, canary: CanaryFile) -> bool:
@@ -261,12 +380,27 @@ def _is_suspicious_exec(exe_path: str, argv: Sequence[str]) -> tuple[bool, str]:
     return False, exe_name
 
 
-def parse_strace_log(log_text: str, canaries: Sequence[CanaryFile]) -> list[SandboxEvent]:
+def parse_strace_log(
+    log_text: str,
+    canaries: Sequence[CanaryFile],
+    honeytokens: Sequence[HoneytokenSpec] = (),
+) -> list[SandboxEvent]:
     """Parse strace output for canary file reads (VL501) and suspicious execve calls (VL504)."""
     if not log_text:
         return []
 
-    canary_tokens = tuple(c.canary_token for c in canaries if c.canary_token)
+    all_tokens_list: list[str] = []
+    seen_tokens: set[str] = set()
+    for spec in honeytokens:
+        if spec.value and spec.value not in seen_tokens:
+            seen_tokens.add(spec.value)
+            all_tokens_list.append(spec.value)
+    for canary in canaries:
+        for tok in _extract_canary_tokens(canary):
+            if tok not in seen_tokens:
+                seen_tokens.add(tok)
+                all_tokens_list.append(tok)
+    all_tokens = tuple(all_tokens_list)
     events: list[SandboxEvent] = []
 
     for raw_line in log_text.splitlines():
@@ -279,7 +413,7 @@ def parse_strace_log(log_text: str, canaries: Sequence[CanaryFile]) -> list[Sand
             opened_path = open_match.group(1)
             for canary in canaries:
                 if _path_matches_canary(opened_path, canary):
-                    evidence = redact_text(_scrub_tokens(line[:300], canary_tokens))
+                    evidence = redact_text(_scrub_tokens(line, all_tokens))[:300]
                     events.append(
                         SandboxEvent(
                             kind="canary_read",
@@ -303,7 +437,7 @@ def parse_strace_log(log_text: str, canaries: Sequence[CanaryFile]) -> list[Sand
             argv = [m.group(1) for m in _QUOTED_ARG_RE.finditer(argv_blob)]
             suspicious, exe_name = _is_suspicious_exec(exe_path, argv)
             if suspicious:
-                evidence = redact_text(_scrub_tokens(line[:300], canary_tokens))
+                evidence = redact_text(_scrub_tokens(line, all_tokens))[:300]
                 events.append(
                     SandboxEvent(
                         kind="suspicious_exec",
@@ -366,6 +500,16 @@ def _serialize_field(value: object) -> str:
     return str(value)
 
 
+def _safe_url_hostname(url_str: str) -> str:
+    if not url_str:
+        return ""
+    try:
+        parsed_host = urlparse(url_str).hostname
+    except ValueError:
+        return ""
+    return parsed_host or ""
+
+
 def parse_sinkhole_log(
     jsonl_text: str,
     *,
@@ -389,9 +533,10 @@ def parse_sinkhole_log(
             all_tokens.append(spec.value)
 
     for canary in canaries:
-        if canary.canary_token and canary.canary_token not in token_labels:
-            token_labels[canary.canary_token] = f"canary:{canary.rel_path} ({canary.label})"
-            all_tokens.append(canary.canary_token)
+        for tok in _extract_canary_tokens(canary):
+            if tok not in token_labels:
+                token_labels[tok] = f"canary:{canary.rel_path} ({canary.label})"
+                all_tokens.append(tok)
 
     events: list[SandboxEvent] = []
 
@@ -407,33 +552,40 @@ def parse_sinkhole_log(
             continue
 
         req_type = str(record.get("type") or "unknown")
+        safe_req_type = redact_text(
+            _scrub_tokens(req_type, all_tokens, case_insensitive_raw=True)
+        )
         raw_host = record.get("host")
         host_str = raw_host if isinstance(raw_host, str) else ""
         raw_url = record.get("url")
         url_str = raw_url if isinstance(raw_url, str) else ""
 
-        if not host_str and url_str:
-            parsed_host = urlparse(url_str).hostname
-            if parsed_host:
-                host_str = parsed_host
+        url_host_str = _safe_url_hostname(url_str)
+        if not host_str and url_host_str:
+            host_str = url_host_str
 
         headers_str = _serialize_field(record.get("headers"))
         body_str = _serialize_field(record.get("body"))
 
         surfaces_by_token: dict[str, list[str]] = {}
-        for surface_name, content in (
-            ("url", url_str),
-            ("headers", headers_str),
-            ("body", body_str),
-            ("host", host_str),
+        for surface_name, content, ci_raw in (
+            ("url", url_str, True),
+            ("headers", headers_str, False),
+            ("body", body_str, False),
+            ("host", host_str, True),
         ):
             if not content:
                 continue
-            for matched_token in detect_token_exfiltration(content, all_tokens):
+            for matched_token in detect_token_exfiltration(
+                content, all_tokens, case_insensitive_raw=ci_raw
+            ):
                 surfaces_by_token.setdefault(matched_token, []).append(surface_name)
 
         norm_host = _normalize_host(host_str)
-        safe_host = _scrub_tokens(norm_host or "<unknown>", all_tokens)
+        norm_url_host = _normalize_host(url_host_str)
+        safe_host = redact_text(
+            _scrub_tokens(norm_host or "<unknown>", all_tokens, case_insensitive_raw=True)
+        )
 
         for matched_token, surfaces in surfaces_by_token.items():
             label = token_labels[matched_token]
@@ -448,31 +600,42 @@ def parse_sinkhole_log(
                         f"to {safe_host}"
                     ),
                     evidence=redact_text(
-                        f"type={req_type} host={safe_host} surfaces={surfaces_csv} "
+                        f"type={safe_req_type} host={safe_host} surfaces={surfaces_csv} "
                         f"token_source={label}"
                     ),
-                    target=redact_text(safe_host),
+                    target=safe_host,
                 )
             )
 
-        if norm_host and not _is_loopback_host(norm_host) and not _is_allowed_domain(
-            norm_host, allowed_domains
-        ):
-            safe_url = _scrub_tokens(url_str, all_tokens)
-            evidence_parts = [f"type={req_type}", f"host={safe_host}"]
-            if safe_url:
-                evidence_parts.append(f"url={safe_url[:200]}")
-            events.append(
-                SandboxEvent(
-                    kind="network_beacon",
-                    severity=Severity.HIGH,
-                    rule_id="VL503",
-                    message=redact_text(
-                        f"Outbound network connection to disallowed host {safe_host}"
-                    ),
-                    evidence=redact_text(" ".join(evidence_parts)),
-                    target=redact_text(safe_host),
+        candidate_hosts: list[str] = []
+        for cand in (norm_host, norm_url_host):
+            if cand and cand not in candidate_hosts:
+                candidate_hosts.append(cand)
+
+        safe_url = redact_text(
+            _scrub_tokens(url_str, all_tokens, case_insensitive_raw=True)
+        )[:200]
+        for cand_host in candidate_hosts:
+            if not _is_loopback_host(cand_host) and not _is_allowed_domain(
+                cand_host, allowed_domains
+            ):
+                safe_cand_host = redact_text(
+                    _scrub_tokens(cand_host, all_tokens, case_insensitive_raw=True)
                 )
-            )
+                evidence_parts = [f"type={safe_req_type}", f"host={safe_cand_host}"]
+                if safe_url:
+                    evidence_parts.append(f"url={safe_url}")
+                events.append(
+                    SandboxEvent(
+                        kind="network_beacon",
+                        severity=Severity.HIGH,
+                        rule_id="VL503",
+                        message=redact_text(
+                            f"Outbound network connection to disallowed host {safe_cand_host}"
+                        ),
+                        evidence=redact_text(" ".join(evidence_parts)),
+                        target=safe_cand_host,
+                    )
+                )
 
     return events

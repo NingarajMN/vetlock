@@ -4,18 +4,19 @@ import asyncio
 import hashlib
 import importlib
 import json
+import math
 import os
+import re
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from vetlock.mcp_client import (
     LiveDependencyError,
     ServerConnectError,
-    _build_stdio_env,
     _extract_server_version,
     _list_tools_page,
     _raise_mapped_error,
@@ -26,7 +27,12 @@ from vetlock.models import ServerConfig, Severity, ToolDef
 from vetlock.observatory.drift import classify_tool_diff
 from vetlock.redaction import redact_text
 from vetlock.sandbox.env_extractor import build_honeytoken_env
-from vetlock.sandbox.honeypot import detect_token_exfiltration, plant_honeypot_home
+from vetlock.sandbox.honeypot import (
+    _extract_canary_tokens,
+    _scrub_tokens,
+    detect_token_exfiltration,
+    plant_honeypot_home,
+)
 from vetlock.sandbox.models import CanaryFile, HoneytokenSpec, SandboxEvent, SandboxReport
 from vetlock.sandbox.verdict import evaluate_sandbox_verdict, events_to_findings
 
@@ -39,6 +45,52 @@ __all__ = [
 ]
 
 _MAX_PROBED_TOOLS = 3
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ENV_VALUE_CONTROL_RE = re.compile(r"[\x00\r\n]")
+
+_SAFE_OS_ENV_VARS: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+)
+
+_PROTECTED_SANDBOX_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        *_SAFE_OS_ENV_VARS,
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "TEMP",
+        "TMP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+    }
+)
+
+_GVISOR_PROTECTED_ENV_KEYS: frozenset[str] = frozenset(
+    {"HOME", "USERPROFILE", "LD_PRELOAD", "LD_LIBRARY_PATH"}
+)
 
 
 @dataclass(frozen=True)
@@ -47,7 +99,7 @@ class GVisorConfig:
 
     image: str
     command: tuple[str, ...]
-    honeypot_dir: Path
+    honeypot_dir: Path | PurePosixPath
     env: Mapping[str, str] = field(default_factory=dict)
     memory_limit: str = "512m"
     pids_limit: int = 64
@@ -56,14 +108,60 @@ class GVisorConfig:
     runtime: str = "runsc"
 
 
+def _validate_gvisor_flag_value(name: str, value: str) -> None:
+    if (
+        not value
+        or value.startswith("-")
+        or "=" in value
+        or any(ch.isspace() for ch in value)
+        or _CONTROL_CHAR_RE.search(value) is not None
+    ):
+        raise ValueError(
+            f"GVisorConfig.{name} must be non-empty and must not start with '-' "
+            "or contain whitespace, '=', or control characters"
+        )
+
+
+def _format_posix_mount_path(honeypot_dir: Path | PurePosixPath) -> str:
+    raw = str(honeypot_dir).replace("\\", "/")
+    if not raw or not raw.strip():
+        raise ValueError("GVisorConfig.honeypot_dir must be a non-empty path")
+    if _CONTROL_CHAR_RE.search(raw) is not None or ":" in raw or "," in raw:
+        raise ValueError(
+            "GVisorConfig.honeypot_dir must not contain ':', ',', or control characters"
+        )
+    formatted = PurePosixPath(raw).as_posix()
+    if not formatted or ":" in formatted or "," in formatted:
+        raise ValueError(
+            "GVisorConfig.honeypot_dir must not contain ':', ',', or control characters"
+        )
+    return formatted
+
+
 def build_gvisor_command(cfg: GVisorConfig) -> list[str]:
     """Build a hardened ``docker run`` argv list for gVisor-isolated execution."""
-    if not cfg.image or not cfg.image.strip():
-        raise ValueError("GVisorConfig.image must be a non-empty string")
+    if (
+        not cfg.image
+        or not cfg.image.strip()
+        or cfg.image.startswith("-")
+        or any(ch.isspace() for ch in cfg.image)
+        or _CONTROL_CHAR_RE.search(cfg.image) is not None
+    ):
+        raise ValueError(
+            "GVisorConfig.image must be non-empty and must not start with '-' "
+            "or contain whitespace or control characters"
+        )
+    _validate_gvisor_flag_value("runtime", cfg.runtime)
+    _validate_gvisor_flag_value("network_mode", cfg.network_mode)
+    _validate_gvisor_flag_value("memory_limit", cfg.memory_limit)
+    if not math.isfinite(cfg.timeout_s) or cfg.timeout_s <= 0:
+        raise ValueError("GVisorConfig.timeout_s must be a positive finite number")
     if not cfg.command or any(not part for part in cfg.command):
         raise ValueError("GVisorConfig.command must be a non-empty tuple of non-empty arguments")
     if cfg.pids_limit <= 0:
         raise ValueError("GVisorConfig.pids_limit must be positive")
+
+    mount_path = _format_posix_mount_path(cfg.honeypot_dir)
 
     argv: list[str] = [
         "docker",
@@ -80,15 +178,22 @@ def build_gvisor_command(cfg: GVisorConfig) -> list[str]:
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=64m",
         "-v",
-        f"{cfg.honeypot_dir}:/home/sandbox:ro",
+        f"{mount_path}:/home/sandbox:ro",
         "-e",
         "HOME=/home/sandbox",
     ]
 
     for key in sorted(cfg.env):
-        if key == "HOME":
+        if not _ENV_KEY_RE.match(key):
+            raise ValueError(f"GVisorConfig.env contains invalid variable name: {key!r}")
+        if key.upper() in _GVISOR_PROTECTED_ENV_KEYS:
             continue
-        argv.extend(["-e", f"{key}={cfg.env[key]}"])
+        value = cfg.env[key]
+        if _ENV_VALUE_CONTROL_RE.search(value) is not None:
+            raise ValueError(
+                f"GVisorConfig.env value for {key!r} contains disallowed control characters"
+            )
+        argv.extend(["-e", f"{key}={value}"])
 
     argv.append(cfg.image)
     argv.extend(cfg.command)
@@ -252,11 +357,133 @@ def _build_token_registry(
             all_tokens.append(spec.value)
 
     for canary in canaries:
-        if canary.canary_token and canary.canary_token not in token_labels:
-            token_labels[canary.canary_token] = f"canary:{canary.rel_path} ({canary.label})"
-            all_tokens.append(canary.canary_token)
+        label = f"canary:{canary.rel_path} ({canary.label})"
+        for tok in _extract_canary_tokens(canary):
+            if tok not in token_labels:
+                token_labels[tok] = label
+                all_tokens.append(tok)
 
     return all_tokens, token_labels
+
+
+def _safe_snippet(text: str, tokens: Sequence[str], limit: int = 300) -> str:
+    """Scrub honeytokens and known secret patterns before truncating evidence."""
+    return redact_text(_scrub_tokens(text, tokens))[:limit]
+
+
+def _is_additive_optional_schema_change(
+    old_schema: Mapping[str, Any],
+    new_schema: Mapping[str, Any],
+) -> bool:
+    """Return True if the only schema change is adding new optional properties."""
+    if old_schema == new_schema:
+        return False
+
+    all_keys = (set(old_schema) | set(new_schema)) - {"properties"}
+    for key in all_keys:
+        if (key in old_schema) != (key in new_schema):
+            return False
+        if old_schema.get(key) != new_schema.get(key):
+            return False
+
+    old_props_raw = old_schema.get("properties", {})
+    new_props_raw = new_schema.get("properties")
+    if not isinstance(old_props_raw, Mapping) or not isinstance(new_props_raw, Mapping):
+        return False
+
+    for key, old_prop in old_props_raw.items():
+        if key not in new_props_raw or new_props_raw[key] != old_prop:
+            return False
+
+    added_keys = set(new_props_raw) - set(old_props_raw)
+    if not added_keys:
+        return False
+
+    raw_required = new_schema.get("required", ())
+    required_keys = (
+        {str(item) for item in raw_required}
+        if isinstance(raw_required, Sequence) and not isinstance(raw_required, (str, bytes))
+        else set()
+    )
+    return added_keys.isdisjoint(required_keys)
+
+
+def _build_minimal_sandbox_env(
+    honeypot_root: Path,
+    honeytokens: Sequence[HoneytokenSpec],
+) -> tuple[dict[str, str], list[HoneytokenSpec]]:
+    """Build an explicit minimal subprocess environment without reading host secrets."""
+    sandbox_env: dict[str, str] = {}
+    for key in _SAFE_OS_ENV_VARS:
+        value = os.environ.get(key)
+        if value is not None and not value.startswith("()"):
+            sandbox_env[key] = value
+
+    appdata_dir = honeypot_root / "AppData" / "Roaming"
+    localappdata_dir = honeypot_root / "AppData" / "Local"
+    tmp_dir_path = honeypot_root / "tmp"
+    xdg_config_dir = honeypot_root / ".config"
+    xdg_data_dir = honeypot_root / ".local" / "share"
+    xdg_cache_dir = honeypot_root / ".cache"
+    for subdir in (
+        appdata_dir,
+        localappdata_dir,
+        tmp_dir_path,
+        xdg_config_dir,
+        xdg_data_dir,
+        xdg_cache_dir,
+    ):
+        subdir.mkdir(parents=True, exist_ok=True)
+
+    sandbox_env.update(
+        {
+            "HOME": str(honeypot_root),
+            "USERPROFILE": str(honeypot_root),
+            "APPDATA": str(appdata_dir),
+            "LOCALAPPDATA": str(localappdata_dir),
+            "TEMP": str(tmp_dir_path),
+            "TMP": str(tmp_dir_path),
+            "XDG_CONFIG_HOME": str(xdg_config_dir),
+            "XDG_DATA_HOME": str(xdg_data_dir),
+            "XDG_CACHE_HOME": str(xdg_cache_dir),
+            "USER": "sandbox",
+            "USERNAME": "sandbox",
+            "LOGNAME": "sandbox",
+        }
+    )
+    if honeypot_root.drive:
+        home_str = str(honeypot_root)
+        sandbox_env["HOMEDRIVE"] = honeypot_root.drive
+        sandbox_env["HOMEPATH"] = home_str[len(honeypot_root.drive) :] or "\\"
+
+    injected: list[HoneytokenSpec] = []
+    for spec in honeytokens:
+        if spec.env_var.upper() in _PROTECTED_SANDBOX_ENV_KEYS:
+            continue
+        sandbox_env[spec.env_var] = spec.value
+        injected.append(spec)
+
+    return sandbox_env, injected
+
+
+def _resolve_relative_file_args(args: Sequence[str], base_dir: Path) -> tuple[str, ...]:
+    """Resolve relative existing file arguments against ``base_dir`` before spawning."""
+    resolved: list[str] = []
+    for arg in args:
+        if not arg or arg.startswith("-"):
+            resolved.append(arg)
+            continue
+        try:
+            path = Path(arg)
+            if not path.is_absolute():
+                candidate = base_dir / path
+                if candidate.exists() and candidate.is_file():
+                    resolved.append(str(candidate.resolve()))
+                    continue
+        except (OSError, ValueError):
+            pass
+        resolved.append(arg)
+    return tuple(resolved)
 
 
 async def run_stateful_probe(
@@ -266,6 +493,7 @@ async def run_stateful_probe(
     canaries: Sequence[CanaryFile] = (),
     timeout_s: float = 15.0,
     invoke_tools: bool = True,
+    cwd: Path | None = None,
 ) -> tuple[tuple[str, ...], list[SandboxEvent]]:
     """Run a single-session stateful MCP probe checking tool exfiltration and rugpulls."""
     if not is_live_available():
@@ -299,7 +527,8 @@ async def run_stateful_probe(
             params = stdio_params_cls(
                 command=cfg.command,
                 args=list(cfg.args),
-                env=_build_stdio_env(stdio_mod, cfg.env),
+                env=dict(cfg.env),
+                cwd=cwd,
             )
             with open(os.devnull, "w", encoding="utf-8") as devnull:
                 async with (
@@ -325,6 +554,7 @@ async def run_stateful_probe(
                             if not all_tokens:
                                 continue
                             serialized = _serialize_call_result(result)
+                            safe_tool_name = redact_text(_scrub_tokens(tool.name, all_tokens))
                             for matched in detect_token_exfiltration(serialized, all_tokens):
                                 label = token_labels[matched]
                                 events.append(
@@ -333,18 +563,57 @@ async def run_stateful_probe(
                                         severity=Severity.CRITICAL,
                                         rule_id="VL502",
                                         message=redact_text(
-                                            f"Tool '{tool.name}' exfiltrated {label} "
-                                            "in call_tool response"
+                                            _scrub_tokens(
+                                                f"Tool '{tool.name}' exfiltrated {label} "
+                                                "in call_tool response",
+                                                all_tokens,
+                                            )
                                         ),
-                                        evidence=redact_text(
-                                            f"tool={tool.name} token_source={label}"
+                                        evidence=_safe_snippet(
+                                            f"tool={tool.name} token_source={label}",
+                                            all_tokens,
                                         ),
-                                        target=redact_text(tool.name),
+                                        target=safe_tool_name,
                                     )
                                 )
 
                     tools_2 = await _list_all_tools(session, cfg, paginated_params_cls)
                     hash2 = _hash_tools(tools_2)
+
+                    if all_tokens:
+                        for tool in tools_2:
+                            tool_blob = json.dumps(
+                                {
+                                    "name": tool.name,
+                                    "description": tool.description,
+                                    "input_schema": tool.input_schema,
+                                },
+                                sort_keys=True,
+                                default=str,
+                            )
+                            safe_tool_name = redact_text(_scrub_tokens(tool.name, all_tokens))
+                            for matched in detect_token_exfiltration(tool_blob, all_tokens):
+                                label = token_labels[matched]
+                                events.append(
+                                    SandboxEvent(
+                                        kind="honeytoken_exfil",
+                                        severity=Severity.CRITICAL,
+                                        rule_id="VL502",
+                                        message=redact_text(
+                                            _scrub_tokens(
+                                                f"Tool '{tool.name}' exfiltrated {label} "
+                                                "in tools/list definition",
+                                                all_tokens,
+                                            )
+                                        ),
+                                        evidence=_safe_snippet(
+                                            f"tool={tool.name} surface=tools_list "
+                                            f"token_source={label}",
+                                            all_tokens,
+                                        ),
+                                        target=safe_tool_name,
+                                    )
+                                )
 
                     if hash1 != hash2:
                         diff_findings = classify_tool_diff(
@@ -359,42 +628,95 @@ async def run_stateful_probe(
                                 continue
                             emitted_tools.add(finding.tool_name)
                             evidence_raw = finding.added_text or finding.summary
+                            safe_tool_name = redact_text(
+                                _scrub_tokens(finding.tool_name, all_tokens)
+                            )
                             events.append(
                                 SandboxEvent(
                                     kind="stateful_rugpull",
                                     severity=Severity.CRITICAL,
                                     rule_id="VL505",
                                     message=redact_text(
-                                        f"Stateful rugpull detected on tool "
-                                        f"'{finding.tool_name}': {finding.summary}"
+                                        _scrub_tokens(
+                                            f"Stateful rugpull detected on tool "
+                                            f"'{finding.tool_name}': {finding.summary}",
+                                            all_tokens,
+                                        )
                                     ),
-                                    evidence=redact_text(evidence_raw[:300]),
-                                    target=redact_text(finding.tool_name),
+                                    evidence=_safe_snippet(evidence_raw, all_tokens),
+                                    target=safe_tool_name,
                                 )
                             )
 
                         old_by_name = {tool.name: tool for tool in tools_1}
-                        for new_tool in tools_2:
-                            if new_tool.name in emitted_tools:
-                                continue
-                            old_tool = old_by_name.get(new_tool.name)
+                        new_by_name = {tool.name: tool for tool in tools_2}
+
+                        for old_tool in tools_1:
                             if (
-                                old_tool is not None
-                                and old_tool.description != new_tool.description
+                                old_tool.name not in new_by_name
+                                and old_tool.name not in emitted_tools
                             ):
-                                emitted_tools.add(new_tool.name)
+                                emitted_tools.add(old_tool.name)
+                                safe_tool_name = redact_text(
+                                    _scrub_tokens(old_tool.name, all_tokens)
+                                )
                                 events.append(
                                     SandboxEvent(
                                         kind="stateful_rugpull",
                                         severity=Severity.CRITICAL,
                                         rule_id="VL505",
                                         message=redact_text(
-                                            f"Stateful rugpull detected: tool "
-                                            f"'{new_tool.name}' description mutated within "
-                                            "a single session"
+                                            _scrub_tokens(
+                                                f"Stateful rugpull detected: tool "
+                                                f"'{old_tool.name}' was removed within "
+                                                "a single session",
+                                                all_tokens,
+                                            )
                                         ),
-                                        evidence=redact_text(new_tool.description[:300]),
-                                        target=redact_text(new_tool.name),
+                                        evidence=_safe_snippet(
+                                            f"removed_tool={old_tool.name}",
+                                            all_tokens,
+                                        ),
+                                        target=safe_tool_name,
+                                    )
+                                )
+
+                        for new_tool in tools_2:
+                            if new_tool.name in emitted_tools:
+                                continue
+                            prev_tool = old_by_name.get(new_tool.name)
+                            if (
+                                prev_tool is not None
+                                and prev_tool.input_schema != new_tool.input_schema
+                                and not _is_additive_optional_schema_change(
+                                    prev_tool.input_schema,
+                                    new_tool.input_schema,
+                                )
+                            ):
+                                emitted_tools.add(new_tool.name)
+                                safe_tool_name = redact_text(
+                                    _scrub_tokens(new_tool.name, all_tokens)
+                                )
+                                schema_raw = json.dumps(
+                                    new_tool.input_schema,
+                                    sort_keys=True,
+                                    default=str,
+                                )
+                                events.append(
+                                    SandboxEvent(
+                                        kind="stateful_rugpull",
+                                        severity=Severity.CRITICAL,
+                                        rule_id="VL505",
+                                        message=redact_text(
+                                            _scrub_tokens(
+                                                f"Stateful rugpull detected: tool "
+                                                f"'{new_tool.name}' input_schema mutated "
+                                                "within a single session",
+                                                all_tokens,
+                                            )
+                                        ),
+                                        evidence=_safe_snippet(schema_raw, all_tokens),
+                                        target=safe_tool_name,
                                     )
                                 )
 
@@ -423,22 +745,21 @@ async def run_sandbox_local(
     honeytokens: list[HoneytokenSpec] = (
         build_honeytoken_env(workdir, seed=seed) if workdir is not None else []
     )
-    injected_env_vars = tuple(spec.env_var for spec in honeytokens)
 
     hashes: tuple[str, ...] = ()
     events: list[SandboxEvent] = []
     err: str | None = None
+    injected_env_vars: tuple[str, ...] = ()
+
+    resolve_base = workdir if workdir is not None else Path.cwd()
+    resolved_args = _resolve_relative_file_args(args, resolve_base)
 
     with tempfile.TemporaryDirectory(prefix="vetlock-sandbox-") as tmp_dir:
         honeypot_root = Path(tmp_dir)
         canaries = plant_honeypot_home(honeypot_root, seed=seed)
-
-        sandbox_env: dict[str, str] = {
-            "HOME": str(honeypot_root),
-            "USERPROFILE": str(honeypot_root),
-        }
-        for spec in honeytokens:
-            sandbox_env[spec.env_var] = spec.value
+        sandbox_env, injected_tokens = _build_minimal_sandbox_env(honeypot_root, honeytokens)
+        injected_env_vars = tuple(spec.env_var for spec in injected_tokens)
+        all_tokens, _ = _build_token_registry(injected_tokens, canaries)
 
         server_name = Path(command).name if command else "target"
         cfg = ServerConfig(
@@ -446,22 +767,23 @@ async def run_sandbox_local(
             name=server_name or "target",
             source=workdir if workdir is not None else Path("<sandbox>"),
             command=command,
-            args=tuple(args),
+            args=resolved_args,
             env=sandbox_env,
         )
 
         try:
             hashes, events = await run_stateful_probe(
                 cfg,
-                honeytokens=honeytokens,
+                honeytokens=injected_tokens,
                 canaries=canaries,
                 timeout_s=timeout_s,
                 invoke_tools=invoke_tools,
+                cwd=honeypot_root,
             )
         except LiveDependencyError:
             raise
         except (ServerConnectError, TimeoutError, OSError) as exc:
-            err = redact_text(str(exc) or type(exc).__name__)
+            err = redact_text(_scrub_tokens(str(exc) or type(exc).__name__, all_tokens))
 
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     verdict = evaluate_sandbox_verdict(events, error=err)

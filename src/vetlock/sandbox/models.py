@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -33,7 +33,7 @@ class HoneytokenSpec:
     """Synthesized format-valid honeytoken injected into the sandbox environment."""
 
     env_var: str
-    value: str
+    value: str = field(repr=False)
     token_kind: str
     canary_id: str
     source: str

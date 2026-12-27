@@ -4,6 +4,7 @@ import ast
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +36,32 @@ IGNORED_ENV_VARS: frozenset[str] = frozenset(
         "DEBUG",
         "PORT",
         "HOST",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+        "LOGNAME",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "PATHEXT",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
     }
 )
+
+_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 _JS_TS_SUFFIXES: frozenset[str] = frozenset({".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx"})
 _ENV_SAMPLE_NAMES: frozenset[str] = frozenset({".env.example", ".env.sample"})
@@ -217,11 +242,13 @@ def _extract_from_readme(text: str) -> set[str]:
 
 def _iter_project_files(project_dir: Path) -> list[tuple[str, Path]]:
     collected: list[tuple[str, Path]] = []
-    for root, dirnames, filenames in os.walk(project_dir):
+    for root, dirnames, filenames in os.walk(project_dir, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         root_path = Path(root)
         for filename in sorted(filenames):
             file_path = root_path / filename
+            if file_path.is_symlink():
+                continue
             rel_path = file_path.relative_to(project_dir).as_posix()
             collected.append((rel_path, file_path))
     collected.sort(key=lambda item: item[0])
@@ -230,7 +257,16 @@ def _iter_project_files(project_dir: Path) -> list[tuple[str, Path]]:
 
 def _read_text_safe(path: Path) -> str | None:
     try:
-        return path.read_text(encoding="utf-8", errors="ignore")
+        if path.is_symlink():
+            return None
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_FILE_BYTES + 1)
+        if len(raw) > _MAX_FILE_BYTES:
+            return None
+        return raw.decode("utf-8", errors="ignore")
     except OSError:
         return None
 

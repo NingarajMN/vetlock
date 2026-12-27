@@ -244,3 +244,33 @@ def test_build_honeytoken_env_sorted_and_deterministic(tmp_path: Path) -> None:
     assert [s.env_var for s in specs1] == ["DATABASE_URL", "GITHUB_TOKEN", "OPENAI_API_KEY"]
     assert [s.source for s in specs1] == [".env.example", "index.ts", "index.ts"]
     assert [s.token_kind for s in specs1] == ["database_url", "github_pat", "openai_key"]
+
+
+def test_honeytoken_spec_repr_hides_value() -> None:
+    spec = synthesize_honeytoken("GITHUB_TOKEN", seed="repr-check")
+    assert spec.value not in repr(spec)
+    assert "GITHUB_TOKEN" in repr(spec)
+
+
+def test_extract_env_vars_skips_oversized_and_symlinked_files(tmp_path: Path) -> None:
+    (tmp_path / "good.py").write_text('import os\nos.getenv("SAFE_API_KEY")\n', encoding="utf-8")
+    (tmp_path / "huge.py").write_text(
+        'import os\nos.getenv("HUGE_FILE_KEY")\n' + ("# " + "x" * 100 + "\n") * 22_000,
+        encoding="utf-8",
+    )
+
+    outside_dir = tmp_path.parent / f"{tmp_path.name}_outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.py"
+    outside_file.write_text('import os\nos.getenv("SYMLINK_SECRET_KEY")\n', encoding="utf-8")
+    link_path = tmp_path / "linked.py"
+    try:
+        link_path.symlink_to(outside_file)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        symlink_created = False
+
+    result = extract_env_vars(tmp_path)
+    assert result == {"SAFE_API_KEY": "good.py"}
+    if symlink_created:
+        assert "SYMLINK_SECRET_KEY" not in result

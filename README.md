@@ -22,6 +22,7 @@ When explicitly running `vetlock sandbox`:
 
 - **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with deterministic, format-valid synthetic `VLHONEY...` honeytokens, and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
 - **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command with placeholder honeytoken markers.
+- **Isolation boundary:** `--runtime local` provides environment, honeypot, and stateful-probe isolation without kernel, network, or filesystem sandboxing; use `--runtime gvisor` for full container isolation.
 
 ## Scope (v0.5)
 

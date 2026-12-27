@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 import typer
@@ -1176,7 +1176,8 @@ def observatory_import(
                     f"(skipped {skipped} invalid) into {db_path}."
                 )
             )
-        )
+        ),
+        soft_wrap=True,
     )
 
 
@@ -1271,7 +1272,8 @@ def observatory_poll(
                     f"{summary.drifts_detected} drift event(s) detected."
                 )
             )
-        )
+        ),
+        soft_wrap=True,
     )
 
 
@@ -1342,7 +1344,7 @@ def observatory_diffs(
 
     console = Console()
     if not events:
-        console.print("No drift events found.")
+        console.print("No drift events found.", soft_wrap=True)
         return
 
     table = Table(title="Observatory Drift Events")
@@ -1394,7 +1396,8 @@ def observatory_export(
         raise typer.Exit(code=2) from None
 
     Console().print(
-        Text(_console_safe(redact_text(f"Exported registry index to {index_path}")))
+        Text(_console_safe(redact_text(f"Exported registry index to {index_path}"))),
+        soft_wrap=True,
     )
 
 
@@ -1404,30 +1407,39 @@ _VALID_SANDBOX_RUNTIMES: frozenset[str] = frozenset({"local", "gvisor"})
 def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None:
     """Render a sanitized Rich summary and behavioral event table for a SandboxReport."""
     console.print(
-        Text(_console_safe(redact_text(f"Verdict: {report.verdict.upper()}")))
+        Text(_console_safe(redact_text(f"Verdict: {report.verdict.upper()}"))),
+        soft_wrap=True,
     )
     console.print(
-        Text(_console_safe(redact_text(f"Runtime: {report.runtime}")))
+        Text(_console_safe(redact_text(f"Runtime: {report.runtime}"))),
+        soft_wrap=True,
     )
     console.print(
-        Text(_console_safe(redact_text(f"Target: {report.target_cmd}")))
+        Text(_console_safe(redact_text(f"Target: {report.target_cmd}"))),
+        soft_wrap=True,
     )
     console.print(
-        Text(_console_safe(f"Duration: {report.duration_ms} ms"))
+        Text(_console_safe(f"Duration: {report.duration_ms} ms")),
+        soft_wrap=True,
     )
     if report.injected_env_vars:
         env_csv = ", ".join(report.injected_env_vars)
         console.print(
-            Text(_console_safe(redact_text(f"Injected honeytoken env vars: {env_csv}")))
+            Text(_console_safe(redact_text(f"Injected honeytoken env vars: {env_csv}"))),
+            soft_wrap=True,
         )
     if report.error:
         console.print(
-            Text(_console_safe(redact_text(f"Error: {report.error}")))
+            Text(_console_safe(redact_text(f"Error: {report.error}"))),
+            soft_wrap=True,
         )
 
     if not report.events:
         if not report.error:
-            console.print(Text(_console_safe("No suspicious behavioral events detected.")))
+            console.print(
+                Text(_console_safe("No suspicious behavioral events detected.")),
+                soft_wrap=True,
+            )
         return
 
     table = Table(title="Sandbox Behavioral Events")
@@ -1492,7 +1504,8 @@ def sandbox_extract_env(
     console = Console()
     if not specs:
         console.print(
-            Text(_console_safe("No required environment variables discovered."))
+            Text(_console_safe("No required environment variables discovered.")),
+            soft_wrap=True,
         )
         return
 
@@ -1598,7 +1611,7 @@ def sandbox_run(
                 GVisorConfig(
                     image=image,
                     command=(cmd, *args),
-                    honeypot_dir=Path("/tmp/vetlock-honeypot"),
+                    honeypot_dir=PurePosixPath("/tmp/vetlock-honeypot"),
                     env=gvisor_env,
                     timeout_s=timeout,
                 )
@@ -1618,7 +1631,7 @@ def sandbox_run(
             )
             return
 
-        Console().print(Text(_console_safe(shlex.join(safe_cmd))))
+        Console().print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
         return
 
     try:

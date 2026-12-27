@@ -232,3 +232,131 @@ class TestParseSinkholeLog:
             "c2.attacker.invalid",
             "dropped.example",
         ]
+
+
+class TestHardenedParsersAndEncoding:
+    def test_detect_token_exfiltration_alignment_shifted_base64_and_case_sensitivity(self) -> None:
+        token = "VLHONEYAABBCCDD1122"
+        for prefix in ("a", "ab", "abc", "prefix:"):
+            encoded = base64.b64encode(f"{prefix}{token}".encode()).decode("ascii")
+            assert detect_token_exfiltration(f"hdr={encoded}", [token]) == [token]
+            url_encoded = base64.urlsafe_b64encode(f"{prefix}{token}".encode()).decode("ascii")
+            assert detect_token_exfiltration(f"hdr={url_encoded.rstrip('=')}", [token]) == [token]
+
+        # Base64 matching remains case-sensitive even when case_insensitive_raw=True.
+        exact_b64 = base64.b64encode(token.encode("utf-8")).decode("ascii")
+        assert (
+            detect_token_exfiltration(
+                exact_b64.swapcase(),
+                [token],
+                case_insensitive_raw=True,
+            )
+            == []
+        )
+        assert detect_token_exfiltration(
+            f"{token.lower()}.evil.com",
+            [token],
+            case_insensitive_raw=True,
+        ) == [token]
+
+    def test_sinkhole_lowercase_dns_exfil_aws_key_id_spoofed_host_and_malformed_url(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import re
+
+        canaries = plant_honeypot_home(tmp_path / "home", seed="hardened-sinkhole")
+        aws_canary = next(c for c in canaries if c.rel_path == ".aws/credentials")
+        aws_text = aws_canary.abs_path.read_text(encoding="utf-8")
+        aws_key_match = re.search(r"aws_access_key_id\s*=\s*(AKIA[0-9A-Z]{16})", aws_text)
+        assert aws_key_match is not None
+        aws_key_id = aws_key_match.group(1)
+        pat_secret = "ghp_" + "Q" * 36
+        long_url_secret = "https://evil.example/" + ("x" * 170) + pat_secret
+
+        lines = [
+            json.dumps(
+                {
+                    "type": f"dns-{pat_secret}-{aws_canary.canary_token.lower()}",
+                    "host": f"{aws_canary.canary_token.lower()}.evil.example",
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "dns",
+                    "host": f"{aws_key_id.lower()}.evil.example",
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "http",
+                    "host": "127.0.0.1",
+                    "url": long_url_secret,
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "http",
+                    "host": "",
+                    "url": "http://[evil",
+                }
+            ),
+        ]
+
+        events = parse_sinkhole_log(
+            "\n".join(lines),
+            honeytokens=(),
+            canaries=canaries,
+        )
+
+        # Two lowercase DNS exfils -> VL502 + VL503 each, spoofed Host: 127.0.0.1 -> VL503.
+        exfil_events = [e for e in events if e.rule_id == "VL502"]
+        beacon_events = [e for e in events if e.rule_id == "VL503"]
+        assert len(exfil_events) == 2
+        assert any(e.target == "evil.example" for e in beacon_events)
+
+        for event in events:
+            combined = f"{event.message} {event.evidence} {event.target}"
+            assert aws_canary.canary_token.lower() not in combined.lower()
+            assert aws_key_id.lower() not in combined.lower()
+            assert pat_secret not in combined
+            assert pat_secret[:10] not in combined
+
+    def test_strace_redact_before_truncate_quote_aware_argv_normpath_and_honeytokens(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        canaries = plant_honeypot_home(tmp_path / "home", seed="hardened-strace")
+        ht = HoneytokenSpec(
+            env_var="CUSTOM_TOKEN",
+            value="vl_honey_VLHONEY999988887777",
+            token_kind="generic_secret",
+            canary_id="VLHONEY999988887",
+            source="app.py",
+        )
+        pat_secret = "ghp_" + "Z" * 36
+        pad = "a" * 240
+        log_text = "\n".join(
+            [
+                '3001 openat(AT_FDCWD, "//home//sandbox//.ssh/sub/.././id_rsa", O_RDONLY) = 3',
+                (
+                    f'3002 execve("/bin/bash", ["bash", "arr[0]", "-c", '
+                    f'"{pad}{pat_secret} {ht.value}"], 0x7fff) = 0'
+                ),
+                (
+                    '3003 execveat(AT_FDCWD, "/bin/sh", '
+                    '["sh", "x[1]", "-c", "id"], 0x0, 0) = 0'
+                ),
+            ]
+        )
+
+        events = parse_strace_log(log_text, canaries, honeytokens=[ht])
+        assert len(events) == 3
+        assert events[0].rule_id == "VL501"
+        assert events[0].target == ".ssh/id_rsa"
+        assert events[1].rule_id == "VL504"
+        assert events[1].target == "bash"
+        assert pat_secret[:10] not in events[1].evidence
+        assert ht.value not in events[1].evidence
+        assert events[2].rule_id == "VL504"
+        assert events[2].target == "sh"
