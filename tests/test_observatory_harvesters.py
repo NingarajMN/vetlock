@@ -128,6 +128,11 @@ def test_safe_redirect_handler_blocks_private_and_allows_public() -> None:
 def test_default_http_fetch_enforces_size_limit_and_redacts_network_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
+
     class _FakeOpener:
         def __init__(self, body: bytes | None = None, err: Exception | None = None) -> None:
             self._body = body

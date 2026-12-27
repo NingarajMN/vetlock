@@ -15,10 +15,10 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from vetlock.models import Finding, ServerConfig, Severity
+from vetlock.net_security import validate_timeout
 from vetlock.observatory.harvesters import (
     MAX_RESPONSE_BYTES,
     HttpFetcher,
-    _validate_timeout,
     default_http_fetch,
     validate_http_url,
 )
@@ -560,7 +560,7 @@ class TrustRegistryClient:
     ) -> TrustRegistryClient:
         """Fetch a registry index over HTTP(S) with SSRF validation and optional disk cache."""
         validated_url = validate_http_url(url)
-        validated_timeout = _validate_timeout(timeout_s)
+        validated_timeout = validate_timeout(timeout_s)
         if (
             isinstance(cache_ttl_s, bool)
             or not isinstance(cache_ttl_s, (int, float))

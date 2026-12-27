@@ -382,8 +382,16 @@ async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
     events: dict[str, Any] = {"client_closed": False}
 
     class _FakeAsyncClient:
-        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
             events["client_headers"] = headers
+            events["follow_redirects"] = follow_redirects
+            events["event_hooks"] = event_hooks
 
         async def __aenter__(self) -> _FakeAsyncClient:
             return self
@@ -442,12 +450,18 @@ async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
         url="https://mcp.example.com/mcp",
         headers={"Authorization": "Bearer test-token-value"},
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     tools = await fetch_tools(cfg)
 
     assert len(tools) == 1
     assert tools[0].name == "remote_tool"
     assert events["url"] == "https://mcp.example.com/mcp"
     assert events["client_headers"] == {"Authorization": "Bearer test-token-value"}
+    assert events["follow_redirects"] is False
+    assert len(events["event_hooks"]["request"]) == 1
     assert isinstance(events["http_client"], _FakeAsyncClient)
     assert events["client_closed"] is True
 
@@ -458,6 +472,10 @@ async def test_fetch_tools_http_uses_create_mcp_http_client_when_present(
     events: dict[str, Any] = {"client_closed": False}
 
     class _CreatedClient:
+        def __init__(self) -> None:
+            self.follow_redirects = True
+            self.event_hooks: dict[str, list[Any]] = {"request": [], "response": []}
+
         async def __aenter__(self) -> _CreatedClient:
             return self
 
@@ -521,11 +539,17 @@ async def test_fetch_tools_http_uses_create_mcp_http_client_when_present(
         url="https://mcp2.example.com/mcp",
         headers={"X-Custom": "val"},
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     tools = await fetch_tools(cfg)
 
     assert [t.name for t in tools] == ["mcp2_remote_tool"]
     assert events["created_headers"] == {"X-Custom": "val"}
     assert events["http_client"] is events["created_client"]
+    assert events["created_client"].follow_redirects is False
+    assert len(events["created_client"].event_hooks["request"]) == 1
     assert events["client_closed"] is True
 
 
@@ -535,8 +559,16 @@ async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
     events: dict[str, Any] = {"client_closed": False}
 
     class _FakeHttpx2Client:
-        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
             events["headers"] = headers
+            events["follow_redirects"] = follow_redirects
+            events["event_hooks"] = event_hooks
 
         async def __aenter__(self) -> _FakeHttpx2Client:
             return self
@@ -586,7 +618,13 @@ async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
         source=Path("mcp.json"),
         url="https://httpx2.example.com/mcp",
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     assert await fetch_tools(cfg) == []
+    assert events["follow_redirects"] is False
+    assert len(events["event_hooks"]["request"]) == 1
     assert isinstance(events["http_client"], _FakeHttpx2Client)
     assert events["client_closed"] is True
 
@@ -709,6 +747,10 @@ async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
         name="legacy-http",
         source=Path("mcp.json"),
         url="https://legacy.example.com/mcp",
+    )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
     )
     tools = await fetch_tools(cfg)
 

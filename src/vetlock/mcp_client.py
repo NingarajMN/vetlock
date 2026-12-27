@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import importlib.util
 import inspect
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from types import ModuleType
 from typing import Any
 
 from vetlock.models import ServerConfig, ToolDef
+from vetlock.net_security import (
+    DestinationBlockedError,
+    DnsResolver,
+    NetworkPolicy,
+    make_httpx_ssrf_hook,
+    validate_destination_url,
+)
 from vetlock.redaction import redact_text
 
 __all__ = [
@@ -243,9 +251,50 @@ def _raise_mapped_error(
     ) from exc
 
 
+def _build_http_client_kwargs(
+    factory: Any,
+    headers: dict[str, str] | None,
+    ssrf_hook: Callable[[Any], Awaitable[None]],
+) -> dict[str, Any]:
+    """Build kwargs for httpx.AsyncClient / create_mcp_http_client without unsupported params."""
+    kwargs: dict[str, Any] = {"headers": headers}
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or "follow_redirects" in params:
+        kwargs["follow_redirects"] = False
+    if has_var_kw or "event_hooks" in params:
+        kwargs["event_hooks"] = {"request": [ssrf_hook]}
+    return kwargs
+
+
+def _harden_http_client(
+    http_client: Any,
+    ssrf_hook: Callable[[Any], Awaitable[None]],
+) -> None:
+    """Enforce follow_redirects=False and SSRF request hook on an instantiated HTTP client."""
+    if hasattr(http_client, "follow_redirects"):
+        with contextlib.suppress(AttributeError, TypeError):
+            http_client.follow_redirects = False
+    existing_hooks = getattr(http_client, "event_hooks", None)
+    if isinstance(existing_hooks, Mapping):
+        request_hooks = list(existing_hooks.get("request", ()))
+        if ssrf_hook not in request_hooks:
+            request_hooks.append(ssrf_hook)
+        updated = {**existing_hooks, "request": request_hooks}
+        with contextlib.suppress(AttributeError, TypeError):
+            http_client.event_hooks = updated
+
+
 async def fetch_tools_with_info(
     cfg: ServerConfig,
     timeout_s: float = 15.0,
+    *,
+    network_policy: NetworkPolicy = "local_approved",
+    allow_http: bool = True,
+    resolver: DnsResolver | None = None,
 ) -> tuple[list[ToolDef], str | None]:
     """Connect to an MCP server and return ``(tools, serverInfo.version)``."""
     if not is_live_available():
@@ -273,10 +322,22 @@ async def fetch_tools_with_info(
     streamablehttp_client: Any = None
     create_mcp_http_client: Any = None
     async_client_cls: Any = None
+    target_url: str | None = None
 
     if transport == "http":
         if not cfg.url:
             raise ServerConnectError(f"Missing URL for HTTP server {cfg.key}")
+        try:
+            validated_dest = validate_destination_url(
+                cfg.url,
+                policy=network_policy,
+                allow_http=allow_http,
+                resolve_dns=True,
+                resolver=resolver,
+            )
+        except DestinationBlockedError as exc:
+            raise ServerConnectError(f"Blocked HTTP server {cfg.key}: {exc}") from exc
+        target_url = validated_dest.url
         streamable_http_client = getattr(streamable_http_mod, "streamable_http_client", None)
         if streamable_http_client is not None:
             create_mcp_http_client = getattr(streamable_http_mod, "create_mcp_http_client", None)
@@ -296,24 +357,37 @@ async def fetch_tools_with_info(
     try:
         async with timeout_ctx:
             if transport == "http":
+                assert target_url is not None
                 headers = dict(cfg.headers) if cfg.headers else None
+                ssrf_hook = make_httpx_ssrf_hook(
+                    policy=network_policy,
+                    allow_http=allow_http,
+                    resolver=resolver,
+                )
                 if streamable_http_client is not None:
-                    http_client_cm = (
-                        create_mcp_http_client(headers=headers)
-                        if create_mcp_http_client is not None
-                        else async_client_cls(headers=headers)
-                    )
-                    async with (
-                        http_client_cm as http_client,
-                        streamable_http_client(cfg.url, http_client=http_client) as streams,
-                    ):
-                        read_stream, write_stream = streams[0], streams[1]
-                        async with client_session_cls(read_stream, write_stream) as session:
-                            return await _collect_tools(
-                                session, cfg, paginated_params_cls
-                            )
+                    if create_mcp_http_client is not None:
+                        client_kwargs = _build_http_client_kwargs(
+                            create_mcp_http_client, headers, ssrf_hook
+                        )
+                        http_client_cm = create_mcp_http_client(**client_kwargs)
+                    else:
+                        http_client_cm = async_client_cls(
+                            headers=headers,
+                            follow_redirects=False,
+                            event_hooks={"request": [ssrf_hook]},
+                        )
+                    async with http_client_cm as http_client:
+                        _harden_http_client(http_client, ssrf_hook)
+                        async with streamable_http_client(
+                            target_url, http_client=http_client
+                        ) as streams:
+                            read_stream, write_stream = streams[0], streams[1]
+                            async with client_session_cls(read_stream, write_stream) as session:
+                                return await _collect_tools(
+                                    session, cfg, paginated_params_cls
+                                )
                 else:
-                    async with streamablehttp_client(cfg.url, headers=headers) as streams:
+                    async with streamablehttp_client(target_url, headers=headers) as streams:
                         read_stream, write_stream = streams[0], streams[1]
                         async with client_session_cls(read_stream, write_stream) as session:
                             return await _collect_tools(
@@ -337,7 +411,20 @@ async def fetch_tools_with_info(
         raise  # pragma: no cover - _raise_mapped_error always raises
 
 
-async def fetch_tools(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
+async def fetch_tools(
+    cfg: ServerConfig,
+    timeout_s: float = 15.0,
+    *,
+    network_policy: NetworkPolicy = "local_approved",
+    allow_http: bool = True,
+    resolver: DnsResolver | None = None,
+) -> list[ToolDef]:
     """Explicitly connect to a configured MCP server and return its advertised tools."""
-    tools, _ = await fetch_tools_with_info(cfg, timeout_s=timeout_s)
+    tools, _ = await fetch_tools_with_info(
+        cfg,
+        timeout_s=timeout_s,
+        network_policy=network_policy,
+        allow_http=allow_http,
+        resolver=resolver,
+    )
     return tools
