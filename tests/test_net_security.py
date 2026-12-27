@@ -454,3 +454,35 @@ def test_mypy_unused_callable_helper() -> None:
         resolver=resolver,
     )
     assert dest.resolved_ips == ("93.184.216.34",)
+
+
+def test_username_only_userinfo_redacted_in_blocked_error() -> None:
+    with pytest.raises(DestinationBlockedError) as exc_info:
+        validate_destination_url(
+            "https://mysecrettoken@mcp.example.com/mcp?auth_token=querysecret123",
+            policy="public",
+            allow_userinfo=False,
+        )
+    msg = str(exc_info.value)
+    assert "mysecrettoken" not in msg
+    assert "querysecret123" not in msg
+    assert "https://***@mcp.example.com/mcp?auth_token=***" in msg
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://\uff11\uff12\uff17\u3002\uff10\u3002\uff10\u3002\uff11/",
+        "http://\uff4cocalhost/",
+        "https://8.8.8.8/path\x7f",
+        "https://8.8.8.8/path\x85",
+    ],
+)
+def test_fullwidth_unicode_and_control_chars_rejected_without_dns(url: str) -> None:
+    with pytest.raises(DestinationBlockedError):
+        validate_destination_url(
+            url,
+            policy="public",
+            allow_http=True,
+            resolve_dns=False,
+        )

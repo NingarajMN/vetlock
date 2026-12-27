@@ -908,6 +908,133 @@ def test_scan_and_pin_connect_decline_on_eof_and_no_and_server_filter(
     assert launched == ["benign", "other"]
 
 
+def test_scan_connect_runs_offline_checks_on_declined_and_filtered_and_fails_unmatched_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh_secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    cfg_path = _write_json(
+        tmp_path / "mcp.json",
+        {
+            "mcpServers": {
+                "clean_srv": {"command": "python", "args": ["clean.py"]},
+                "secret_srv": {
+                    "command": "python",
+                    "args": ["secret.py"],
+                    "env": {"GITHUB_TOKEN": gh_secret},
+                },
+            }
+        },
+    )
+    launched: list[str] = []
+
+    async def _spy_live_scan(
+        configs: list[ServerConfig] | tuple[ServerConfig, ...] = (),
+        schemas: list[SchemaSnapshot] | tuple[SchemaSnapshot, ...] = (),
+        skills: tuple[object, ...] = (),
+        errors: tuple[object, ...] = (),
+        warnings: tuple[str, ...] = (),
+        skipped: int = 0,
+        *,
+        pins: PinStore | None = None,
+        classifier: object = None,
+        timeout_s: float = 15.0,
+        concurrency: int = 4,
+    ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
+        _ = (schemas, skills, skipped, pins, classifier, timeout_s, concurrency)
+        launched.extend(cfg.name for cfg in configs)
+        return (
+            ScanReport(
+                findings=(),
+                errors=tuple(errors),  # type: ignore[arg-type]
+                warnings=tuple(warnings),
+                coverage=CoverageStats(configs_scanned=len(configs)),
+            ),
+            {},
+        )
+
+    monkeypatch.setattr("vetlock.cli.is_live_available", lambda: True)
+    monkeypatch.setattr("vetlock.cli.run_live_scan", _spy_live_scan)
+    runner = CliRunner()
+
+    # 1. Declining --connect still reports offline VL001 findings from mcp.json.
+    res_declined = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--json"],
+        input="n\nn\n",
+    )
+    assert launched == []
+    declined_payload = json.loads(res_declined.stdout)
+    assert any(
+        f["rule_id"] == "VL001" and f["target_key"] == "custom:secret_srv"
+        for f in declined_payload["findings"]
+    )
+    assert gh_secret not in res_declined.stdout
+
+    # 2. Partial --server approval still reports offline VL001 from excluded server.
+    res_partial = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--server",
+            "clean_srv",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert launched == ["clean_srv"]
+    partial_payload = json.loads(res_partial.stdout)
+    assert any(
+        f["rule_id"] == "VL001" and f["target_key"] == "custom:secret_srv"
+        for f in partial_payload["findings"]
+    )
+
+    # 3. Unmatched --server and whitespace-only --server fail closed with exit 3 under --ci.
+    clean_cfg = _clean_config(tmp_path / "clean.json")
+    launched.clear()
+    res_unmatched = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(clean_cfg),
+            "--connect",
+            "--server",
+            "nonexistent",
+            "--ci",
+            "--json",
+        ],
+    )
+    assert res_unmatched.exit_code == 3
+    assert launched == []
+    unmatched_payload = json.loads(res_unmatched.stdout)
+    assert unmatched_payload["coverage"]["configs_failed"] == 1
+    assert any(
+        "nonexistent" in err["message"] for err in unmatched_payload["errors"]
+    )
+
+    res_blank = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(clean_cfg),
+            "--connect",
+            "--server",
+            "   ",
+            "--ci",
+            "--json",
+        ],
+    )
+    assert res_blank.exit_code == 3
+    assert launched == []
+    blank_payload = json.loads(res_blank.stdout)
+    assert blank_payload["coverage"]["configs_failed"] == 1
+
+
 def test_pin_without_connect_when_only_configs_exist_exits_2_and_skips_save(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -447,8 +447,11 @@ class PinStore:
 
     def save(self) -> None:
         """Atomically persist the pin store to disk via temp file, fsync, and os.replace."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        enforce_owner_only_permissions(self.path.parent, is_dir=True)
+        parent = self.path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            enforce_owner_only_permissions(parent, is_dir=True)
         payload: dict[str, Any] = {
             "version": 1,
             "servers": dict(sorted(self._servers.items())),

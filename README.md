@@ -22,7 +22,7 @@ When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP se
 When explicitly running `vetlock sandbox`:
 
 - **Safe sandbox defaults (`--runtime local`):** `vetlock sandbox run --runtime local` disables `tools/call` invocation by default (`initialize` + `tools/list` only); pass `--invoke-tools` to opt in to safe stateful tool probing (`--no-invoke` remains accepted for backward compatibility). Reports surface honest capability metadata (`isolation_level` as `process_only` or `gvisor_spec_only`, `measured_rules`, `unmeasured_rules`, `limitations`, and `tools_invoked`).
-- **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with deterministic, format-valid synthetic `VLHONEY...` honeytokens, and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
+- **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with format-valid synthetic `VLHONEY...` honeytokens (randomized seed by default in `run_sandbox_local`; pass an explicit `seed` for deterministic tests), and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
 - **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command spec with placeholder honeytoken markers (it does **not** execute containers).
 - **Isolation boundary:** `--runtime local` provides `process_only` environment, honeypot, and stateful-probe isolation (`VL502`, `VL505` measured; `VL501`, `VL503`, `VL504` unmeasured) without kernel, network, or filesystem sandboxing.
 
@@ -329,7 +329,7 @@ Honeytoken environment extraction and isolated behavioral MCP server sandboxing 
 
 #### `vetlock sandbox extract-env`
 
-Extracts required environment variables statically from a project directory and displays deterministic synthetic honeytoken metadata (`env_var`, `token_kind`, `canary_id`, `source`) without ever emitting raw honeytoken values or reading real host secrets.
+Extracts required environment variables statically from a project directory and displays synthetic honeytoken metadata (`env_var`, `token_kind`, `canary_id`, `source`; randomized seed by default in `run_sandbox_local`, explicit `seed` in Python API for deterministic tests) without ever emitting raw honeytoken values or reading real host secrets.
 
 | Flag | Description |
 |---|---|

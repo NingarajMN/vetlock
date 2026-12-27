@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -130,13 +131,28 @@ class ObservatoryStore:
     def __init__(self, db_path: Path) -> None:
         is_memory = str(db_path) == ":memory:"
         if not is_memory:
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            enforce_owner_only_permissions(db_path.parent, is_dir=True)
+            parent = db_path.parent
+            parent_existed = parent.exists()
+            parent.mkdir(parents=True, exist_ok=True)
+            if not parent_existed:
+                enforce_owner_only_permissions(parent, is_dir=True)
+            if not db_path.exists() and not db_path.is_symlink():
+                fd = os.open(
+                    db_path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                os.close(fd)
         self._conn = sqlite3.connect(db_path)
         if not is_memory:
             enforce_owner_only_permissions(db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
+        if not is_memory:
+            for suffix in ("", "-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.exists():
+                    enforce_owner_only_permissions(sidecar)
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA_SQL)
 

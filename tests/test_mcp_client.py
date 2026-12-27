@@ -391,6 +391,8 @@ async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
             follow_redirects: bool = True,
             event_hooks: dict[str, Any] | None = None,
         ) -> None:
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
             events["client_headers"] = headers
             events["follow_redirects"] = follow_redirects
             events["event_hooks"] = event_hooks
@@ -568,6 +570,8 @@ async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
             follow_redirects: bool = True,
             event_hooks: dict[str, Any] | None = None,
         ) -> None:
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
             events["headers"] = headers
             events["follow_redirects"] = follow_redirects
             events["event_hooks"] = event_hooks
@@ -701,14 +705,43 @@ async def test_fetch_tools_paginates_mcp2_params_signature(
 async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: dict[str, Any] = {}
+    events: dict[str, Any] = {"factory_calls": 0}
 
     @asynccontextmanager
-    async def _legacy_streamablehttp_client(
+    async def _unhardened_streamablehttp_client(
         url: str, *, headers: dict[str, str] | None = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, headers)
+        raise AssertionError("unhardened fallback must not be invoked")
+        yield (object(), object())  # pragma: no cover
+
+    class _FakeAsyncClient:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
+            self.headers = headers
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
+
+    httpx_mod = types.ModuleType("httpx")
+    httpx_mod.AsyncClient = _FakeAsyncClient  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def _hardened_streamablehttp_client(
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        httpx_client_factory: Callable[..., Any] | None = None,
     ) -> AsyncIterator[tuple[Any, Any]]:
         events["url"] = url
         events["headers"] = headers
+        assert httpx_client_factory is not None
+        events["factory_calls"] += 1
+        events["client"] = httpx_client_factory(headers=headers)
         yield (object(), object())
 
     class _Session:
@@ -737,13 +770,6 @@ async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
                 nextCursor=None,
             )
 
-    modules = _make_fake_mcp_modules(
-        session_factory=_Session,
-        streamable_http_attrs={"streamablehttp_client": _legacy_streamablehttp_client},
-    )
-    modules["httpx"] = None
-    _install_modules(monkeypatch, modules)
-
     cfg = ServerConfig(
         client="cursor",
         name="legacy-http",
@@ -754,11 +780,134 @@ async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
         "vetlock.net_security.default_dns_resolver",
         lambda _host, _port: ("93.184.216.34",),
     )
+
+    # 1. Unhardened streamablehttp_client (no httpx_client_factory) MUST fail closed.
+    unhardened_modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamablehttp_client": _unhardened_streamablehttp_client},
+    )
+    unhardened_modules["httpx"] = None
+    _install_modules(monkeypatch, unhardened_modules)
+    with pytest.raises(ServerConnectError, match="Refusing unhardened streamablehttp_client"):
+        await fetch_tools(cfg)
+
+    # 2. Hardened streamablehttp_client supporting httpx_client_factory passes hardened client.
+    hardened_modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamablehttp_client": _hardened_streamablehttp_client},
+    )
+    hardened_modules["httpx"] = httpx_mod
+    _install_modules(monkeypatch, hardened_modules)
     tools = await fetch_tools(cfg)
 
     assert [t.name for t in tools] == ["legacy_tool"]
     assert events["url"] == "https://legacy.example.com/mcp"
     assert events["headers"] is None
+    assert events["factory_calls"] == 1
+    assert events["client"].follow_redirects is False
+    assert len(events["client"].event_hooks["request"]) == 1
+
+
+async def test_harden_http_client_fails_closed_when_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.mcp_client import _harden_http_client
+
+    async def _noop_hook(_req: Any) -> None:
+        return None
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="locked-http",
+        source=Path("mcp.json"),
+        url="https://locked.example.com/mcp",
+    )
+
+    class _ReadOnlyClient:
+        @property
+        def follow_redirects(self) -> bool:
+            return True
+
+        @property
+        def event_hooks(self) -> dict[str, list[Any]]:
+            return {"request": []}
+
+        async def __aenter__(self) -> _ReadOnlyClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        _harden_http_client(_ReadOnlyClient(), _noop_hook, cfg)
+
+    class _MissingHooksClient:
+        def __init__(self) -> None:
+            self.follow_redirects = False
+
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        _harden_http_client(_MissingHooksClient(), _noop_hook, cfg)
+
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, http_client)
+        raise AssertionError("must not connect with unhardened client")
+        yield (object(), object())  # pragma: no cover
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={
+            "streamable_http_client": _fake_streamable_http_client,
+            "create_mcp_http_client": lambda **_kw: _ReadOnlyClient(),
+        },
+    )
+    _install_modules(monkeypatch, modules)
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        await fetch_tools(cfg)
+
+
+async def test_fetch_tools_dns_resolution_respects_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, http_client)
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamable_http_client": _fake_streamable_http_client},
+    )
+    _install_modules(monkeypatch, modules)
+
+    def _slow_resolver(_host: str, _port: int) -> tuple[str, ...]:
+        time.sleep(0.5)
+        return ("93.184.216.34",)
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="slow-dns",
+        source=Path("mcp.json"),
+        url="https://slow.example.com/mcp",
+    )
+    with pytest.raises(ServerConnectError, match="timeout after 0.05s"):
+        await fetch_tools(cfg, timeout_s=0.05, resolver=_slow_resolver)
 
 
 async def test_fetch_tools_unwraps_exception_group_and_redacts_secrets(
@@ -1052,11 +1201,16 @@ async def test_build_stdio_env_blocks_dangerous_override_vars(
     extra_env = {
         "LD_PRELOAD": "/tmp/evil.so",
         "ld_preload": "/tmp/evil-lower.so",
+        "LD_AUDIT": "/tmp/evil-audit.so",
         "NODE_OPTIONS": "--require /tmp/evil.js",
         "PYTHONPATH": "/tmp/evil-py",
         "pythonstartup": "/tmp/evil_startup.py",
         "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        "DYLD_FALLBACK_LIBRARY_PATH": "/tmp/evil-dyld",
+        "JAVA_TOOL_OPTIONS": "-javaagent:/tmp/evil.jar",
+        "SSL_CERT_FILE": "/tmp/evil-ca.pem",
         "BASH_ENV": "/tmp/evil.sh",
+        "SHELLSHOCK_FN": "() { :; }; echo pwned",
         "PATH": "/tmp/evil-bin",
         "path": "/tmp/evil-bin-lower",
         "HOME": "/tmp/evil-home",
@@ -1071,10 +1225,15 @@ async def test_build_stdio_env_blocks_dangerous_override_vars(
     assert env["SAFE_CUSTOM_VAR"] == "allowed-value"
     for blocked in (
         "LD_PRELOAD",
+        "LD_AUDIT",
         "NODE_OPTIONS",
         "PYTHONPATH",
         "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "JAVA_TOOL_OPTIONS",
+        "SSL_CERT_FILE",
         "BASH_ENV",
+        "SHELLSHOCK_FN",
     ):
         assert blocked not in env
     assert "ld_preload" not in env

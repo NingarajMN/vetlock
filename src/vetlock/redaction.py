@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from vetlock.models import Finding
 
@@ -18,6 +19,7 @@ __all__ = [
     "redact_json_value",
     "redact_text",
     "redact_value",
+    "sanitize_url_for_display",
 ]
 
 # Order matters: PEM/URL credentials precede token prefixes; sk-ant- must precede sk-.
@@ -33,8 +35,8 @@ SECRET_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "url_query_secret",
         re.compile(
-            r"(?i)([?&](?:api[_-]?key|token|access[_-]?token|secret|password|key)=)"
-            r"([^&\s#\"']{6,})"
+            r"(?i)([?&][A-Za-z0-9_.-]*(?:key|token|secret|password|sig|signature|auth)"
+            r"[A-Za-z0-9_.-]*=)([^&#\s\"']{4,})"
         ),
     ),
     ("github_pat_classic", re.compile(r"ghp_[A-Za-z0-9]{36}")),
@@ -110,12 +112,40 @@ def redact_json_value(value: Any) -> Any:
     return value
 
 
+def sanitize_url_for_display(url: str) -> str:
+    """Sanitize a URL for display/logging by masking userinfo, query values, and fragments."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return redact_text(url)
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        _userinfo, _at, hostport = netloc.rpartition("@")
+        netloc = f"***@{hostport}"
+
+    sanitized_query = ""
+    if parts.query:
+        redacted_pairs: list[str] = []
+        for item in parts.query.split("&"):
+            if not item:
+                continue
+            key, _sep, _value = item.partition("=")
+            redacted_pairs.append(f"{key}=***")
+        sanitized_query = "&".join(redacted_pairs)
+
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, sanitized_query, ""))
+    return redact_text(rebuilt)
+
+
 def enforce_owner_only_permissions(path: Path, *, is_dir: bool = False) -> None:
-    """Restrict permissions to 0o700 (dir) or 0o600 (file) on POSIX platforms."""
+    """Restrict permissions to 0o700 (dir) or 0o600 (file) on POSIX, skipping symlinks."""
     if os.name == "nt":
         return
     mode = 0o700 if is_dir else 0o600
     with contextlib.suppress(OSError):
+        if path.is_symlink():
+            return
         os.chmod(path, mode)
 
 

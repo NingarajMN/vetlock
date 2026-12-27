@@ -327,18 +327,32 @@ def _run_evaluation(
         all_errors = list(errors)
         all_warnings = list(warnings)
         target_configs = list(configs)
-        if target_configs and servers:
+        if servers is not None:
             allowed = {name.strip() for name in servers if name.strip()}
-            target_configs = [
-                cfg for cfg in target_configs if cfg.name in allowed or cfg.key in allowed
-            ]
-            if not target_configs:
-                all_warnings.append(
-                    redact_text(
-                        "No discovered MCP server matched --server filter: "
-                        + ", ".join(sorted(allowed))
+            if not allowed:
+                target_configs = []
+                all_errors.append(
+                    TargetError(
+                        target_kind="config",
+                        path=Path("<--server>"),
+                        message="Empty --server filter provided; no MCP server matched.",
                     )
                 )
+            else:
+                target_configs = [
+                    cfg for cfg in target_configs if cfg.name in allowed or cfg.key in allowed
+                ]
+                if not target_configs:
+                    all_errors.append(
+                        TargetError(
+                            target_kind="config",
+                            path=Path("<--server>"),
+                            message=redact_text(
+                                "No discovered MCP server matched --server filter: "
+                                + ", ".join(sorted(allowed))
+                            ),
+                        )
+                    )
 
         approved: list[ServerConfig] = []
         if target_configs:
@@ -358,8 +372,11 @@ def _run_evaluation(
                     )
                 )
 
+        approved_ids = {id(cfg) for cfg in approved}
+        non_approved = [cfg for cfg in configs if id(cfg) not in approved_ids]
+
         if approved:
-            return asyncio.run(
+            live_report, fetched = asyncio.run(
                 run_live_scan(
                     configs=approved,
                     schemas=schemas,
@@ -371,9 +388,25 @@ def _run_evaluation(
                     timeout_s=timeout,
                 )
             )
+            if non_approved:
+                offline_report = run_offline_scan(configs=non_approved)
+                if offline_report.findings:
+                    merged_findings = tuple(
+                        sorted(
+                            (*live_report.findings, *offline_report.findings),
+                            key=lambda f: (
+                                -int(f.severity),
+                                f.rule_id,
+                                f.target_key,
+                                f.tool or "",
+                            ),
+                        )
+                    )
+                    live_report = replace(live_report, findings=merged_findings)
+            return live_report, fetched
 
         report = run_offline_scan(
-            configs=(),
+            configs=non_approved,
             schemas=schemas,
             skills=skills,
             errors=all_errors,

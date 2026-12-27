@@ -840,6 +840,19 @@ async def run_sandbox_local(
         )
     limitations.extend(probe_notes)
 
+    if err is not None:
+        measured_rules: tuple[str, ...] = ()
+        unmeasured_rules: tuple[str, ...] = (
+            "VL501",
+            "VL502",
+            "VL503",
+            "VL504",
+            "VL505",
+        )
+    else:
+        measured_rules = ("VL502", "VL505")
+        unmeasured_rules = ("VL501", "VL503", "VL504")
+
     return SandboxReport(
         target_cmd=target_cmd,
         runtime="local",
@@ -851,8 +864,8 @@ async def run_sandbox_local(
         duration_ms=duration_ms,
         error=err,
         isolation_level="process_only",
-        measured_rules=("VL502", "VL505"),
-        unmeasured_rules=("VL501", "VL503", "VL504"),
+        measured_rules=measured_rules,
+        unmeasured_rules=unmeasured_rules,
         limitations=tuple(limitations),
         tools_invoked=tools_invoked,
     )

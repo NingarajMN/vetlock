@@ -324,7 +324,7 @@ def test_registry_cache_redacts_url_and_payload_and_isolates_by_url_sha256(
         assert secret not in raw_cache
 
     envelope = json.loads(raw_cache)
-    assert envelope["url"] == "https://registry.example.com/index.json?token=…"
+    assert envelope["url"] == "https://registry.example.com/index.json?token=***"
     assert envelope["url_sha256"] == hashlib.sha256(url_a.encode("utf-8")).hexdigest()
 
     # Same secret URL hits cache.
@@ -390,3 +390,108 @@ def test_pin_store_redacts_tool_names_and_preserves_diff_and_duplicate_detection
     assert len(dup_findings) == 1
     assert dup_findings[0].rule_id == "VL301"
     assert "Duplicate tool name" in dup_findings[0].message
+
+
+def test_permissions_skip_symlinks_and_preexisting_parent_dirs(tmp_path: Path) -> None:
+    target = tmp_path / "real.txt"
+    target.write_text("ok", encoding="utf-8")
+    symlink_path = tmp_path / "link.txt"
+
+    with (
+        patch.object(os, "name", "posix"),
+        patch.object(Path, "is_symlink", return_value=True),
+        patch("vetlock.redaction.os.chmod") as mock_chmod,
+    ):
+        enforce_owner_only_permissions(symlink_path)
+        mock_chmod.assert_not_called()
+
+    # Pre-existing parent dir must NOT be chmodded; newly created parent dir MUST be 0o700.
+    existing_parent = tmp_path / "existing_home"
+    existing_parent.mkdir()
+    new_obs_dir = tmp_path / "new_obs"
+    new_pins_dir = tmp_path / "new_pins"
+    new_cache_dir = tmp_path / "new_cache"
+
+    with (
+        patch.object(os, "name", "posix"),
+        patch("vetlock.redaction.os.chmod") as mock_chmod,
+        patch("vetlock.observatory.store.os.open", wraps=os.open) as mock_open,
+    ):
+        with ObservatoryStore(existing_parent / "existing.db"):
+            pass
+        chmod_targets = [call.args[0] for call in mock_chmod.call_args_list]
+        assert existing_parent not in chmod_targets
+        assert (existing_parent / "existing.db") in chmod_targets
+        assert any(
+            call.args[0] == existing_parent / "existing.db" and call.args[2] == 0o600
+            for call in mock_open.call_args_list
+        )
+
+        mock_chmod.reset_mock()
+        with ObservatoryStore(new_obs_dir / "new.db"):
+            pass
+        chmod_calls = {(call.args[0], call.args[1]) for call in mock_chmod.call_args_list}
+        assert (new_obs_dir, 0o700) in chmod_calls
+        assert (new_obs_dir / "new.db", 0o600) in chmod_calls
+        for sidecar in (
+            Path(f"{new_obs_dir / 'new.db'}-wal"),
+            Path(f"{new_obs_dir / 'new.db'}-shm"),
+        ):
+            if sidecar.exists():
+                assert (sidecar, 0o600) in chmod_calls
+
+        # PinStore.save() skips chmod on pre-existing parent and applies 0o700 on new parent.
+        mock_chmod.reset_mock()
+        PinStore(existing_parent / "pins.json").save()
+        assert existing_parent not in [call.args[0] for call in mock_chmod.call_args_list]
+        assert (existing_parent / "pins.json", 0o600) in [
+            (call.args[0], call.args[1]) for call in mock_chmod.call_args_list
+        ]
+
+        mock_chmod.reset_mock()
+        PinStore(new_pins_dir / "pins.json").save()
+        assert (new_pins_dir, 0o700) in [
+            (call.args[0], call.args[1]) for call in mock_chmod.call_args_list
+        ]
+
+        # TrustRegistryClient cache write skips chmod on pre-existing parent, chmods new parent.
+        sample_payload = json.dumps({"schema_version": 1, "targets": []}).encode("utf-8")
+
+        def _fetcher(_url: str, _headers: Mapping[str, str], _timeout: float) -> bytes:
+            return sample_payload
+
+        mock_chmod.reset_mock()
+        TrustRegistryClient.from_url(
+            "https://8.8.8.8/index.json?auth_token=superauth123",
+            cache_path=existing_parent / "cache.json",
+            fetcher=_fetcher,
+        )
+        assert existing_parent not in [call.args[0] for call in mock_chmod.call_args_list]
+
+        mock_chmod.reset_mock()
+        TrustRegistryClient.from_url(
+            "https://8.8.8.8/index.json?auth_token=superauth123",
+            cache_path=new_cache_dir / "cache.json",
+            fetcher=_fetcher,
+        )
+        assert (new_cache_dir, 0o700) in [
+            (call.args[0], call.args[1]) for call in mock_chmod.call_args_list
+        ]
+
+    # Cache envelope must mask auth_token value and never retain raw query secret.
+    envelope = json.loads((existing_parent / "cache.json").read_text(encoding="utf-8"))
+    assert envelope["url"] == "https://8.8.8.8/index.json?auth_token=***"
+    assert "superauth123" not in json.dumps(envelope)
+    assert target.exists()
+
+
+def test_url_query_secret_matches_extended_param_names() -> None:
+    raw = (
+        "https://mcp.example.com/v1"
+        "?auth_token=abcd1234&x-api-key=secret99&signature=wxyz&ok=1"
+    )
+    sanitized = redact_text(raw)
+    assert "abcd1234" not in sanitized
+    assert "secret99" not in sanitized
+    assert "wxyz" not in sanitized
+    assert "?auth_token=…&x-api-key=…&signature=…&ok=1" in sanitized

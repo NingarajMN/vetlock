@@ -30,6 +30,7 @@ from vetlock.redaction import (
     enforce_owner_only_permissions,
     redact_json_value,
     redact_text,
+    sanitize_url_for_display,
 )
 
 __all__ = [
@@ -360,8 +361,11 @@ def infer_candidate_ids(cfg: ServerConfig) -> tuple[str, ...]:
 
 
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    enforce_owner_only_permissions(path.parent, is_dir=True)
+    parent = path.parent
+    parent_existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        enforce_owner_only_permissions(parent, is_dir=True)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -627,7 +631,7 @@ class TrustRegistryClient:
         if cache_path is not None and not cache_path.is_symlink():
             url_sha256 = hashlib.sha256(validated_url.encode("utf-8")).hexdigest()
             envelope = {
-                "url": redact_text(validated_url),
+                "url": sanitize_url_for_display(validated_url),
                 "url_sha256": url_sha256,
                 "fetched_at": time.time(),
                 "payload": redact_json_value(payload),

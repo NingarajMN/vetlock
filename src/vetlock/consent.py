@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Callable, Sequence
-from urllib.parse import urlsplit, urlunsplit
 
 from rich.console import Console
 from rich.text import Text
 
 from vetlock.models import ServerConfig
-from vetlock.redaction import redact_text
+from vetlock.redaction import redact_text, sanitize_url_for_display
 from vetlock.report import _console_safe
 
 __all__ = [
@@ -18,27 +17,8 @@ __all__ = [
 
 
 def _redact_url_for_preview(raw_url: str) -> str:
-    """Redact URL query parameter values, fragments, credentials, and embedded secrets."""
-    try:
-        parts = urlsplit(raw_url)
-    except ValueError:
-        return redact_text(raw_url)
-
-    sanitized_query = ""
-    if parts.query:
-        redacted_pairs: list[str] = []
-        for item in parts.query.split("&"):
-            if not item:
-                continue
-            key, _sep, _value = item.partition("=")
-            redacted_pairs.append(f"{key}=***")
-        sanitized_query = "&".join(redacted_pairs)
-
-    sanitized_fragment = "***" if parts.fragment else ""
-    rebuilt = urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, sanitized_query, sanitized_fragment)
-    )
-    return redact_text(rebuilt)
+    """Redact URL userinfo, query parameter values, fragments, and embedded secrets."""
+    return sanitize_url_for_display(raw_url)
 
 
 def format_target_preview(cfg: ServerConfig) -> str:

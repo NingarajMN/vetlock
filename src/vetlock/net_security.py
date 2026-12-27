@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import math
 import re
@@ -12,7 +13,7 @@ from http.client import HTTPMessage
 from typing import IO, Any, Literal
 from urllib.parse import urljoin, urlsplit
 
-from vetlock.redaction import redact_text
+from vetlock.redaction import redact_text, sanitize_url_for_display
 
 __all__ = [
     "DEFAULT_MAX_RESPONSE_BYTES",
@@ -103,6 +104,7 @@ def _check_ip_allowed(raw_ip: _IPAddress, policy: NetworkPolicy, url: str) -> st
     ip = _unwrap_ip(raw_ip)
     is_loopback = ip.is_loopback or _in_networks(ip, _LOOPBACK_NETWORKS)
 
+    safe_url = sanitize_url_for_display(url)
     if (
         ip.is_link_local
         or ip.is_multicast
@@ -111,7 +113,7 @@ def _check_ip_allowed(raw_ip: _IPAddress, policy: NetworkPolicy, url: str) -> st
         or _in_networks(ip, _ALWAYS_BLOCKED_NETWORKS)
     ):
         raise DestinationBlockedError(
-            f"Refusing blocked non-global IP address {ip} under policy {policy!r}: {url!r}"
+            f"Refusing blocked non-global IP address {ip} under policy {policy!r}: {safe_url!r}"
         )
 
     is_private = _in_networks(ip, _PRIVATE_NETWORKS)
@@ -120,21 +122,21 @@ def _check_ip_allowed(raw_ip: _IPAddress, policy: NetworkPolicy, url: str) -> st
     if policy == "public":
         if is_loopback or is_private or is_cgnat or not ip.is_global:
             raise DestinationBlockedError(
-                f"Refusing non-global IP URL: {url!r} (resolved {ip})"
+                f"Refusing non-global IP URL: {safe_url!r} (resolved {ip})"
             )
     elif policy == "private":
         if is_loopback:
             raise DestinationBlockedError(
-                f"Refusing loopback IP URL under policy {policy!r}: {url!r} (resolved {ip})"
+                f"Refusing loopback IP URL under policy {policy!r}: {safe_url!r} (resolved {ip})"
             )
         if not (is_private or ip.is_global):
             raise DestinationBlockedError(
-                f"Refusing non-global IP URL under policy {policy!r}: {url!r} (resolved {ip})"
+                f"Refusing non-global IP URL under policy {policy!r}: {safe_url!r} (resolved {ip})"
             )
     else:  # policy == "local_approved"
         if not (is_loopback or is_private or ip.is_global):
             raise DestinationBlockedError(
-                f"Refusing non-global IP URL under policy {policy!r}: {url!r} (resolved {ip})"
+                f"Refusing non-global IP URL under policy {policy!r}: {safe_url!r} (resolved {ip})"
             )
 
     return str(ip)
@@ -196,50 +198,70 @@ def validate_destination_url(
         raise DestinationBlockedError("URL must be a string")
 
     cleaned = url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
-        raise DestinationBlockedError(f"Invalid HTTP URL: {url!r}")
+    safe_url = sanitize_url_for_display(url)
+    if (
+        not cleaned
+        or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in url
+        )
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise DestinationBlockedError(f"Invalid HTTP URL: {safe_url!r}")
 
     try:
         parsed = urlsplit(cleaned)
         port = parsed.port
     except ValueError as exc:
-        raise DestinationBlockedError(f"Malformed HTTP URL {url!r}: {exc}") from exc
+        raise DestinationBlockedError(f"Malformed HTTP URL {safe_url!r}: {exc}") from exc
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise DestinationBlockedError(f"Unsupported URL scheme in {url!r}")
+        raise DestinationBlockedError(f"Unsupported URL scheme in {safe_url!r}")
     if scheme == "http" and not allow_http:
-        raise DestinationBlockedError(f"Refusing plaintext http:// URL: {url!r}")
+        raise DestinationBlockedError(f"Refusing plaintext http:// URL: {safe_url!r}")
 
     if "\\" in parsed.netloc:
-        raise DestinationBlockedError(f"Refusing URL with backslash in authority: {url!r}")
+        raise DestinationBlockedError(
+            f"Refusing URL with backslash in authority: {safe_url!r}"
+        )
 
     if not allow_userinfo and (parsed.username is not None or parsed.password is not None):
-        raise DestinationBlockedError(f"Refusing URL containing userinfo credentials: {url!r}")
+        raise DestinationBlockedError(
+            f"Refusing URL containing userinfo credentials: {safe_url!r}"
+        )
 
     hostname = parsed.hostname
     if not hostname:
-        raise DestinationBlockedError(f"URL missing hostname: {url!r}")
+        raise DestinationBlockedError(f"URL missing hostname: {safe_url!r}")
 
     if port == 0:
-        raise DestinationBlockedError(f"Invalid port 0 in URL: {url!r}")
+        raise DestinationBlockedError(f"Invalid port 0 in URL: {safe_url!r}")
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
 
     if "%" in hostname:
         raise DestinationBlockedError(
-            f"Refusing URL with percent/zone identifier in host: {url!r}"
+            f"Refusing URL with percent/zone identifier in host: {safe_url!r}"
         )
 
     host = hostname.lower().rstrip(".").strip("[]")
     if not host:
-        raise DestinationBlockedError(f"URL missing hostname: {url!r}")
+        raise DestinationBlockedError(f"URL missing hostname: {safe_url!r}")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".").strip("[]")
+        except UnicodeError as exc:
+            raise DestinationBlockedError(
+                f"Refusing URL with invalid IDNA hostname: {safe_url!r}"
+            ) from exc
+    if not host:
+        raise DestinationBlockedError(f"URL missing hostname: {safe_url!r}")
     if "%" in host:
         raise DestinationBlockedError(
-            f"Refusing URL with percent/zone identifier in host: {url!r}"
+            f"Refusing URL with percent/zone identifier in host: {safe_url!r}"
         )
 
     if policy != "local_approved" and (host == "localhost" or host.endswith(".localhost")):
-        raise DestinationBlockedError(f"Refusing localhost URL: {url!r}")
+        raise DestinationBlockedError(f"Refusing localhost URL: {safe_url!r}")
 
     literal_ip: _IPAddress | None
     try:
@@ -249,7 +271,7 @@ def validate_destination_url(
         labels = host.split(".")
         if labels and _NUMERIC_IPV4_LABEL_RE.match(labels[-1]):
             raise DestinationBlockedError(
-                f"Refusing non-canonical numeric IPv4 URL: {url!r}"
+                f"Refusing non-canonical numeric IPv4 URL: {safe_url!r}"
             ) from None
 
     if literal_ip is not None:
@@ -273,17 +295,18 @@ def validate_destination_url(
             policy=policy,
         )
 
+    safe_cleaned = sanitize_url_for_display(cleaned)
     active_resolver = default_dns_resolver if resolver is None else resolver
     try:
         raw_ips = active_resolver(host, effective_port)
     except OSError as exc:
         raise DestinationBlockedError(
-            f"DNS resolution failed for {host} ({cleaned!r}): {exc}"
+            f"DNS resolution failed for {host} ({safe_cleaned!r}): {exc}"
         ) from exc
 
     if not raw_ips:
         raise DestinationBlockedError(
-            f"DNS resolution returned no IP addresses for {host}: {cleaned!r}"
+            f"DNS resolution returned no IP addresses for {host}: {safe_cleaned!r}"
         )
 
     validated_ips: list[str] = []
@@ -291,13 +314,13 @@ def validate_destination_url(
     for raw_ip in raw_ips:
         if "%" in raw_ip:
             raise DestinationBlockedError(
-                f"Refusing resolved IP with zone identifier for {host}: {cleaned!r}"
+                f"Refusing resolved IP with zone identifier for {host}: {safe_cleaned!r}"
             )
         try:
             parsed_ip = ipaddress.ip_address(raw_ip)
         except ValueError as exc:
             raise DestinationBlockedError(
-                f"Invalid resolved IP address {raw_ip!r} for {host}: {cleaned!r}"
+                f"Invalid resolved IP address {raw_ip!r} for {host}: {safe_cleaned!r}"
             ) from exc
         normalized_ip = _check_ip_allowed(parsed_ip, policy, cleaned)
         if normalized_ip not in seen_ips:
@@ -354,7 +377,9 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
         if prev_scheme == "https" and dest.scheme == "http":
             raise DestinationBlockedError(
-                f"Refusing HTTPS to HTTP redirect downgrade from {req.full_url!r} to {dest.url!r}"
+                "Refusing HTTPS to HTTP redirect downgrade from "
+                f"{sanitize_url_for_display(req.full_url)!r} to "
+                f"{sanitize_url_for_display(dest.url)!r}"
             )
         return super().redirect_request(req, fp, code, msg, headers, dest.url)
 
@@ -397,12 +422,15 @@ def safe_http_fetch(
     except ValueError:
         raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise OSError(redact_text(f"HTTP fetch failed for {dest.url}: {exc}")) from exc
+        raise OSError(
+            redact_text(f"HTTP fetch failed for {sanitize_url_for_display(dest.url)}: {exc}")
+        ) from exc
 
     if len(data) > max_bytes:
         raise ValueError(
             redact_text(
-                f"Response from {dest.url} exceeded maximum size of {max_bytes} bytes"
+                f"Response from {sanitize_url_for_display(dest.url)} exceeded maximum size "
+                f"of {max_bytes} bytes"
             )
         )
     return data
@@ -420,7 +448,8 @@ def make_httpx_ssrf_hook(
 
     async def _ssrf_hook(request: Any) -> None:
         raw_url = str(request.url)
-        validate_destination_url(
+        await asyncio.to_thread(
+            validate_destination_url,
             raw_url,
             policy=policy,
             allow_http=allow_http,

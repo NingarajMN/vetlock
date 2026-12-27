@@ -57,12 +57,34 @@ _BLOCKED_STDIO_ENV_VARS: frozenset[str] = frozenset(
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
         "DYLD_FRAMEWORK_PATH",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "PYTHONBREAKPOINT",
         "NODE_OPTIONS",
+        "NODE_PATH",
         "RUBYOPT",
+        "RUBYLIB",
         "PERL5OPT",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "CORECLR_PROFILER",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "NPM_CONFIG_REGISTRY",
+        "PIP_INDEX_URL",
+        "UV_INDEX_URL",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "NPM_CONFIG_NODE_OPTIONS",
         "BASH_ENV",
         "ENV",
         "PATH",
@@ -76,6 +98,12 @@ _BLOCKED_STDIO_ENV_VARS: frozenset[str] = frozenset(
         "LOCALAPPDATA",
     }
 )
+_BLOCKED_STDIO_ENV_PREFIXES: tuple[str, ...] = ("LD_", "DYLD_")
+
+
+def _is_blocked_stdio_env(key: str) -> bool:
+    upper = key.upper()
+    return upper in _BLOCKED_STDIO_ENV_VARS or upper.startswith(_BLOCKED_STDIO_ENV_PREFIXES)
 
 
 def _build_stdio_env(stdio_mod: ModuleType, extra_env: Mapping[str, str]) -> dict[str, str]:
@@ -93,7 +121,7 @@ def _build_stdio_env(stdio_mod: ModuleType, extra_env: Mapping[str, str]) -> dic
     safe_extra = {
         key: value
         for key, value in extra_env.items()
-        if key.upper() not in _BLOCKED_STDIO_ENV_VARS
+        if not _is_blocked_stdio_env(key) and not value.startswith("()")
     }
     return {**base_env, **safe_extra}
 
@@ -117,7 +145,8 @@ def _resolve_existing_file(raw: str, base_dirs: Sequence[Path]) -> str:
 
 def _resolve_stdio_paths(cfg: ServerConfig) -> tuple[str, list[str]]:
     """Resolve relative script/binary paths before spawning in an isolated temp cwd."""
-    assert cfg.command is not None
+    if not cfg.command:
+        raise ServerConnectError(f"Missing command for stdio server {cfg.key}")
     source_parent = cfg.source.parent
     cwd_path = Path.cwd()
     base_dirs = [source_parent]
@@ -339,19 +368,35 @@ def _build_http_client_kwargs(
 def _harden_http_client(
     http_client: Any,
     ssrf_hook: Callable[[Any], Awaitable[None]],
+    cfg: ServerConfig,
 ) -> None:
-    """Enforce follow_redirects=False and SSRF request hook on an instantiated HTTP client."""
-    if hasattr(http_client, "follow_redirects"):
-        with contextlib.suppress(AttributeError, TypeError):
+    """Enforce follow_redirects=False and SSRF request hook on an HTTP client, fail closed."""
+    error_msg = f"Failed to enforce HTTP SSRF/redirect hardening for {cfg.key}"
+    try:
+        if getattr(http_client, "follow_redirects", None) is not False and hasattr(
+            http_client, "follow_redirects"
+        ):
             http_client.follow_redirects = False
-    existing_hooks = getattr(http_client, "event_hooks", None)
-    if isinstance(existing_hooks, Mapping):
-        request_hooks = list(existing_hooks.get("request", ()))
-        if ssrf_hook not in request_hooks:
-            request_hooks.append(ssrf_hook)
-        updated = {**existing_hooks, "request": request_hooks}
-        with contextlib.suppress(AttributeError, TypeError):
-            http_client.event_hooks = updated
+        existing_hooks = getattr(http_client, "event_hooks", None)
+        if isinstance(existing_hooks, Mapping):
+            request_hooks = list(existing_hooks.get("request", ()))
+            if ssrf_hook not in request_hooks:
+                request_hooks.append(ssrf_hook)
+                http_client.event_hooks = {**existing_hooks, "request": request_hooks}
+    except (AttributeError, TypeError) as exc:
+        raise ServerConnectError(error_msg) from exc
+
+    hooks_after = getattr(http_client, "event_hooks", None)
+    request_hooks_after = (
+        hooks_after.get("request", ()) if isinstance(hooks_after, Mapping) else ()
+    )
+    if (
+        getattr(http_client, "follow_redirects", True) is not False
+        or not isinstance(request_hooks_after, Sequence)
+        or isinstance(request_hooks_after, (str, bytes))
+        or ssrf_hook not in request_hooks_after
+    ):
+        raise ServerConnectError(error_msg)
 
 
 async def fetch_tools_with_info(
@@ -389,22 +434,12 @@ async def fetch_tools_with_info(
     streamablehttp_client: Any = None
     create_mcp_http_client: Any = None
     async_client_cls: Any = None
-    target_url: str | None = None
+    raw_url: str | None = None
 
     if transport == "http":
         if not cfg.url:
             raise ServerConnectError(f"Missing URL for HTTP server {cfg.key}")
-        try:
-            validated_dest = validate_destination_url(
-                cfg.url,
-                policy=network_policy,
-                allow_http=allow_http,
-                resolve_dns=True,
-                resolver=resolver,
-            )
-        except DestinationBlockedError as exc:
-            raise ServerConnectError(f"Blocked HTTP server {cfg.key}: {exc}") from exc
-        target_url = validated_dest.url
+        raw_url = cfg.url
         streamable_http_client = getattr(streamable_http_mod, "streamable_http_client", None)
         if streamable_http_client is not None:
             create_mcp_http_client = getattr(streamable_http_mod, "create_mcp_http_client", None)
@@ -424,8 +459,21 @@ async def fetch_tools_with_info(
     try:
         async with timeout_ctx:
             if transport == "http":
-                assert target_url is not None
-                headers = dict(cfg.headers) if cfg.headers else None
+                if not raw_url:
+                    raise ServerConnectError(f"Missing URL for HTTP server {cfg.key}")
+                try:
+                    validated_dest = await asyncio.to_thread(
+                        validate_destination_url,
+                        raw_url,
+                        policy=network_policy,
+                        allow_http=allow_http,
+                        resolve_dns=True,
+                        resolver=resolver,
+                    )
+                except DestinationBlockedError as exc:
+                    raise ServerConnectError(f"Blocked HTTP server {cfg.key}: {exc}") from exc
+                target_url = validated_dest.url
+                request_headers = dict(cfg.headers) if cfg.headers else None
                 ssrf_hook = make_httpx_ssrf_hook(
                     policy=network_policy,
                     allow_http=allow_http,
@@ -434,17 +482,17 @@ async def fetch_tools_with_info(
                 if streamable_http_client is not None:
                     if create_mcp_http_client is not None:
                         client_kwargs = _build_http_client_kwargs(
-                            create_mcp_http_client, headers, ssrf_hook
+                            create_mcp_http_client, request_headers, ssrf_hook
                         )
                         http_client_cm = create_mcp_http_client(**client_kwargs)
                     else:
                         http_client_cm = async_client_cls(
-                            headers=headers,
+                            headers=request_headers,
                             follow_redirects=False,
                             event_hooks={"request": [ssrf_hook]},
                         )
                     async with http_client_cm as http_client:
-                        _harden_http_client(http_client, ssrf_hook)
+                        _harden_http_client(http_client, ssrf_hook, cfg)
                         async with streamable_http_client(
                             target_url, http_client=http_client
                         ) as streams:
@@ -454,7 +502,45 @@ async def fetch_tools_with_info(
                                     session, cfg, paginated_params_cls
                                 )
                 else:
-                    async with streamablehttp_client(target_url, headers=headers) as streams:
+                    legacy_params: Mapping[str, inspect.Parameter]
+                    try:
+                        legacy_params = inspect.signature(streamablehttp_client).parameters
+                    except (TypeError, ValueError):
+                        legacy_params = {}
+                    if "httpx_client_factory" not in legacy_params:
+                        raise ServerConnectError(
+                            "Refusing unhardened streamablehttp_client fallback for "
+                            f"{cfg.key} (cannot disable redirects or attach SSRF hook)"
+                        )
+                    if async_client_cls is None:
+                        async_client_cls = _import_http_client_cls()
+
+                    def _httpx_client_factory(
+                        headers: dict[str, str] | None = None,
+                        timeout: Any = None,
+                        auth: Any = None,
+                    ) -> Any:
+                        factory_headers = (
+                            dict(headers) if headers is not None else request_headers
+                        )
+                        factory_kwargs: dict[str, Any] = {
+                            "headers": factory_headers,
+                            "follow_redirects": False,
+                            "event_hooks": {"request": [ssrf_hook]},
+                        }
+                        if timeout is not None:
+                            factory_kwargs["timeout"] = timeout
+                        if auth is not None:
+                            factory_kwargs["auth"] = auth
+                        client = async_client_cls(**factory_kwargs)
+                        _harden_http_client(client, ssrf_hook, cfg)
+                        return client
+
+                    async with streamablehttp_client(
+                        target_url,
+                        headers=request_headers,
+                        httpx_client_factory=_httpx_client_factory,
+                    ) as streams:
                         read_stream, write_stream = streams[0], streams[1]
                         async with client_session_cls(read_stream, write_stream) as session:
                             return await _collect_tools(
@@ -464,12 +550,16 @@ async def fetch_tools_with_info(
             with contextlib.ExitStack() as stack:
                 if cwd is None:
                     tmp_cwd = stack.enter_context(
-                        tempfile.TemporaryDirectory(prefix="vetlock-mcp-cwd-")
+                        tempfile.TemporaryDirectory(
+                            prefix="vetlock-mcp-cwd-",
+                            ignore_cleanup_errors=True,
+                        )
                     )
                     effective_cwd: Path | str = tmp_cwd
                     command, args = _resolve_stdio_paths(cfg)
                 else:
-                    assert cfg.command is not None
+                    if not cfg.command:
+                        raise ServerConnectError(f"Missing command for stdio server {cfg.key}")
                     effective_cwd = cwd
                     command = cfg.command
                     args = list(cfg.args)

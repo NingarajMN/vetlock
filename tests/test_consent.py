@@ -55,13 +55,30 @@ def test_format_target_preview_http_strips_query_fragment_and_header_values() ->
 
     preview = format_target_preview(cfg)
 
-    assert "https://user:…@mcp.example.com/v1?api_key=***&mode=***#***" in preview
+    assert "https://***@mcp.example.com/v1?api_key=***&mode=***" in preview
     assert api_secret not in preview
+    assert "user:" not in preview
     assert "TopSecretPass" not in preview
     assert "fragtok" not in preview
     assert "custom-secret-value" not in preview
     assert header_secret not in preview
     assert "headers=[Authorization, X-Custom]" in preview
+
+
+def test_format_target_preview_redacts_username_only_userinfo() -> None:
+    cfg = ServerConfig(
+        client="vscode",
+        name="token-user",
+        source=Path("mcp.json"),
+        url="https://mysecrettoken@mcp.example.com/mcp?auth_token=qsec#frag",
+    )
+
+    preview = format_target_preview(cfg)
+
+    assert preview == "https://***@mcp.example.com/mcp?auth_token=***"
+    assert "mysecrettoken" not in preview
+    assert "qsec" not in preview
+    assert "frag" not in preview
 
 
 def test_format_target_preview_unconfigured_and_malformed_url() -> None:

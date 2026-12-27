@@ -391,6 +391,8 @@ async def test_run_sandbox_local_nonexistent_command_returns_error() -> None:
     assert secret not in report.error
     assert secret not in report.target_cmd
     assert report.tool_list_hashes == ()
+    assert report.measured_rules == ()
+    assert report.unmeasured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
 
 
 async def test_run_sandbox_local_isolates_env_and_cwd_and_protects_keys(
@@ -645,6 +647,8 @@ async def test_run_sandbox_local_scrubs_honeytoken_from_error(
     assert report.verdict == "error"
     assert report.error is not None
     assert ht_val not in report.error
+    assert report.measured_rules == ()
+    assert report.unmeasured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
 
 
 async def test_run_sandbox_local_defaults_no_invoke_and_opt_in_records_notes(
