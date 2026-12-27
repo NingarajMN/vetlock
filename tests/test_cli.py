@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -2887,7 +2888,8 @@ def test_pin_rejects_unknown_registry_option(tmp_path: Path) -> None:
     index_path = _write_json(tmp_path / "index.json", {"targets": []})
     result = CliRunner().invoke(app, ["pin", "--registry", str(index_path)])
     assert result.exit_code == 2
-    assert "--registry" in result.stderr
+    plain_stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    assert "--registry" in plain_stderr
 
 
 def test_observatory_harvest_cli_json_text_and_errors(
