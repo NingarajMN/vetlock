@@ -267,6 +267,11 @@ class TestReportToDict:
         assert payload_a["tool_list_hashes"] == ["abc123", "def456"]
         assert payload_a["injected_env_vars"] == ["GITHUB_TOKEN", "LEAKED_ENV=ghp_…"]
         assert payload_a["error"] == "exit 1 with key xoxb…"
+        assert payload_a["isolation_level"] == "process_only"
+        assert payload_a["measured_rules"] == ["VL502", "VL505"]
+        assert payload_a["unmeasured_rules"] == ["VL501", "VL503", "VL504"]
+        assert payload_a["limitations"] == []
+        assert payload_a["tools_invoked"] == 0
 
         assert len(payload_a["events"]) == 1
         ev_dict = payload_a["events"][0]
@@ -310,6 +315,8 @@ class TestReportToDict:
             tool_list_hashes=(),
             duration_ms=55,
             error=None,
+            limitations=("Host secret leaked in note: ghp_" + "A" * 36,),
+            tools_invoked=2,
         )
 
         payload = report_to_dict(report)
@@ -317,4 +324,9 @@ class TestReportToDict:
         assert payload["events"] == []
         assert payload["findings"][0]["tool"] is None
         assert payload["findings"][0]["source"] is None
+        assert payload["isolation_level"] == "process_only"
+        assert payload["measured_rules"] == ["VL502", "VL505"]
+        assert payload["unmeasured_rules"] == ["VL501", "VL503", "VL504"]
+        assert payload["tools_invoked"] == 2
+        assert payload["limitations"] == ["Host secret leaked in note: ghp_…"]
         assert json.loads(json.dumps(payload)) == payload

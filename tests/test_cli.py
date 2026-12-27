@@ -2519,6 +2519,13 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
     assert res_json.exit_code == 0, res_json.stderr
     payload = json.loads(res_json.stdout)
     assert payload["runtime"] == "gvisor"
+    assert payload["executed"] is False
+    assert payload["isolation_level"] == "gvisor_spec_only"
+    assert payload["measured_rules"] == []
+    assert payload["unmeasured_rules"] == ["VL501", "VL502", "VL503", "VL504", "VL505"]
+    assert payload["note"] == (
+        "Hardened gVisor command spec generated only; container was NOT executed."
+    )
     cmd_list = payload["command"]
     assert cmd_list[:3] == ["docker", "run", "--rm"]
     assert "--runtime=runsc" in cmd_list
@@ -2547,6 +2554,7 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
         env={"COLUMNS": "300"},
     )
     assert res_text.exit_code == 0, res_text.stderr
+    assert "Command spec generated only; container was NOT executed." in res_text.stdout
     assert "docker run" in res_text.stdout
     assert "--runtime=runsc" in res_text.stdout
     assert host_secret not in res_text.stdout
@@ -2569,8 +2577,8 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
             *,
             workdir: Path | None = None,
             timeout_s: float = 20.0,
-            invoke_tools: bool = True,
-            seed: str = "vetlock",
+            invoke_tools: bool = False,
+            seed: str | None = None,
         ) -> SandboxReport:
             captured_calls.append(
                 {
@@ -2588,7 +2596,7 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
 
     runner = CliRunner()
 
-    # 1. Clean verdict -> exit 0.
+    # 1. Clean verdict -> exit 0 (defaults to invoke_tools=False).
     clean_report = SandboxReport(
         target_cmd="python clean_server.py",
         runtime="local",
@@ -2599,9 +2607,11 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         tool_list_hashes=("h1", "h1"),
         duration_ms=42,
         error=None,
+        limitations=("Local runtime executes directly on the host OS.",),
+        tools_invoked=0,
     )
     monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(clean_report))
-    res_clean = runner.invoke(
+    res_default = runner.invoke(
         app,
         [
             "sandbox",
@@ -2612,19 +2622,62 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
             "clean_server.py",
             "--runtime",
             "local",
-            "--no-invoke",
             "--timeout",
             "12.5",
             "--json",
         ],
     )
-    assert res_clean.exit_code == 0, res_clean.stderr
-    clean_payload = json.loads(res_clean.stdout)
+    assert res_default.exit_code == 0, res_default.stderr
+    clean_payload = json.loads(res_default.stdout)
     assert clean_payload["verdict"] == "clean"
     assert clean_payload["runtime"] == "local"
+    assert clean_payload["isolation_level"] == "process_only"
+    assert clean_payload["measured_rules"] == ["VL502", "VL505"]
+    assert clean_payload["unmeasured_rules"] == ["VL501", "VL503", "VL504"]
+    assert clean_payload["limitations"] == ["Local runtime executes directly on the host OS."]
+    assert clean_payload["tools_invoked"] == 0
     assert clean_payload["injected_env_vars"] == ["GITHUB_TOKEN"]
     assert captured_calls[-1]["invoke_tools"] is False
     assert captured_calls[-1]["timeout_s"] == 12.5
+
+    # Explicit opt-in --invoke-tools enables invocation.
+    res_opt_in = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "clean_server.py",
+            "--runtime",
+            "local",
+            "--invoke-tools",
+            "--json",
+        ],
+    )
+    assert res_opt_in.exit_code == 0, res_opt_in.stderr
+    assert captured_calls[-1]["invoke_tools"] is True
+
+    # Backward-compatible --no-invoke overrides --invoke-tools and stays False.
+    res_no_invoke = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "clean_server.py",
+            "--runtime",
+            "local",
+            "--invoke-tools",
+            "--no-invoke",
+            "--json",
+        ],
+    )
+    assert res_no_invoke.exit_code == 0, res_no_invoke.stderr
+    assert captured_calls[-1]["invoke_tools"] is False
 
     # 2. Malicious verdict -> exit 1 (both JSON and sanitized Rich text).
     malicious_event = SandboxEvent(
@@ -2635,6 +2688,7 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         evidence="tool=steal token_source=env:GITHUB_TOKEN",
         target="steal[/bold]",
     )
+    mal_secret = "ghp_" + "L" * 36
     malicious_report = SandboxReport(
         target_cmd="python evil_server.py",
         runtime="local",
@@ -2654,6 +2708,8 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         tool_list_hashes=("h1", "h2"),
         duration_ms=88,
         error=None,
+        limitations=(f"Note [bold]raw[/bold] {mal_secret}",),
+        tools_invoked=2,
     )
     monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(malicious_report))
     res_mal_json = runner.invoke(
@@ -2672,6 +2728,13 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
     )
     assert res_mal_text.exit_code == 1
     assert "MALICIOUS" in res_mal_text.stdout
+    assert "Isolation: process_only" in res_mal_text.stdout
+    assert "Tools invoked: 2" in res_mal_text.stdout
+    assert "Measured rules: VL502, VL505" in res_mal_text.stdout
+    assert "Unmeasured rules: VL501, VL503, VL504" in res_mal_text.stdout
+    assert "Limitations:" in res_mal_text.stdout
+    assert "Note [bold]raw[/bold] ghp_…" in res_mal_text.stdout
+    assert mal_secret not in res_mal_text.stdout
     assert "VL502" in res_mal_text.stdout
     assert "[bold]steal[/bold]" in res_mal_text.stdout
 

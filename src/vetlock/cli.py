@@ -1632,11 +1632,29 @@ def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None
         soft_wrap=True,
     )
     console.print(
+        Text(_console_safe(redact_text(f"Isolation: {report.isolation_level}"))),
+        soft_wrap=True,
+    )
+    console.print(
         Text(_console_safe(redact_text(f"Target: {report.target_cmd}"))),
         soft_wrap=True,
     )
     console.print(
         Text(_console_safe(f"Duration: {report.duration_ms} ms")),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Tools invoked: {report.tools_invoked}")),
+        soft_wrap=True,
+    )
+    measured_csv = ", ".join(report.measured_rules) if report.measured_rules else "none"
+    unmeasured_csv = ", ".join(report.unmeasured_rules) if report.unmeasured_rules else "none"
+    console.print(
+        Text(_console_safe(redact_text(f"Measured rules: {measured_csv}"))),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(redact_text(f"Unmeasured rules: {unmeasured_csv}"))),
         soft_wrap=True,
     )
     if report.injected_env_vars:
@@ -1645,6 +1663,13 @@ def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None
             Text(_console_safe(redact_text(f"Injected honeytoken env vars: {env_csv}"))),
             soft_wrap=True,
         )
+    if report.limitations:
+        console.print(Text(_console_safe("Limitations:")), soft_wrap=True)
+        for limitation in report.limitations:
+            console.print(
+                Text(_console_safe(redact_text(f"  - {limitation}"))),
+                soft_wrap=True,
+            )
     if report.error:
         console.print(
             Text(_console_safe(redact_text(f"Error: {report.error}"))),
@@ -1775,11 +1800,22 @@ def sandbox_run(
         float,
         typer.Option("--timeout", help="Sandbox execution timeout in seconds."),
     ] = 20.0,
+    invoke_tools: Annotated[
+        bool,
+        typer.Option(
+            "--invoke-tools",
+            help=(
+                "Explicitly invoke up to 3 tools via tools/call during local "
+                "stateful probing."
+            ),
+        ),
+    ] = False,
     no_invoke: Annotated[
         bool,
         typer.Option(
             "--no-invoke",
-            help="Skip active tools/call invocation during local stateful probing.",
+            help="Deprecated backward-compatible flag (tools/call is disabled by default).",
+            hidden=True,
         ),
     ] = False,
     json_output: Annotated[
@@ -1838,19 +1874,36 @@ def sandbox_run(
             raise typer.Exit(code=2) from None
 
         safe_cmd = [redact_text(part) for part in gvisor_cmd]
+        gvisor_note = (
+            "Hardened gVisor command spec generated only; container was NOT executed."
+        )
         if json_output:
             _write_stdout_utf8(
                 json.dumps(
-                    {"runtime": "gvisor", "command": safe_cmd},
+                    {
+                        "runtime": "gvisor",
+                        "executed": False,
+                        "isolation_level": "gvisor_spec_only",
+                        "measured_rules": [],
+                        "unmeasured_rules": ["VL501", "VL502", "VL503", "VL504", "VL505"],
+                        "note": gvisor_note,
+                        "command": safe_cmd,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 )
             )
             return
 
-        Console().print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
+        console = Console()
+        console.print(
+            Text(_console_safe("Command spec generated only; container was NOT executed.")),
+            soft_wrap=True,
+        )
+        console.print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
         return
 
+    effective_invoke = invoke_tools and not no_invoke
     try:
         report = asyncio.run(
             run_sandbox_local(
@@ -1858,7 +1911,7 @@ def sandbox_run(
                 args,
                 workdir=workdir,
                 timeout_s=timeout,
-                invoke_tools=not no_invoke,
+                invoke_tools=effective_invoke,
             )
         )
     except LiveDependencyError as exc:
