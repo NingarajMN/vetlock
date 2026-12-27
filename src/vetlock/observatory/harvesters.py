@@ -33,6 +33,7 @@ HttpFetcher = Callable[[str, Mapping[str, str], float], bytes]
 HarvestSource = Literal["official", "smithery", "glama"]
 
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_MAX_TIMEOUT_S = 30.0
 
 DEFAULT_REGISTRY_ENDPOINTS: dict[HarvestSource, str] = {
     "official": "https://registry.modelcontextprotocol.io/v0/servers",
@@ -44,6 +45,7 @@ _WRAPPER_KEYS: tuple[str, ...] = ("servers", "items", "entries", "data")
 _NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
 _PYPI_PKG_RE = re.compile(r"^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
 _PEP503_SEP_RE = re.compile(r"[-_.]+")
+_NUMERIC_IPV4_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]*|[0-9]+)$")
 
 
 def _validate_timeout(timeout_s: float) -> float:
@@ -52,11 +54,23 @@ def _validate_timeout(timeout_s: float) -> float:
         or not isinstance(timeout_s, (int, float))
         or not math.isfinite(timeout_s)
         or timeout_s <= 0
+        or timeout_s > _MAX_TIMEOUT_S
     ):
         raise ValueError(
-            redact_text(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+            redact_text(
+                f"timeout_s must be a positive finite number <= {_MAX_TIMEOUT_S:g}, "
+                f"got {timeout_s!r}"
+            )
         )
     return float(timeout_s)
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".").strip("[]")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, port)
 
 
 def validate_http_url(url: str) -> str:
@@ -88,9 +102,17 @@ def validate_http_url(url: str) -> str:
     if not host or host == "localhost" or host.endswith(".localhost"):
         raise ValueError(redact_text(f"Refusing localhost URL: {url!r}"))
 
+    if "%" in host:
+        raise ValueError(redact_text(f"Refusing URL with percent/zone identifier in host: {url!r}"))
+
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        labels = host.split(".")
+        if labels and _NUMERIC_IPV4_LABEL_RE.match(labels[-1]):
+            raise ValueError(
+                redact_text(f"Refusing non-canonical numeric IPv4 URL: {url!r}")
+            ) from None
         return cleaned
 
     effective_ip = (
@@ -194,7 +216,15 @@ def _extract_next_url(
         raw_next = metadata_map.get("next")
     if isinstance(raw_next, str) and raw_next.strip():
         resolved = urljoin(current_url, raw_next.strip())
-        return validate_http_url(resolved)
+        validated_next = validate_http_url(resolved)
+        if _origin_tuple(validated_next) != _origin_tuple(base_url):
+            raise ValueError(
+                redact_text(
+                    f"Refusing cross-origin pagination URL {validated_next!r} "
+                    f"(expected same origin as {base_url!r})"
+                )
+            )
+        return validated_next
 
     # 2. Cursor-based pagination (metadata.next_cursor/nextCursor, top-level, or pageInfo).
     cursor: str | None = None
@@ -271,6 +301,13 @@ def fetch_registry_pages(
 
     for _ in range(max_pages):
         raw_bytes = http_fetch(current_url, headers, validated_timeout)
+        if len(raw_bytes) > MAX_RESPONSE_BYTES:
+            raise ValueError(
+                redact_text(
+                    f"Response from {current_url} exceeded maximum size of "
+                    f"{MAX_RESPONSE_BYTES} bytes"
+                )
+            )
         try:
             payload: Any = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

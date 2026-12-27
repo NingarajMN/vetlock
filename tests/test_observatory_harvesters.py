@@ -78,9 +78,15 @@ def test_validate_http_url_accepts_public_urls(valid_url: str) -> None:
         "http://0.0.0.0/servers",
         "http://[::1]/servers",
         "http://[fe80::1]/servers",
+        "http://[fe80::1%25eth0]/",
+        "http://[2606:4700:4700::1111%25eth0]/",
         "http://[fc00::1]/servers",
         "http://[::ffff:127.0.0.1]/servers",
         "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://127.1/",
+        "http://0177.0.0.1/",
     ],
 )
 def test_validate_http_url_rejects_unsafe_urls(bad_url: str) -> None:
@@ -163,7 +169,7 @@ def test_default_http_fetch_enforces_size_limit_and_redacts_network_errors(
     assert secret_token not in str(exc_info.value)
 
     # Invalid timeouts rejected before opening.
-    for bad_timeout in (0, -1.0, math.nan, math.inf, True):
+    for bad_timeout in (0, -1.0, 30.1, 60.0, math.nan, math.inf, True):
         with pytest.raises(ValueError):
             default_http_fetch("https://registry.example.com/ok", {}, bad_timeout)  # type: ignore[arg-type]
 
@@ -295,6 +301,47 @@ def test_fetch_registry_pages_next_url_validated_for_ssrf() -> None:
 
     with pytest.raises(ValueError):
         fetch_registry_pages("official", max_pages=0)
+
+
+def test_fetch_registry_pages_rejects_cross_origin_downgrade_and_oversized_fetcher() -> None:
+    def cross_origin_fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+        return json.dumps(
+            {
+                "servers": [{"name": "ok"}],
+                "next": "https://evil.example.com/v0/servers?cursor=2",
+            }
+        ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="cross-origin"):
+        fetch_registry_pages("official", fetcher=cross_origin_fetcher)
+
+    def downgrade_fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+        return json.dumps(
+            {
+                "servers": [{"name": "ok"}],
+                "next": "http://registry.modelcontextprotocol.io/v0/servers?cursor=2",
+            }
+        ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="cross-origin"):
+        fetch_registry_pages("official", fetcher=downgrade_fetcher)
+
+    def port_mismatch_fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+        return json.dumps(
+            {
+                "servers": [{"name": "ok"}],
+                "next": "https://registry.modelcontextprotocol.io:8443/v0/servers?cursor=2",
+            }
+        ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="cross-origin"):
+        fetch_registry_pages("official", fetcher=port_mismatch_fetcher)
+
+    def oversized_fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+        return b"x" * (MAX_RESPONSE_BYTES + 1)
+
+    with pytest.raises(ValueError, match="exceeded maximum size"):
+        fetch_registry_pages("official", fetcher=oversized_fetcher)
 
 
 def test_fetch_npm_latest_version() -> None:

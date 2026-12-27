@@ -14,6 +14,7 @@
     sortDir: "desc",
     feedBaseUrl: "./",
     lastFocusedElement: null,
+    detailRequestSeq: 0,
   };
 
   const els = {
@@ -339,6 +340,7 @@
   }
 
   function closeDrawer() {
+    state.detailRequestSeq += 1;
     if (els.drawer.hidden) {
       return;
     }
@@ -448,7 +450,11 @@
     const driftSection = createEl("section", "detail-section");
     driftSection.appendChild(createEl("h3", null, "Drift Timeline"));
 
-    const drifts = Array.isArray(detail.drifts) ? detail.drifts : [];
+    const drifts = Array.isArray(detail.drifts)
+      ? detail.drifts.filter(function (item) {
+          return item !== null && typeof item === "object";
+        })
+      : [];
     if (drifts.length === 0) {
       driftSection.appendChild(createEl("p", "empty-note", "No drift events recorded for this target."));
     } else {
@@ -457,7 +463,10 @@
         const event = drifts[i];
         const tierRaw = typeof event.tier === "string" ? event.tier.toLowerCase() : "benign";
         const tier =
-          tierRaw === "malicious" || tierRaw === "suspicious" || tierRaw === "benign"
+          tierRaw === "malicious" ||
+          tierRaw === "suspicious" ||
+          tierRaw === "benign" ||
+          tierRaw === "noise"
             ? tierRaw
             : "benign";
 
@@ -501,6 +510,7 @@
   }
 
   async function openTargetDetail(target, triggerEl) {
+    const requestId = ++state.detailRequestSeq;
     openDrawerShell(
       target.display_name || target.canonical_id || "Target Details",
       target.canonical_id || "",
@@ -517,13 +527,26 @@
     const detailUrl = state.feedBaseUrl + target.detail_path;
     try {
       const response = await fetch(detailUrl, { cache: "no-store" });
+      if (requestId !== state.detailRequestSeq || els.drawer.hidden) {
+        return;
+      }
       if (!response.ok) {
         renderDetailError("Unable to load target detail (" + response.status + ").");
         return;
       }
       const detail = await response.json();
+      if (requestId !== state.detailRequestSeq || els.drawer.hidden) {
+        return;
+      }
+      if (!detail || typeof detail !== "object") {
+        renderDetailError("Malformed target detail JSON.");
+        return;
+      }
       renderDetailContent(detail);
     } catch (_err) {
+      if (requestId !== state.detailRequestSeq || els.drawer.hidden) {
+        return;
+      }
       renderDetailError("Failed to fetch target detail JSON.");
     }
   }
@@ -644,7 +667,9 @@
 
       hideStatusPanel();
       els.tableSection.hidden = false;
-      state.targets = payload.targets;
+      state.targets = payload.targets.filter(function (item) {
+        return item !== null && typeof item === "object";
+      });
 
       els.feedUpdated.textContent = "Updated " + formatTimestamp(payload.generated_at);
       if (payload.schema_version !== undefined && payload.schema_version !== null) {

@@ -1,22 +1,27 @@
 from __future__ import annotations
 
-import ipaddress
+import contextlib
 import json
+import math
 import os
 import re
 import stat
 import tempfile
 import time
-import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from http.client import HTTPMessage
 from pathlib import Path
 from types import MappingProxyType
-from typing import IO, Any, cast
-from urllib.parse import urljoin, urlsplit
+from typing import Any, cast
 
 from vetlock.models import Finding, ServerConfig, Severity
+from vetlock.observatory.harvesters import (
+    MAX_RESPONSE_BYTES,
+    HttpFetcher,
+    _validate_timeout,
+    default_http_fetch,
+    validate_http_url,
+)
 from vetlock.observatory.poller import RESEARCH_USER_AGENT
 from vetlock.observatory.registry import canonical_target_id
 from vetlock.observatory.scoring import Grade
@@ -29,9 +34,8 @@ __all__ = [
     "infer_candidate_ids",
 ]
 
-HttpFetcher = Callable[[str, Mapping[str, str], float], bytes]
-
-_MAX_INDEX_BYTES = 10 * 1024 * 1024  # 10 MiB
+_MAX_INDEX_BYTES = MAX_RESPONSE_BYTES
+_MAX_CACHE_ENVELOPE_BYTES = _MAX_INDEX_BYTES + 4096
 _VALID_GRADES: frozenset[str] = frozenset({"A", "B", "C", "D", "F"})
 
 _GRADE_RULES: dict[Grade, tuple[str, Severity]] = {
@@ -153,6 +157,8 @@ def _extract_npm_packages(runner: str, args: Sequence[str]) -> list[str]:
             continue
 
         if after_double_dash:
+            if not subcommand_checked:
+                return []
             positional_pkg = arg
             break
 
@@ -181,9 +187,13 @@ def _extract_npm_packages(runner: str, args: Sequence[str]) -> list[str]:
             subcommand_checked = True
             if arg.lower() in _NPM_SUBCOMMANDS:
                 continue
+            return []
 
         positional_pkg = arg
         break
+
+    if not subcommand_checked:
+        return []
 
     packages = list(explicit_pkgs)
     if positional_pkg is not None:
@@ -207,6 +217,8 @@ def _extract_pypi_packages(runner: str, args: Sequence[str]) -> list[str]:
             continue
 
         if after_double_dash:
+            if not subcommand_checked:
+                return []
             positional_pkg = arg
             break
 
@@ -241,9 +253,13 @@ def _extract_pypi_packages(runner: str, args: Sequence[str]) -> list[str]:
             subcommand_checked = True
             if arg.lower() == "run":
                 continue
+            return []
 
         positional_pkg = arg
         break
+
+    if not subcommand_checked:
+        return []
 
     packages = list(explicit_pkgs)
     if positional_pkg is not None:
@@ -338,89 +354,6 @@ def infer_candidate_ids(cfg: ServerConfig) -> tuple[str, ...]:
     return tuple(candidates)
 
 
-def _validate_registry_url(url: str) -> str:
-    """Validate an HTTP(S) registry URL, rejecting localhost and non-global IP literals."""
-    if not isinstance(url, str):
-        raise ValueError("Registry URL must be a string")
-    cleaned = url.strip()
-    if not cleaned:
-        raise ValueError("Registry URL must not be empty")
-    try:
-        parsed = urlsplit(cleaned)
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(redact_text(f"Invalid registry URL: {exc}")) from exc
-
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(
-            redact_text(f"Unsupported registry URL scheme: {scheme or '<missing>'}")
-        )
-    if port == 0:
-        raise ValueError("Registry URL has invalid port 0")
-
-    host = parsed.hostname
-    if not host:
-        raise ValueError("Registry URL missing hostname")
-    cleaned_host = host.lower().rstrip(".").strip("[]")
-    if cleaned_host == "localhost" or cleaned_host.endswith(".localhost"):
-        raise ValueError(redact_text(f"Refusing to fetch registry from localhost: {cleaned_host}"))
-
-    try:
-        ip = ipaddress.ip_address(cleaned_host)
-    except ValueError:
-        return cleaned
-
-    is_global = (
-        ip.ipv4_mapped.is_global
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
-        else ip.is_global
-    )
-    if not is_global:
-        raise ValueError(
-            redact_text(f"Refusing to fetch registry from non-global IP: {cleaned_host}")
-        )
-    return cleaned
-
-
-class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """HTTP redirect handler that validates every redirect target against SSRF rules."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved_url = urljoin(req.full_url, newurl)
-        _validate_registry_url(resolved_url)
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
-
-
-def _default_http_fetcher(
-    url: str,
-    headers: Mapping[str, str],
-    timeout_s: float,
-) -> bytes:
-    validated_url = _validate_registry_url(url)
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler())
-    opener.add_handler(_ValidatingRedirectHandler())
-    opener.add_handler(urllib.request.HTTPErrorProcessor())
-    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-
-    request = urllib.request.Request(validated_url, headers=dict(headers), method="GET")
-    with opener.open(request, timeout=timeout_s) as response:
-        payload: bytes = response.read(_MAX_INDEX_BYTES + 1)
-    if len(payload) > _MAX_INDEX_BYTES:
-        raise ValueError(f"Registry response exceeds {_MAX_INDEX_BYTES} byte limit")
-    return payload
-
-
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -472,6 +405,8 @@ def _parse_entry(item: object) -> RegistryEntry | None:
 
     raw_score = item.get("score")
     if not isinstance(raw_score, int) or isinstance(raw_score, bool):
+        return None
+    if not (0 <= raw_score <= 100):
         return None
 
     raw_drift_count = item.get("drift_count", 0)
@@ -569,6 +504,51 @@ class TrustRegistryClient:
         return cls.from_dict(payload)
 
     @classmethod
+    def _read_cache_envelope(
+        cls,
+        cache_path: Path,
+        expected_url: str,
+        cache_ttl_s: float,
+    ) -> TrustRegistryClient | None:
+        try:
+            if cache_path.is_symlink():
+                return None
+            with cache_path.open("rb") as handle:
+                fd_stat = os.fstat(handle.fileno())
+                if not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_size > _MAX_CACHE_ENVELOPE_BYTES:
+                    return None
+                raw_bytes = handle.read(_MAX_CACHE_ENVELOPE_BYTES + 1)
+            if len(raw_bytes) > _MAX_CACHE_ENVELOPE_BYTES:
+                return None
+            envelope: object = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+        if not isinstance(envelope, Mapping):
+            return None
+        if envelope.get("url") != expected_url:
+            return None
+
+        fetched_at = envelope.get("fetched_at")
+        if (
+            isinstance(fetched_at, bool)
+            or not isinstance(fetched_at, (int, float))
+            or not math.isfinite(fetched_at)
+        ):
+            return None
+        age_s = time.time() - float(fetched_at)
+        if not (0 <= age_s < cache_ttl_s):
+            return None
+
+        cached_payload = envelope.get("payload")
+        if not isinstance(cached_payload, Mapping):
+            return None
+        try:
+            return cls.from_dict(cached_payload)
+        except ValueError:
+            return None
+
+    @classmethod
     def from_url(
         cls,
         url: str,
@@ -579,29 +559,51 @@ class TrustRegistryClient:
         fetcher: HttpFetcher | None = None,
     ) -> TrustRegistryClient:
         """Fetch a registry index over HTTP(S) with SSRF validation and optional disk cache."""
-        validated_url = _validate_registry_url(url)
+        validated_url = validate_http_url(url)
+        validated_timeout = _validate_timeout(timeout_s)
+        if (
+            isinstance(cache_ttl_s, bool)
+            or not isinstance(cache_ttl_s, (int, float))
+            or not math.isfinite(cache_ttl_s)
+            or cache_ttl_s < 0
+        ):
+            raise ValueError(
+                redact_text(
+                    f"cache_ttl_s must be a non-negative finite number, got {cache_ttl_s!r}"
+                )
+            )
 
-        if cache_path is not None and cache_ttl_s > 0:
+        if cache_path is not None and cache_ttl_s > 0 and not cache_path.is_symlink():
             try:
                 st = cache_path.stat()
             except OSError:
                 st = None
-            if st is not None and stat.S_ISREG(st.st_mode):
+            if (
+                st is not None
+                and stat.S_ISREG(st.st_mode)
+                and st.st_size <= _MAX_CACHE_ENVELOPE_BYTES
+            ):
                 age_s = time.time() - st.st_mtime
-                if age_s < cache_ttl_s:
-                    try:
-                        return cls.from_path(cache_path)
-                    except (OSError, ValueError):
-                        pass
+                if 0 <= age_s < cache_ttl_s:
+                    cached_client = cls._read_cache_envelope(
+                        cache_path, validated_url, cache_ttl_s
+                    )
+                    if cached_client is not None:
+                        return cached_client
 
-        active_fetcher = _default_http_fetcher if fetcher is None else fetcher
+        active_fetcher = default_http_fetch if fetcher is None else fetcher
         headers = {
             "User-Agent": RESEARCH_USER_AGENT,
             "Accept": "application/json",
         }
-        raw_bytes = active_fetcher(validated_url, headers, timeout_s)
+        raw_bytes = active_fetcher(validated_url, headers, validated_timeout)
         if len(raw_bytes) > _MAX_INDEX_BYTES:
-            raise ValueError(f"Registry response exceeds {_MAX_INDEX_BYTES} byte limit")
+            raise ValueError(
+                redact_text(
+                    f"Response from {validated_url} exceeded maximum size of "
+                    f"{_MAX_INDEX_BYTES} bytes"
+                )
+            )
 
         try:
             payload: object = json.loads(raw_bytes.decode("utf-8"))
@@ -614,8 +616,14 @@ class TrustRegistryClient:
             raise ValueError("Registry index payload must be a JSON object")
 
         client = cls.from_dict(payload)
-        if cache_path is not None:
-            _write_bytes_atomic(cache_path, raw_bytes)
+        if cache_path is not None and not cache_path.is_symlink():
+            envelope = {
+                "url": validated_url,
+                "fetched_at": time.time(),
+                "payload": payload,
+            }
+            with contextlib.suppress(OSError):
+                _write_bytes_atomic(cache_path, json.dumps(envelope).encode("utf-8"))
         return client
 
     def lookup(self, cfg: ServerConfig) -> RegistryEntry | None:

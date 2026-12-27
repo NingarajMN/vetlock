@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import sys
@@ -2781,7 +2782,8 @@ def test_scan_registry_missing_corrupt_and_url_cache(
     assert missing_payload["errors"][0]["target_kind"] == "config"
 
     # 2. Corrupt registry fails closed with exit 3 under --ci and redacts secrets.
-    bad_registry = tmp_path / "corrupt.json"
+    secret_tok = "ghp_" + "C" * 36
+    bad_registry = tmp_path / f"corrupt_{secret_tok}.json"
     bad_registry.write_text("{not-json", encoding="utf-8")
     res_corrupt = runner.invoke(
         app,
@@ -2791,8 +2793,10 @@ def test_scan_registry_missing_corrupt_and_url_cache(
     corrupt_payload = json.loads(res_corrupt.stdout)
     assert corrupt_payload["coverage"]["configs_failed"] == 1
     assert len(corrupt_payload["errors"]) == 1
+    assert secret_tok not in res_corrupt.stdout
+    assert "ghp_…" in res_corrupt.stdout
 
-    # 3. HTTP(S) registry URL resolves cache_path via Path.home() at runtime.
+    # 3. HTTP(S) registry URL resolves per-URL cache_path via Path.home() at runtime.
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
@@ -2812,6 +2816,8 @@ def test_scan_registry_missing_corrupt_and_url_cache(
         return TrustRegistryClient({})
 
     monkeypatch.setattr(TrustRegistryClient, "from_url", classmethod(_fake_from_url))
+    registry_url = "https://registry.example.com/index.json"
+    expected_key = hashlib.sha256(registry_url.encode("utf-8")).hexdigest()[:16]
     res_url = runner.invoke(
         app,
         [
@@ -2819,7 +2825,7 @@ def test_scan_registry_missing_corrupt_and_url_cache(
             "--config",
             str(cfg_path),
             "--registry",
-            "https://registry.example.com/index.json",
+            registry_url,
             "--ci",
             "--json",
         ],
@@ -2827,10 +2833,61 @@ def test_scan_registry_missing_corrupt_and_url_cache(
     assert res_url.exit_code == 0, res_url.stderr
     assert seen_calls == [
         (
-            "https://registry.example.com/index.json",
-            fake_home / ".vetlock" / "registry-cache.json",
+            registry_url,
+            fake_home / ".vetlock" / "registry-cache" / f"{expected_key}.json",
         )
     ]
+
+
+def test_scan_registry_url_password_redacted_and_empty_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.observatory import TrustRegistryClient
+
+    cfg_path = _clean_config(tmp_path / "mcp.json")
+    runner = CliRunner()
+    secret_url = "https://user:supersecret@registry.example/index.json"
+
+    def _fail_from_url(
+        cls: type[TrustRegistryClient],
+        url: str,
+        *,
+        cache_path: Path | None = None,
+        cache_ttl_s: float = 3600.0,
+        timeout_s: float = 15.0,
+        fetcher: object = None,
+    ) -> TrustRegistryClient:
+        _ = (cls, cache_path, cache_ttl_s, timeout_s, fetcher)
+        raise OSError(f"Failed to fetch {url}")
+
+    monkeypatch.setattr(TrustRegistryClient, "from_url", classmethod(_fail_from_url))
+
+    for fmt_args in ([], ["--json"], ["--sarif"]):
+        res = runner.invoke(
+            app,
+            ["scan", "--config", str(cfg_path), "--registry", secret_url, "--ci", *fmt_args],
+        )
+        assert res.exit_code == 3
+        assert "supersecret" not in res.stdout
+        assert "supersecret" not in res.stderr
+
+    for empty_val in ("", "   "):
+        res_empty = runner.invoke(
+            app,
+            ["scan", "--config", str(cfg_path), "--registry", empty_val, "--ci", "--json"],
+        )
+        assert res_empty.exit_code == 3
+        empty_payload = json.loads(res_empty.stdout)
+        assert empty_payload["coverage"]["configs_failed"] == 1
+        assert "empty" in empty_payload["errors"][0]["message"].lower()
+
+
+def test_pin_rejects_unknown_registry_option(tmp_path: Path) -> None:
+    index_path = _write_json(tmp_path / "index.json", {"targets": []})
+    result = CliRunner().invoke(app, ["pin", "--registry", str(index_path)])
+    assert result.exit_code == 2
+    assert "--registry" in result.stderr
 
 
 def test_observatory_harvest_cli_json_text_and_errors(
@@ -2950,7 +3007,7 @@ def test_observatory_harvest_cli_json_text_and_errors(
     assert "--max-pages" in res_bad_pages.stderr
 
     # Invalid --timeout -> exit 2.
-    for bad_timeout in ("0", "-1", "nan", "inf"):
+    for bad_timeout in ("0", "-1", "30.1", "nan", "inf"):
         res_bad_timeout = runner.invoke(
             app,
             [

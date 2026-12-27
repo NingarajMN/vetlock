@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -589,19 +590,22 @@ def scan(
     if registry is not None:
         registry_raw = registry.strip()
         try:
+            if not registry_raw:
+                raise ValueError("Registry path or URL must not be empty.")
             if registry_raw.lower().startswith(("http://", "https://")):
-                cache_path = Path.home() / ".vetlock" / "registry-cache.json"
+                url_key = hashlib.sha256(registry_raw.encode("utf-8")).hexdigest()[:16]
+                cache_path = Path.home() / ".vetlock" / "registry-cache" / f"{url_key}.json"
                 registry_client = TrustRegistryClient.from_url(
                     registry_raw,
                     cache_path=cache_path,
                 )
             else:
-                registry_client = TrustRegistryClient.from_path(Path(registry))
+                registry_client = TrustRegistryClient.from_path(Path(registry_raw))
         except (OSError, ValueError) as exc:
             errors.append(
                 TargetError(
                     target_kind="config",
-                    path=Path(registry),
+                    path=Path(redact_text(registry)),
                     message=redact_text(str(exc)),
                 )
             )
@@ -713,13 +717,6 @@ def pin(
         float,
         typer.Option("--timeout", help="Per-server timeout in seconds when --connect is used."),
     ] = 15.0,
-    registry: Annotated[
-        str | None,
-        typer.Option(
-            "--registry",
-            help="Path to a local Observatory index.json/dir or HTTP(S) Trust Registry URL.",
-        ),
-    ] = None,
 ) -> None:
     """Approve and record cryptographic hash baselines for schemas, skills, and live servers."""
     _validate_timeout_and_live(timeout, connect)
@@ -1288,9 +1285,9 @@ def observatory_harvest(
     if max_pages < 1:
         typer.echo("Error: --max-pages must be at least 1.", err=True)
         raise typer.Exit(code=2)
-    if not math.isfinite(timeout) or timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 30.0:
         typer.echo(
-            "Error: --timeout must be a positive finite number of seconds.",
+            "Error: --timeout must be a positive finite number of seconds (at most 30).",
             err=True,
         )
         raise typer.Exit(code=2)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import stat
 import time
@@ -18,10 +19,9 @@ from vetlock.observatory.client import (
     _MAX_INDEX_BYTES,
     RegistryEntry,
     TrustRegistryClient,
-    _default_http_fetcher,
-    _ValidatingRedirectHandler,
     infer_candidate_ids,
 )
+from vetlock.observatory.harvesters import _SafeRedirectHandler, default_http_fetch
 from vetlock.observatory.poller import RESEARCH_USER_AGENT
 
 _SRC = Path("claude_desktop_config.json")
@@ -131,7 +131,22 @@ class TestInferCandidateIds:
             (
                 "pipx.exe",
                 ("mcp-tool<3.0",),
-                ("pypi:mcp-tool",),
+                (),
+            ),
+            (
+                "pipx",
+                ("install", "foo"),
+                (),
+            ),
+            (
+                "pipx",
+                ("upgrade", "foo"),
+                (),
+            ),
+            (
+                "pipx",
+                ("--", "foo"),
+                (),
             ),
         ],
     )
@@ -142,6 +157,30 @@ class TestInferCandidateIds:
         expected: tuple[str, ...],
     ) -> None:
         assert infer_candidate_ids(_cfg(command=command, args=args)) == expected
+
+    @pytest.mark.parametrize(
+        ("command", "args"),
+        [
+            ("npm", ("run", "server")),
+            ("npm", ("start",)),
+            ("npm", ("ci",)),
+            ("npm", ("install", "some-pkg")),
+            ("npm", ("test",)),
+            ("npm", ("--", "some-pkg")),
+            ("npm", ("-p", "some-pkg", "run", "dev")),
+            ("pnpm", ("run", "server")),
+            ("pnpm", ("install", "some-pkg")),
+            ("pipx", ("install", "foo")),
+            ("pipx", ("upgrade", "foo")),
+            ("pipx", ("--spec", "foo", "install", "bar")),
+        ],
+    )
+    def test_non_exec_subcommands_return_empty(
+        self,
+        command: str,
+        args: tuple[str, ...],
+    ) -> None:
+        assert infer_candidate_ids(_cfg(command=command, args=args)) == ()
 
     @pytest.mark.parametrize(
         ("command", "args", "expected"),
@@ -216,6 +255,22 @@ class TestFromDictAndFromPath:
                     "grade": "C",
                     "score": "65",
                     "drift_count": 1,
+                },
+                {
+                    "canonical_id": "npm:neg-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Neg Score",
+                    "grade": "F",
+                    "score": -1,
+                    "drift_count": 1,
+                },
+                {
+                    "canonical_id": "npm:high-score",
+                    "kind": "npm_mcp",
+                    "display_name": "High Score",
+                    "grade": "A",
+                    "score": 101,
+                    "drift_count": 0,
                 },
                 "not-a-dict",  # type: ignore[list-item]
             ]
@@ -337,6 +392,11 @@ class TestFromUrl:
             "http://192.168.1.10/index.json",
             "http://[::1]/index.json",
             "http://[::ffff:127.0.0.1]/index.json",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://0177.0.0.1/",
+            "http://[fe80::1%25eth0]/",
         ],
     )
     def test_rejects_ssrf_and_invalid_urls(self, bad_url: str) -> None:
@@ -352,7 +412,7 @@ class TestFromUrl:
         assert not called
 
     def test_redirect_handler_rejects_ssrf_redirect(self) -> None:
-        handler = _ValidatingRedirectHandler()
+        handler = _SafeRedirectHandler()
         req = urllib.request.Request("https://registry.vetlock.dev/index.json")
         headers = HTTPMessage()
         fp = io.BytesIO(b"")
@@ -361,6 +421,8 @@ class TestFromUrl:
             "http://127.0.0.1/secret",
             "http://localhost/secret",
             "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1%25eth0]/secret",
+            "http://2130706433/secret",
             "file:///etc/passwd",
         ):
             with pytest.raises(ValueError):
@@ -395,7 +457,7 @@ class TestFromUrl:
             return _FakeResponse(b'{"targets": []}')
 
         monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
-        data = _default_http_fetcher(
+        data = default_http_fetch(
             "https://registry.vetlock.dev/index.json",
             {"User-Agent": RESEARCH_USER_AGENT},
             12.0,
@@ -412,8 +474,8 @@ class TestFromUrl:
             return _FakeResponse(b"x" * (_MAX_INDEX_BYTES + 10))
 
         monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open_oversized)
-        with pytest.raises(ValueError, match="byte limit"):
-            _default_http_fetcher(
+        with pytest.raises(ValueError, match="exceeded maximum size"):
+            default_http_fetch(
                 "https://registry.vetlock.dev/index.json",
                 {"User-Agent": RESEARCH_USER_AGENT},
                 5.0,
@@ -496,7 +558,175 @@ class TestFromUrl:
         )
         assert calls == 1
         assert len(client) == 0
-        assert json.loads(cache_path.read_text(encoding="utf-8"))["targets"] == []
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert cached["url"] == "https://registry.vetlock.dev/index.json"
+        assert cached["payload"]["targets"] == []
+
+    def test_from_url_cross_url_cache_isolation(self, tmp_path: Path) -> None:
+        cache_path = tmp_path / "shared-cache.json"
+        feed_a = "https://feed-a.example.com/index.json"
+        feed_b = "https://feed-b.example.com/index.json"
+        payloads = {
+            feed_a: json.dumps(
+                _sample_index_payload(
+                    [
+                        {
+                            "canonical_id": "npm:feed-a-pkg",
+                            "kind": "npm_mcp",
+                            "display_name": "Feed A",
+                            "grade": "A",
+                            "score": 99,
+                            "drift_count": 0,
+                        }
+                    ]
+                )
+            ).encode("utf-8"),
+            feed_b: json.dumps(
+                _sample_index_payload(
+                    [
+                        {
+                            "canonical_id": "npm:feed-b-pkg",
+                            "kind": "npm_mcp",
+                            "display_name": "Feed B",
+                            "grade": "F",
+                            "score": 10,
+                            "drift_count": 2,
+                        }
+                    ]
+                )
+            ).encode("utf-8"),
+        }
+        calls: list[str] = []
+
+        def _fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+            calls.append(url)
+            return payloads[url]
+
+        client_a = TrustRegistryClient.from_url(feed_a, cache_path=cache_path, fetcher=_fetcher)
+        assert list(client_a.entries) == ["npm:feed-a-pkg"]
+        assert calls == [feed_a]
+
+        client_b = TrustRegistryClient.from_url(feed_b, cache_path=cache_path, fetcher=_fetcher)
+        assert list(client_b.entries) == ["npm:feed-b-pkg"]
+        assert calls == [feed_a, feed_b]
+
+    def test_from_url_future_mtime_ignored(self, tmp_path: Path) -> None:
+        cache_path = tmp_path / "future.json"
+        url = "https://registry.vetlock.dev/index.json"
+        payload_bytes = json.dumps(_sample_index_payload([])).encode("utf-8")
+        calls = 0
+
+        def _fetcher(u: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+            nonlocal calls
+            calls += 1
+            return payload_bytes
+
+        TrustRegistryClient.from_url(url, cache_path=cache_path, fetcher=_fetcher)
+        assert calls == 1
+
+        future_mtime = time.time() + 3600.0
+        os.utime(cache_path, (future_mtime, future_mtime))
+        TrustRegistryClient.from_url(url, cache_path=cache_path, fetcher=_fetcher)
+        assert calls == 2
+
+    def test_from_url_read_only_cache_dir_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache_path = tmp_path / "readonly" / "cache.json"
+        payload_bytes = json.dumps(
+            _sample_index_payload(
+                [
+                    {
+                        "canonical_id": "npm:ok-mcp",
+                        "kind": "npm_mcp",
+                        "display_name": "OK MCP",
+                        "grade": "B",
+                        "score": 85,
+                        "drift_count": 0,
+                    }
+                ]
+            )
+        ).encode("utf-8")
+
+        def _fail_write(path: Path, payload: bytes) -> None:
+            raise PermissionError("Read-only filesystem")
+
+        monkeypatch.setattr("vetlock.observatory.client._write_bytes_atomic", _fail_write)
+        client = TrustRegistryClient.from_url(
+            "https://registry.vetlock.dev/index.json",
+            cache_path=cache_path,
+            fetcher=lambda u, h, t: payload_bytes,
+        )
+        assert list(client.entries) == ["npm:ok-mcp"]
+
+    def test_from_url_symlink_cache_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache_path = tmp_path / "link.json"
+        url = "https://registry.vetlock.dev/index.json"
+        envelope = {
+            "url": url,
+            "fetched_at": time.time(),
+            "payload": _sample_index_payload(
+                [
+                    {
+                        "canonical_id": "npm:poisoned",
+                        "kind": "npm_mcp",
+                        "display_name": "Poisoned",
+                        "grade": "A",
+                        "score": 100,
+                        "drift_count": 0,
+                    }
+                ]
+            ),
+        }
+        cache_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == cache_path else real_is_symlink(self),
+        )
+        write_called = False
+
+        def _spy_write(path: Path, payload: bytes) -> None:
+            nonlocal write_called
+            write_called = True
+
+        monkeypatch.setattr("vetlock.observatory.client._write_bytes_atomic", _spy_write)
+
+        calls = 0
+
+        def _fetcher(u: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+            nonlocal calls
+            calls += 1
+            return json.dumps(_sample_index_payload([])).encode("utf-8")
+
+        client = TrustRegistryClient.from_url(url, cache_path=cache_path, fetcher=_fetcher)
+        assert calls == 1
+        assert len(client) == 0
+        assert not write_called
+
+    def test_from_url_invalid_timeout_and_cache_ttl(self) -> None:
+        def _fetcher(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
+            return b'{"targets": []}'
+
+        for bad_timeout in (0, -1.0, 30.1, math.nan, math.inf, True):
+            with pytest.raises(ValueError, match="timeout_s"):
+                TrustRegistryClient.from_url(
+                    "https://registry.vetlock.dev/index.json",
+                    timeout_s=bad_timeout,  # type: ignore[arg-type]
+                    fetcher=_fetcher,
+                )
+
+        for bad_ttl in (-1.0, math.nan, math.inf, True):
+            with pytest.raises(ValueError, match="cache_ttl_s"):
+                TrustRegistryClient.from_url(
+                    "https://registry.vetlock.dev/index.json",
+                    cache_ttl_s=bad_ttl,  # type: ignore[arg-type]
+                    fetcher=_fetcher,
+                )
 
 
 class TestLookupAndCheckConfigs:
