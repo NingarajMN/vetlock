@@ -7,7 +7,9 @@ import importlib.util
 import inspect
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+import tempfile
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -48,6 +50,32 @@ _SAFE_FALLBACK_ENV_VARS: tuple[str, ...] = (
     "PYTHONUTF8",
     "PYTHONIOENCODING",
 )
+_BLOCKED_STDIO_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "BASH_ENV",
+        "ENV",
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "WINDIR",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    }
+)
 
 
 def _build_stdio_env(stdio_mod: ModuleType, extra_env: Mapping[str, str]) -> dict[str, str]:
@@ -62,7 +90,45 @@ def _build_stdio_env(stdio_mod: ModuleType, extra_env: Mapping[str, str]) -> dic
             value = os.environ.get(key)
             if value is not None and not value.startswith("()"):
                 base_env[key] = value
-    return {**base_env, **extra_env}
+    safe_extra = {
+        key: value
+        for key, value in extra_env.items()
+        if key.upper() not in _BLOCKED_STDIO_ENV_VARS
+    }
+    return {**base_env, **safe_extra}
+
+
+def _resolve_existing_file(raw: str, base_dirs: Sequence[Path]) -> str:
+    """Resolve raw against base_dirs when it points to an existing relative file."""
+    if not raw or raw.startswith("-"):
+        return raw
+    try:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return raw
+        for base in base_dirs:
+            resolved = base / candidate
+            if resolved.is_file():
+                return str(resolved.resolve())
+    except (OSError, ValueError):
+        return raw
+    return raw
+
+
+def _resolve_stdio_paths(cfg: ServerConfig) -> tuple[str, list[str]]:
+    """Resolve relative script/binary paths before spawning in an isolated temp cwd."""
+    assert cfg.command is not None
+    source_parent = cfg.source.parent
+    cwd_path = Path.cwd()
+    base_dirs = [source_parent]
+    if cwd_path != source_parent:
+        base_dirs.append(cwd_path)
+
+    command = cfg.command
+    if "/" in command or "\\" in command:
+        command = _resolve_existing_file(command, base_dirs)
+    args = [_resolve_existing_file(arg, base_dirs) for arg in cfg.args]
+    return command, args
 
 
 class LiveDependencyError(RuntimeError):
@@ -295,6 +361,7 @@ async def fetch_tools_with_info(
     network_policy: NetworkPolicy = "local_approved",
     allow_http: bool = True,
     resolver: DnsResolver | None = None,
+    cwd: Path | None = None,
 ) -> tuple[list[ToolDef], str | None]:
     """Connect to an MCP server and return ``(tools, serverInfo.version)``."""
     if not is_live_available():
@@ -394,12 +461,25 @@ async def fetch_tools_with_info(
                                 session, cfg, paginated_params_cls
                             )
 
-            params = stdio_params_cls(
-                command=cfg.command,
-                args=list(cfg.args),
-                env=_build_stdio_env(stdio_mod, cfg.env),
-            )
-            with open(os.devnull, "w", encoding="utf-8") as devnull:
+            with contextlib.ExitStack() as stack:
+                if cwd is None:
+                    tmp_cwd = stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="vetlock-mcp-cwd-")
+                    )
+                    effective_cwd: Path | str = tmp_cwd
+                    command, args = _resolve_stdio_paths(cfg)
+                else:
+                    assert cfg.command is not None
+                    effective_cwd = cwd
+                    command = cfg.command
+                    args = list(cfg.args)
+                params = stdio_params_cls(
+                    command=command,
+                    args=args,
+                    env=_build_stdio_env(stdio_mod, cfg.env),
+                    cwd=effective_cwd,
+                )
+                devnull = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
                 async with stdio_client(params, errlog=devnull) as streams:
                     read_stream, write_stream = streams[0], streams[1]
                     async with client_session_cls(read_stream, write_stream) as session:
@@ -418,6 +498,7 @@ async def fetch_tools(
     network_policy: NetworkPolicy = "local_approved",
     allow_http: bool = True,
     resolver: DnsResolver | None = None,
+    cwd: Path | None = None,
 ) -> list[ToolDef]:
     """Explicitly connect to a configured MCP server and return its advertised tools."""
     tools, _ = await fetch_tools_with_info(
@@ -426,5 +507,6 @@ async def fetch_tools(
         network_policy=network_policy,
         allow_http=allow_http,
         resolver=resolver,
+        cwd=cwd,
     )
     return tools

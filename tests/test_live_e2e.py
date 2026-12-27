@@ -47,7 +47,7 @@ def test_live_rugpull_two_stage_e2e(tmp_path: Path) -> None:
     # Stage 1: benign server is pinned cleanly.
     pin_result = runner.invoke(
         app,
-        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(cfg_path), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert pin_result.exit_code == 0, pin_result.stderr
     assert pins_path.exists()
@@ -66,6 +66,7 @@ def test_live_rugpull_two_stage_e2e(tmp_path: Path) -> None:
             "--config",
             str(cfg_path),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -101,7 +102,17 @@ def test_live_hang_server_exits_3_under_ci(
     )
     result = CliRunner().invoke(
         app,
-        ["scan", "--config", str(cfg_path), "--connect", "--timeout", "2", "--ci", "--json"],
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--yes",
+            "--timeout",
+            "2",
+            "--ci",
+            "--json",
+        ],
     )
 
     assert result.exit_code == 3
@@ -133,7 +144,7 @@ def test_live_poisoned_server_refused_by_pin_and_blocked_by_scan_ci(
 
     pin_result = runner.invoke(
         app,
-        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(cfg_path), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert pin_result.exit_code == 1
     assert not pins_path.exists()
@@ -143,7 +154,7 @@ def test_live_poisoned_server_refused_by_pin_and_blocked_by_scan_ci(
 
     scan_result = runner.invoke(
         app,
-        ["scan", "--config", str(cfg_path), "--connect", "--ci", "--json"],
+        ["scan", "--config", str(cfg_path), "--connect", "--yes", "--ci", "--json"],
     )
     assert scan_result.exit_code == 1
     assert "Connecting to 1 server(s); this launches:" in scan_result.stderr
@@ -172,7 +183,17 @@ def test_live_mixed_benign_and_hang_sarif_pure_stdout(
 
     result = CliRunner().invoke(
         app,
-        ["scan", "--config", str(cfg_path), "--connect", "--timeout", "10", "--ci", "--sarif"],
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--yes",
+            "--timeout",
+            "10",
+            "--ci",
+            "--sarif",
+        ],
     )
 
     assert result.exit_code == 3

@@ -25,6 +25,7 @@ from vetlock.checks.classifier import (
     get_load_error,
     load_default_classifier,
 )
+from vetlock.consent import collect_connect_consent
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
 from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
@@ -307,23 +308,6 @@ def _resolve_classifier(ml: bool) -> InjectionClassifier | None:
     return classifier
 
 
-def _format_connect_notice(configs: Sequence[ServerConfig]) -> str:
-    """Build a redacted stderr notice listing up to 5 server commands or URLs."""
-    descriptions: list[str] = []
-    for cfg in configs[:5]:
-        if cfg.transport == "http" and cfg.url:
-            descriptions.append(cfg.url)
-        elif cfg.command:
-            cmd = f"{cfg.command} {' '.join(cfg.args)}".strip()
-            descriptions.append(cmd)
-        else:
-            descriptions.append("<unconfigured>")
-    preview = ", ".join(descriptions)
-    if len(configs) > 5:
-        preview = f"{preview}, ... (+{len(configs) - 5} more)"
-    return redact_text(f"Connecting to {len(configs)} server(s); this launches: {preview}")
-
-
 def _run_evaluation(
     *,
     configs: Sequence[ServerConfig],
@@ -335,23 +319,69 @@ def _run_evaluation(
     classifier: InjectionClassifier | None,
     connect: bool,
     timeout: float,
+    yes: bool = False,
+    servers: Sequence[str] | None = None,
 ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
     """Execute offline or live scan evaluation."""
     if connect:
-        if configs:
-            typer.echo(_format_connect_notice(configs), err=True)
-        return asyncio.run(
-            run_live_scan(
-                configs=configs,
-                schemas=schemas,
-                skills=skills,
-                errors=errors,
-                warnings=warnings,
-                pins=pins,
-                classifier=classifier,
-                timeout_s=timeout,
+        all_errors = list(errors)
+        all_warnings = list(warnings)
+        target_configs = list(configs)
+        if target_configs and servers:
+            allowed = {name.strip() for name in servers if name.strip()}
+            target_configs = [
+                cfg for cfg in target_configs if cfg.name in allowed or cfg.key in allowed
+            ]
+            if not target_configs:
+                all_warnings.append(
+                    redact_text(
+                        "No discovered MCP server matched --server filter: "
+                        + ", ".join(sorted(allowed))
+                    )
+                )
+
+        approved: list[ServerConfig] = []
+        if target_configs:
+            approved, declined = collect_connect_consent(
+                target_configs,
+                auto_approve=yes,
             )
+            for cfg in declined:
+                all_errors.append(
+                    TargetError(
+                        target_kind="config",
+                        path=cfg.source,
+                        message=redact_text(
+                            f"User declined live connection to {redact_text(cfg.key)} "
+                            "(pass --yes to approve non-interactively)"
+                        ),
+                    )
+                )
+
+        if approved:
+            return asyncio.run(
+                run_live_scan(
+                    configs=approved,
+                    schemas=schemas,
+                    skills=skills,
+                    errors=all_errors,
+                    warnings=all_warnings,
+                    pins=pins,
+                    classifier=classifier,
+                    timeout_s=timeout,
+                )
+            )
+
+        report = run_offline_scan(
+            configs=(),
+            schemas=schemas,
+            skills=skills,
+            errors=all_errors,
+            warnings=all_warnings,
+            pins=pins,
+            classifier=classifier,
         )
+        return report, {}
     report = run_offline_scan(
         configs=configs,
         schemas=schemas,
@@ -514,6 +544,24 @@ def scan(
             help="Explicitly connect to configured MCP servers and inspect live tools/list.",
         ),
     ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "--dangerously-run-mcp-servers",
+            help=(
+                "Approve connecting to all discovered MCP servers without interactive "
+                "prompts (for CI/automation)."
+            ),
+        ),
+    ] = False,
+    server: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--server",
+            help="Server name or key to connect to under --connect (repeatable).",
+        ),
+    ] = None,
     pins: Annotated[
         Path | None,
         typer.Option("--pins", help="Path to a PinStore JSON baseline file to diff against."),
@@ -620,6 +668,8 @@ def scan(
         classifier=classifier,
         connect=connect,
         timeout=timeout,
+        yes=yes,
+        servers=server,
     )
 
     if registry_client is not None and configs:
@@ -692,6 +742,24 @@ def pin(
             help="Explicitly connect to configured MCP servers to pin live tools/list.",
         ),
     ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "--dangerously-run-mcp-servers",
+            help=(
+                "Approve connecting to all discovered MCP servers without interactive "
+                "prompts (for CI/automation)."
+            ),
+        ),
+    ] = False,
+    server: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--server",
+            help="Server name or key to connect to under --connect (repeatable).",
+        ),
+    ] = None,
     ml: Annotated[
         bool,
         typer.Option(
@@ -741,6 +809,8 @@ def pin(
         classifier=classifier,
         connect=connect,
         timeout=timeout,
+        yes=yes,
+        servers=server,
     )
 
     total_scanned = (

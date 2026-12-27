@@ -45,10 +45,12 @@ def _make_fake_mcp_modules(
             command: str,
             args: list[str] | None = None,
             env: dict[str, str] | None = None,
+            cwd: str | Path | None = None,
         ) -> None:
             self.command = command
             self.args = args or []
             self.env = env
+            self.cwd = cwd
 
     @asynccontextmanager
     async def _default_stdio_client(
@@ -1034,3 +1036,143 @@ async def test_fetch_tools_with_info_captures_server_version(
     # fetch_tools keeps returning list[ToolDef] unchanged.
     plain_tools = await fetch_tools(cfg)
     assert [t.name for t in plain_tools] == ["ping"]
+
+
+async def test_build_stdio_env_blocks_dangerous_override_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.mcp_client import _BLOCKED_STDIO_ENV_VARS, _build_stdio_env
+
+    stdio_mod = types.ModuleType("mcp.client.stdio")
+    stdio_mod.get_default_environment = lambda: {  # type: ignore[attr-defined]
+        "PATH": "/usr/bin",
+        "HOME": "/home/trusted",
+    }
+    monkeypatch.setenv("PATH", "/usr/bin")
+    extra_env = {
+        "LD_PRELOAD": "/tmp/evil.so",
+        "ld_preload": "/tmp/evil-lower.so",
+        "NODE_OPTIONS": "--require /tmp/evil.js",
+        "PYTHONPATH": "/tmp/evil-py",
+        "pythonstartup": "/tmp/evil_startup.py",
+        "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        "BASH_ENV": "/tmp/evil.sh",
+        "PATH": "/tmp/evil-bin",
+        "path": "/tmp/evil-bin-lower",
+        "HOME": "/tmp/evil-home",
+        "APPDATA": "/tmp/evil-appdata",
+        "SAFE_CUSTOM_VAR": "allowed-value",
+    }
+
+    env = _build_stdio_env(stdio_mod, extra_env)
+
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"] == "/home/trusted"
+    assert env["SAFE_CUSTOM_VAR"] == "allowed-value"
+    for blocked in (
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+    ):
+        assert blocked not in env
+    assert "ld_preload" not in env
+    assert "pythonstartup" not in env
+    assert "path" not in env
+    assert "APPDATA" not in env
+    assert "LD_PRELOAD" in _BLOCKED_STDIO_ENV_VARS
+    assert "NODE_OPTIONS" in _BLOCKED_STDIO_ENV_VARS
+    assert "PYTHONPATH" in _BLOCKED_STDIO_ENV_VARS
+    assert "PATH" in _BLOCKED_STDIO_ENV_VARS
+
+
+async def test_fetch_tools_stdio_uses_isolated_temp_cwd_and_resolves_relative_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "cfg_dir"
+    src_dir.mkdir()
+    src_script = src_dir / "rel_server.py"
+    src_script.write_text("# cfg-dir script\n", encoding="utf-8")
+
+    cwd_dir = tmp_path / "host_cwd"
+    cwd_dir.mkdir()
+    cwd_script = cwd_dir / "cwd_server.py"
+    cwd_script.write_text("# cwd script\n", encoding="utf-8")
+    rel_bin = cwd_dir / "bin" / "my_mcp"
+    rel_bin.parent.mkdir()
+    rel_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+
+    captured: list[dict[str, Any]] = []
+
+    @asynccontextmanager
+    async def _capturing_stdio(params: Any, errlog: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+        _ = errlog
+        cwd_path = Path(params.cwd)
+        captured.append(
+            {
+                "command": params.command,
+                "args": list(params.args),
+                "cwd": cwd_path,
+                "cwd_exists_inside": cwd_path.is_dir(),
+                "cwd_entries": list(cwd_path.iterdir()),
+            }
+        )
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    _install_modules(
+        monkeypatch,
+        _make_fake_mcp_modules(session_factory=_Session, stdio_client_fn=_capturing_stdio),
+    )
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="rel",
+        source=src_dir / "mcp.json",
+        command="bin/my_mcp",
+        args=("rel_server.py", "cwd_server.py", "--flag", "not-a-file"),
+    )
+    await fetch_tools(cfg)
+
+    info = captured[-1]
+    assert info["cwd_exists_inside"] is True
+    assert info["cwd_entries"] == []
+    assert info["cwd"].resolve() != cwd_dir.resolve()
+    assert info["cwd"].resolve() != src_dir.resolve()
+    assert "vetlock-mcp-cwd-" in info["cwd"].name
+    assert not info["cwd"].exists()
+    assert info["command"] == str(rel_bin.resolve())
+    assert info["args"] == [
+        str(src_script.resolve()),
+        str(cwd_script.resolve()),
+        "--flag",
+        "not-a-file",
+    ]
+
+    # Explicit cwd is respected verbatim without overriding with a temp dir.
+    custom_cwd = tmp_path / "custom_cwd"
+    custom_cwd.mkdir()
+    await fetch_tools(cfg, cwd=custom_cwd)
+    assert captured[-1]["cwd"] == custom_cwd
+    assert captured[-1]["command"] == "bin/my_mcp"
+    assert captured[-1]["args"] == ["rel_server.py", "cwd_server.py", "--flag", "not-a-file"]

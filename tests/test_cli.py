@@ -748,20 +748,164 @@ def test_scan_connect_notice_on_stderr_only_and_pure_json_sarif_stdout(
     monkeypatch.setattr("vetlock.cli.run_live_scan", _fake_live_scan)
     runner = CliRunner()
 
-    res_json = runner.invoke(app, ["scan", "--config", str(cfg_path), "--connect", "--json"])
+    res_json = runner.invoke(
+        app, ["scan", "--config", str(cfg_path), "--connect", "--yes", "--json"]
+    )
     assert res_json.exit_code == 0
     payload = json.loads(res_json.stdout)
     assert payload["coverage"]["configs_scanned"] == 7
     assert "Connecting to 7 server(s); this launches:" in res_json.stderr
-    assert "(+2 more)" in res_json.stderr
+    assert "more)" not in res_json.stderr
+    for idx in range(7):
+        assert f"custom:srv{idx}" in res_json.stderr
     assert secret_tok not in res_json.stderr
     assert "ghp_…" in res_json.stderr
 
-    res_sarif = runner.invoke(app, ["scan", "--config", str(cfg_path), "--connect", "--sarif"])
+    res_sarif = runner.invoke(
+        app, ["scan", "--config", str(cfg_path), "--connect", "--yes", "--sarif"]
+    )
     assert res_sarif.exit_code == 0
     sarif_payload = json.loads(res_sarif.stdout)
     assert sarif_payload["version"] == "2.1.0"
     assert "Connecting to 7 server(s); this launches:" in res_sarif.stderr
+
+
+def test_scan_and_pin_connect_decline_on_eof_and_no_and_server_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = _write_json(
+        tmp_path / "mcp.json",
+        {
+            "mcpServers": {
+                "benign": {"command": "python", "args": ["benign.py"]},
+                "other": {"command": "python", "args": ["other.py"]},
+            }
+        },
+    )
+    pins_path = tmp_path / "pins.json"
+    launched: list[str] = []
+
+    async def _spy_live_scan(
+        configs: list[ServerConfig] | tuple[ServerConfig, ...] = (),
+        schemas: list[SchemaSnapshot] | tuple[SchemaSnapshot, ...] = (),
+        skills: tuple[object, ...] = (),
+        errors: tuple[object, ...] = (),
+        warnings: tuple[str, ...] = (),
+        skipped: int = 0,
+        *,
+        pins: PinStore | None = None,
+        classifier: object = None,
+        timeout_s: float = 15.0,
+        concurrency: int = 4,
+    ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
+        _ = (schemas, skills, skipped, pins, classifier, timeout_s, concurrency)
+        launched.extend(cfg.name for cfg in configs)
+        fetched = {
+            project_pin_key(cfg.key, cfg.source): (
+                cfg,
+                (
+                    ToolDef(
+                        server_key=cfg.key,
+                        name="ping",
+                        description="Return pong.",
+                        input_schema={"type": "object"},
+                        source=cfg.source,
+                    ),
+                ),
+            )
+            for cfg in configs
+        }
+        return (
+            ScanReport(
+                findings=(),
+                errors=tuple(errors),  # type: ignore[arg-type]
+                warnings=tuple(warnings),
+                coverage=CoverageStats(configs_scanned=len(configs)),
+            ),
+            fetched,
+        )
+
+    monkeypatch.setattr("vetlock.cli.is_live_available", lambda: True)
+    monkeypatch.setattr("vetlock.cli.run_live_scan", _spy_live_scan)
+    runner = CliRunner()
+
+    # 1. scan --connect with EOF declines all, launches 0, exits 3 under --ci.
+    res_scan_eof = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--ci", "--json"],
+        input="",
+    )
+    assert res_scan_eof.exit_code == 3
+    assert launched == []
+    eof_payload = json.loads(res_scan_eof.stdout)
+    assert eof_payload["coverage"]["configs_failed"] == 2
+    assert all(
+        "User declined live connection" in err["message"] for err in eof_payload["errors"]
+    )
+
+    # 2. scan --connect with "n\nn\n" declines all, launches 0, exits 3 under --ci.
+    res_scan_no = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--ci", "--json"],
+        input="n\nn\n",
+    )
+    assert res_scan_no.exit_code == 3
+    assert launched == []
+
+    # 3. pin --connect with EOF and "n" declines all, launches 0, exits 3, saves no pins.
+    res_pin_eof = runner.invoke(
+        app,
+        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        input="",
+    )
+    assert res_pin_eof.exit_code == 3
+    assert launched == []
+    assert not pins_path.exists()
+    assert "User declined live connection" in res_pin_eof.stderr
+
+    res_pin_no = runner.invoke(
+        app,
+        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        input="n\nn\n",
+    )
+    assert res_pin_no.exit_code == 3
+    assert launched == []
+    assert not pins_path.exists()
+
+    # 4. --server benign --yes connects only to benign and skips other.
+    res_filtered = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--server",
+            "benign",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert res_filtered.exit_code == 0
+    assert launched == ["benign"]
+    assert json.loads(res_filtered.stdout)["coverage"]["configs_scanned"] == 1
+
+    # 5. --dangerously-run-mcp-servers works as alias for --yes.
+    launched.clear()
+    res_alias = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--dangerously-run-mcp-servers",
+            "--json",
+        ],
+    )
+    assert res_alias.exit_code == 0
+    assert launched == ["benign", "other"]
 
 
 def test_pin_without_connect_when_only_configs_exist_exits_2_and_skips_save(
@@ -1042,7 +1186,7 @@ def test_pin_failed_connect_skips_save_and_exits_3(
 
     result = CliRunner().invoke(
         app,
-        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(cfg_path), "--connect", "--yes", "--pins", str(pins_path)],
     )
 
     assert result.exit_code == 3
@@ -1093,7 +1237,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
     # 1. Pin benign stage 1 server -> exit 0.
     res_pin_ok = runner.invoke(
         app,
-        ["pin", "--config", str(rugpull_cfg), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(rugpull_cfg), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert res_pin_ok.exit_code == 0, res_pin_ok.stderr
     assert pins_path.exists()
@@ -1106,6 +1250,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(rugpull_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -1136,6 +1281,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(rugpull_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -1149,13 +1295,22 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
     # 4. Poisoned server refused by pin without --force (exit 1), allowed with --force (exit 0).
     res_poison_refused = runner.invoke(
         app,
-        ["pin", "--config", str(poison_cfg), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(poison_cfg), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert res_poison_refused.exit_code == 1
 
     res_poison_forced = runner.invoke(
         app,
-        ["pin", "--config", str(poison_cfg), "--connect", "--pins", str(pins_path), "--force"],
+        [
+            "pin",
+            "--config",
+            str(poison_cfg),
+            "--connect",
+            "--yes",
+            "--pins",
+            str(pins_path),
+            "--force",
+        ],
     )
     assert res_poison_forced.exit_code == 0
 
@@ -1167,6 +1322,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(hang_cfg),
             "--connect",
+            "--yes",
             "--timeout",
             "2",
             "--ci",
@@ -1231,6 +1387,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
         ],
@@ -1267,6 +1424,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
         ],
@@ -1280,6 +1438,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -2068,8 +2227,11 @@ def test_observatory_poll_json_opt_out_and_live_dep_error(
     async def _fake_fetch_tools_with_info(
         cfg: ServerConfig,
         timeout_s: float = 15.0,
+        *,
+        network_policy: str = "local_approved",
+        allow_http: bool = True,
     ) -> tuple[list[ToolDef], str | None]:
-        _ = timeout_s
+        _ = (timeout_s, network_policy, allow_http)
         seen_headers.append(dict(cfg.headers))
         return (
             [
@@ -2131,8 +2293,11 @@ def test_observatory_poll_json_opt_out_and_live_dep_error(
     async def _raise_live_dep(
         cfg: ServerConfig,
         timeout_s: float = 15.0,
+        *,
+        network_policy: str = "local_approved",
+        allow_http: bool = True,
     ) -> tuple[list[ToolDef], str | None]:
-        _ = (cfg, timeout_s)
+        _ = (cfg, timeout_s, network_policy, allow_http)
         raise LiveDependencyError()
 
     monkeypatch.setattr("vetlock.observatory.poller.fetch_tools_with_info", _raise_live_dep)
