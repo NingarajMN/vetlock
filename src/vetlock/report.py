@@ -140,6 +140,54 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
             "block_unpinned is enabled."
         ),
     },
+    "VL501": {
+        "name": "CanaryFileRead",
+        "shortDescription": (
+            "Process accessed a planted honeypot canary file during sandbox execution."
+        ),
+    },
+    "VL502": {
+        "name": "HoneytokenExfiltration",
+        "shortDescription": (
+            "Synthesized honeytoken or canary token appeared in tool output or outbound traffic."
+        ),
+    },
+    "VL503": {
+        "name": "DisallowedNetworkBeacon",
+        "shortDescription": (
+            "Outbound network connection to a non-loopback, non-allowlisted host detected."
+        ),
+    },
+    "VL504": {
+        "name": "SuspiciousProcessExecution",
+        "shortDescription": (
+            "Suspicious process execution observed during sandboxed MCP server run."
+        ),
+    },
+    "VL505": {
+        "name": "StatefulMcpRugPull",
+        "shortDescription": (
+            "MCP server mutated its advertised tools/list definitions mid-session after invocation."
+        ),
+    },
+    "VL601": {
+        "name": "TrustRegistryGradeF",
+        "shortDescription": (
+            "MCP server has Trust Registry Grade F (critical behavioral or drift risk)."
+        ),
+    },
+    "VL602": {
+        "name": "TrustRegistryGradeD",
+        "shortDescription": (
+            "MCP server has Trust Registry Grade D (high behavioral or drift risk)."
+        ),
+    },
+    "VL603": {
+        "name": "TrustRegistryGradeC",
+        "shortDescription": (
+            "MCP server has Trust Registry Grade C (moderate behavioral or drift risk)."
+        ),
+    },
 }
 
 _SEVERITY_STYLES: dict[Severity, str] = {
