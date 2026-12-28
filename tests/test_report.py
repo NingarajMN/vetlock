@@ -50,6 +50,10 @@ def test_rule_catalog_contains_all_v01_rules() -> None:
         "VL601",
         "VL602",
         "VL603",
+        "VL_DRIFT_EXEC",
+        "VL_DRIFT_URL",
+        "VL_DRIFT_IMPERATIVE",
+        "VL_DRIFT_REMOVED",
     }
     assert set(RULE_CATALOG) == expected
     for rule_id, meta in RULE_CATALOG.items():
@@ -237,6 +241,9 @@ def test_json_schema_shape() -> None:
     payload = json.loads(render_json(report))
     assert set(payload.keys()) == {
         "version",
+        "tool_version",
+        "generated_at",
+        "incomplete_scan",
         "coverage",
         "summary",
         "warnings",
@@ -244,6 +251,9 @@ def test_json_schema_shape() -> None:
         "findings",
     }
     assert payload["version"] == 1
+    assert payload["tool_version"] == __version__
+    assert isinstance(payload["generated_at"], str) and "T" in payload["generated_at"]
+    assert payload["incomplete_scan"] is True
     assert payload["coverage"] == {
         "configs_scanned": 2,
         "configs_failed": 0,
@@ -266,6 +276,8 @@ def test_json_schema_shape() -> None:
             "target_kind": "skill",
             "path": str(Path(".claude/skills/x/SKILL.md")),
             "message": "unreadable",
+            "failure_code": None,
+            "is_failure": True,
         }
     ]
     assert len(payload["findings"]) == 2
@@ -278,7 +290,9 @@ def test_json_schema_shape() -> None:
         "source",
         "message",
         "evidence",
+        "fingerprint",
     }
+    assert len(first["fingerprint"]) == 16
     assert first["rule_id"] == "VL104"
     assert first["severity"] == "medium"
     assert first["target_key"] == "cursor:helper"

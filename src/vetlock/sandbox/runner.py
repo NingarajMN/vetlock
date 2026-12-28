@@ -18,8 +18,8 @@ from typing import Any
 from vetlock.mcp_client import (
     LiveDependencyError,
     ServerConnectError,
+    _call_paginated,
     _extract_server_version,
-    _list_tools_page,
     _raise_mapped_error,
     _require_attr,
     is_live_available,
@@ -274,7 +274,7 @@ async def _list_all_tools(
     seen_cursors: set[str] = set()
 
     while True:
-        result = await _list_tools_page(session, cursor, paginated_params_cls)
+        result = await _call_paginated(session.list_tools, cursor, paginated_params_cls)
         raw_tools = getattr(result, "tools", ()) or ()
         for item in raw_tools:
             name = str(getattr(item, "name", ""))

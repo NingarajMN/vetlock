@@ -63,13 +63,20 @@ def project_pin_key(
 
 
 def tool_hash(tool: ToolDef) -> str:
-    """Compute a deterministic SHA-256 digest of a tool's name, description, and schema."""
+    """Compute a deterministic SHA-256 digest of a tool's definition and metadata."""
+    data: dict[str, Any] = {
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": tool.input_schema,
+    }
+    if tool.title is not None:
+        data["title"] = tool.title
+    if tool.output_schema is not None:
+        data["output_schema"] = tool.output_schema
+    if tool.annotations is not None:
+        data["annotations"] = tool.annotations
     payload = json.dumps(
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": tool.input_schema,
-        },
+        data,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
