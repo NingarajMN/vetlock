@@ -32,6 +32,10 @@
   --grade-f-bg: rgba(244, 63, 94, 0.16);
   --grade-f-border: rgba(244, 63, 94, 0.45);
 
+  --grade-u-fg: #cbd5e1;
+  --grade-u-bg: rgba(148, 163, 184, 0.14);
+  --grade-u-border: rgba(148, 163, 184, 0.42);
+
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
@@ -164,7 +168,7 @@ main {
 /* KPI Grid */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
   margin-bottom: 22px;
 }
@@ -185,6 +189,10 @@ main {
 
 .kpi-card-risk {
   border-top: 2px solid var(--grade-f-fg);
+}
+
+.kpi-card-unrated {
+  border-top: 2px solid var(--grade-u-fg);
 }
 
 .kpi-card-drift {
@@ -338,6 +346,12 @@ main {
   background: var(--grade-f-bg);
   border-color: var(--grade-f-border);
   color: var(--grade-f-fg);
+}
+
+.grade-pill-u.is-active {
+  background: var(--grade-u-bg);
+  border-color: var(--grade-u-border);
+  color: var(--grade-u-fg);
 }
 
 /* Status / Empty / Error Panel */
@@ -565,6 +579,17 @@ th[aria-sort="descending"] .sort-indicator::after {
   color: var(--grade-f-fg);
   background: var(--grade-f-bg);
   border-color: var(--grade-f-border);
+}
+
+.grade-U {
+  color: var(--grade-u-fg);
+  background: var(--grade-u-bg);
+  border-color: var(--grade-u-border);
+}
+
+.score-cell-unrated {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .score-cell {

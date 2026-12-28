@@ -42,7 +42,7 @@ __all__ = [
 
 _MAX_INDEX_BYTES = MAX_RESPONSE_BYTES
 _MAX_CACHE_ENVELOPE_BYTES = _MAX_INDEX_BYTES + 4096
-_VALID_GRADES: frozenset[str] = frozenset({"A", "B", "C", "D", "F"})
+_VALID_GRADES: frozenset[str] = frozenset({"A", "B", "C", "D", "F", "U"})
 
 _GRADE_RULES: dict[Grade, tuple[str, Severity]] = {
     "F": ("VL601", Severity.CRITICAL),
@@ -110,7 +110,7 @@ class RegistryEntry:
     kind: str
     display_name: str
     grade: Grade
-    score: int
+    score: int | None
     drift_count: int
     latest_snapshot_at: str | None
 
@@ -415,10 +415,17 @@ def _parse_entry(item: object) -> RegistryEntry | None:
     grade = cast(Grade, raw_grade)
 
     raw_score = item.get("score")
-    if not isinstance(raw_score, int) or isinstance(raw_score, bool):
-        return None
-    if not (0 <= raw_score <= 100):
-        return None
+    score: int | None
+    if grade == "U":
+        if raw_score is not None:
+            return None
+        score = None
+    else:
+        if not isinstance(raw_score, int) or isinstance(raw_score, bool):
+            return None
+        if not (0 <= raw_score <= 100):
+            return None
+        score = raw_score
 
     raw_drift_count = item.get("drift_count", 0)
     if not isinstance(raw_drift_count, int) or isinstance(raw_drift_count, bool):
@@ -435,7 +442,7 @@ def _parse_entry(item: object) -> RegistryEntry | None:
         kind=kind,
         display_name=redact_text(display_name),
         grade=grade,
-        score=raw_score,
+        score=score,
         drift_count=raw_drift_count,
         latest_snapshot_at=redact_text(raw_latest) if raw_latest is not None else None,
     )

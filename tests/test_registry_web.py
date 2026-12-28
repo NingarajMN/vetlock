@@ -53,8 +53,12 @@ def test_index_html_structure_and_security() -> None:
         assert f'value="{kind}"' in html, f"Missing kind filter option: {kind}"
 
     # Expected grade filter pills
-    for grade in ("ALL", "A", "B", "C", "D", "F"):
+    for grade in ("ALL", "A", "B", "C", "D", "F", "U"):
         assert f'data-grade="{grade}"' in html, f"Missing grade filter pill: {grade}"
+
+    # Unrated KPI card kept distinct from Grade A-B
+    assert 'id="kpi-unrated"' in html
+    assert "Unrated (U)" in html
 
 
 def test_app_js_xss_safety_and_guards() -> None:
@@ -78,6 +82,16 @@ def test_app_js_xss_safety_and_guards() -> None:
 
     # Helpful CLI export instruction in empty/error state
     assert "vetlock observatory export --out-dir apps/registry-web" in js
+
+    # Honest UNRATED Grade U and telemetry display
+    assert '"U"' in js
+    assert '"Unrated"' in js
+    assert "Unrated — no successful poll recorded yet." in js
+    for label in ("Confidence", "Freshness", "Poll Success", "Snapshots"):
+        assert f'"{label}"' in js
+
+    css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+    assert ".grade-U" in css
 
 
 def test_readme_documents_export_and_local_server() -> None:

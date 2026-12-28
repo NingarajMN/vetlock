@@ -1,6 +1,6 @@
 # VetLock Public Trust Registry Web UI
 
-A zero-dependency, static, dark-mode web dashboard for browsing VetLock Observatory behavioral trust scores (`A`–`F`), static heuristic findings, and tool-definition drift timelines.
+A zero-dependency, static, dark-mode web dashboard for browsing VetLock Observatory behavioral trust scores (`A`–`F` and unrated `U`), confidence/freshness telemetry, static heuristic findings, and tool-definition drift timelines.
 
 ## 1. Export Registry Data
 

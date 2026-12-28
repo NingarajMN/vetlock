@@ -2,8 +2,20 @@
   "use strict";
 
   const DETAIL_PATH_RE = /^targets\/[a-f0-9]{16}\.json$/;
-  const VALID_GRADES = new Set(["A", "B", "C", "D", "F"]);
-  const GRADE_ORDER = { A: 5, B: 4, C: 3, D: 2, F: 1 };
+  const VALID_GRADES = new Set(["A", "B", "C", "D", "F", "U"]);
+  const GRADE_ORDER = { A: 5, B: 4, C: 3, D: 2, F: 1, U: 0 };
+  const FRESHNESS_LABELS = {
+    fresh: "Fresh",
+    stale: "Stale",
+    expired: "Expired",
+    never_polled: "Never polled",
+  };
+  const CONFIDENCE_LABELS = {
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+    none: "None",
+  };
 
   const state = {
     targets: [],
@@ -23,6 +35,7 @@
     kpiTotal: document.getElementById("kpi-total"),
     kpiAb: document.getElementById("kpi-ab"),
     kpiDf: document.getElementById("kpi-df"),
+    kpiUnrated: document.getElementById("kpi-unrated"),
     kpiDrifts: document.getElementById("kpi-drifts"),
     searchInput: document.getElementById("search-input"),
     kindFilter: document.getElementById("kind-filter"),
@@ -133,7 +146,47 @@
 
   function normalizeGrade(grade) {
     const upper = typeof grade === "string" ? grade.toUpperCase() : "";
-    return VALID_GRADES.has(upper) ? upper : "F";
+    return VALID_GRADES.has(upper) ? upper : "U";
+  }
+
+  function isUnratedTarget(grade, rawScore) {
+    if (grade === "U" || typeof rawScore !== "number") {
+      return true;
+    }
+    return !Number.isFinite(rawScore);
+  }
+
+  function formatPollSuccessRate(rate) {
+    if (rate === null || rate === undefined) {
+      return "—";
+    }
+    const num = Number(rate);
+    if (!Number.isFinite(num)) {
+      return "—";
+    }
+    return (num * 100).toFixed(1).replace(/\.0$/, "") + "%";
+  }
+
+  function formatFreshness(status) {
+    if (typeof status !== "string") {
+      return "—";
+    }
+    return FRESHNESS_LABELS[status] || "—";
+  }
+
+  function formatConfidence(confidence) {
+    if (typeof confidence !== "string") {
+      return "—";
+    }
+    return CONFIDENCE_LABELS[confidence] || "—";
+  }
+
+  function formatSnapshotCount(rawCount) {
+    if (rawCount === null || rawCount === undefined) {
+      return "—";
+    }
+    const num = Number(rawCount);
+    return Number.isFinite(num) && num >= 0 ? String(num) : "—";
   }
 
   function showStatusPanel(title, description, commandText, isError) {
@@ -162,6 +215,7 @@
     const total = targets.length;
     let abCount = 0;
     let dfCount = 0;
+    let unratedCount = 0;
     let driftTotal = 0;
 
     for (let i = 0; i < targets.length; i += 1) {
@@ -171,6 +225,8 @@
         abCount += 1;
       } else if (grade === "D" || grade === "F") {
         dfCount += 1;
+      } else if (grade === "U") {
+        unratedCount += 1;
       }
       const drifts = Number(item.drift_count);
       if (Number.isFinite(drifts) && drifts > 0) {
@@ -181,6 +237,9 @@
     els.kpiTotal.textContent = String(total);
     els.kpiAb.textContent = String(abCount);
     els.kpiDf.textContent = String(dfCount);
+    if (els.kpiUnrated) {
+      els.kpiUnrated.textContent = String(unratedCount);
+    }
     els.kpiDrifts.textContent = String(driftTotal);
   }
 
@@ -209,7 +268,13 @@
 
     filtered.sort(function (a, b) {
       let cmp = 0;
-      if (key === "score" || key === "drift_count") {
+      if (key === "score") {
+        const ga = normalizeGrade(a.grade);
+        const gb = normalizeGrade(b.grade);
+        const sa = isUnratedTarget(ga, a.score) ? -1 : Number(a.score);
+        const sb = isUnratedTarget(gb, b.score) ? -1 : Number(b.score);
+        cmp = sa - sb;
+      } else if (key === "drift_count") {
         cmp = (Number(a[key]) || 0) - (Number(b[key]) || 0);
       } else if (key === "grade") {
         const ga = GRADE_ORDER[normalizeGrade(a.grade)] || 0;
@@ -299,8 +364,10 @@
       tr.appendChild(tdGrade);
 
       // Score column
-      const scoreVal = Number.isFinite(Number(target.score)) ? Number(target.score) : 0;
-      const tdScore = createEl("td", "score-cell", scoreVal + " / 100");
+      const unrated = isUnratedTarget(grade, target.score);
+      const tdScore = unrated
+        ? createEl("td", "score-cell score-cell-unrated", "Unrated")
+        : createEl("td", "score-cell", Number(target.score) + " / 100");
       tr.appendChild(tdScore);
 
       // Drift count column
@@ -364,8 +431,9 @@
 
     const trust = detail.trust_score || {};
     const grade = normalizeGrade(trust.grade);
-    const score = Number.isFinite(Number(trust.score)) ? Number(trust.score) : 0;
+    const unrated = isUnratedTarget(grade, trust.score);
     const driftCount = Number.isFinite(Number(trust.drift_count)) ? Number(trust.drift_count) : 0;
+    const driftLabel = trust.drifts_truncated ? driftCount + "+" : String(driftCount);
 
     // 1. Trust Score Breakdown
     const scoreSection = createEl("section", "detail-section");
@@ -375,21 +443,40 @@
     hero.appendChild(createEl("span", "grade-badge grade-" + grade, grade));
 
     const heroNums = createEl("div", "score-hero-numbers");
-    heroNums.appendChild(createEl("span", "score-hero-value", score + " / 100"));
+    heroNums.appendChild(
+      createEl("span", "score-hero-value", unrated ? "Unrated" : Number(trust.score) + " / 100")
+    );
     heroNums.appendChild(
       createEl(
         "span",
         "score-hero-meta",
-        "Drifts: " + driftCount + " · Latest snapshot: " + formatTimestamp(trust.latest_snapshot_at)
+        "Drifts: " + driftLabel + " · Latest snapshot: " + formatTimestamp(trust.latest_snapshot_at)
       )
     );
     hero.appendChild(heroNums);
     scoreSection.appendChild(hero);
 
+    const telemetryDl = createEl("dl", "meta-list");
+    const addTelemetryRow = function (label, valueText) {
+      telemetryDl.appendChild(createEl("dt", null, label));
+      telemetryDl.appendChild(createEl("dd", null, valueText));
+    };
+    addTelemetryRow("Confidence", formatConfidence(trust.confidence));
+    addTelemetryRow("Freshness", formatFreshness(trust.freshness_status));
+    addTelemetryRow("Poll Success", formatPollSuccessRate(trust.poll_success_rate));
+    addTelemetryRow("Snapshots", formatSnapshotCount(trust.snapshot_count));
+    scoreSection.appendChild(telemetryDl);
+
     const reasons = Array.isArray(trust.reasons) ? trust.reasons : [];
     if (reasons.length === 0) {
       scoreSection.appendChild(
-        createEl("p", "empty-note", "No trust penalties recorded on the latest snapshot or drift history.")
+        createEl(
+          "p",
+          "empty-note",
+          unrated
+            ? "Unrated — no successful poll recorded yet."
+            : "No trust penalties recorded on the latest snapshot or drift history."
+        )
       );
     } else {
       const ul = createEl("ul", "reasons-list");
@@ -673,7 +760,11 @@
 
       els.feedUpdated.textContent = "Updated " + formatTimestamp(payload.generated_at);
       if (payload.schema_version !== undefined && payload.schema_version !== null) {
-        els.feedSchema.textContent = "Schema v" + payload.schema_version;
+        let schemaText = "Schema v" + payload.schema_version;
+        if (payload.scoring_version !== undefined && payload.scoring_version !== null) {
+          schemaText += " · Scoring v" + payload.scoring_version;
+        }
+        els.feedSchema.textContent = schemaText;
         els.feedSchema.hidden = false;
       }
 
