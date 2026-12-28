@@ -119,7 +119,8 @@ class AgentDiscoverer(ABC):
     name: ClassVar[str]
 
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
+        super().__init_subclass__()
+        _ = kwargs
         if abstract:
             return
         cls_name = getattr(cls, "name", None)

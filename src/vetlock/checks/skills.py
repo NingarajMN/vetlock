@@ -128,6 +128,7 @@ _SCRIPT_DATA_SOURCE_RE = re.compile(
 
 def _read_script_content(path: Path) -> tuple[str | None, str | None]:
     """Read a UTF-8 or UTF-16 BOM script within size limits; return binary SHA-256 on NULs."""
+    size: int | None = None
     try:
         size = path.lstat().st_size
     except OSError:
@@ -143,7 +144,7 @@ def _read_script_content(path: Path) -> tuple[str | None, str | None]:
             f"Companion script {path.name} exceeds {MAX_SKILL_FILE_BYTES} byte limit "
             f"({len(raw)} bytes)"
         )
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) and not raw.startswith(b"\xff\xfe\x00\x00"):
         return raw.decode("utf-16", errors="replace"), None
     if b"\x00" in raw:
         return None, hashlib.sha256(raw).hexdigest()

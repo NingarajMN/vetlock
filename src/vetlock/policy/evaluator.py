@@ -187,6 +187,8 @@ def _skill_lookup_candidates(artifact: SkillArtifact) -> list[str]:
     for variant in path_variants:
         _add(variant.as_posix())
 
+    cwd: Path | None = None
+    cwd_resolved: Path | None = None
     try:
         cwd = Path.cwd()
         cwd_resolved = cwd.resolve()

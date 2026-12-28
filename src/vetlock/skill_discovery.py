@@ -53,6 +53,7 @@ def _match_extra_file(path: Path) -> Literal["skill", "rule"] | None:
 
 def _read_utf8_text(path: Path) -> str:
     """Read a text file as strict UTF-8 without stripping BOM and reject NUL or oversized files."""
+    size: int | None = None
     try:
         size = path.lstat().st_size
     except OSError:

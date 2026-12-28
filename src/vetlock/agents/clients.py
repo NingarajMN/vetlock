@@ -139,15 +139,17 @@ def _find_plugin_manifests(
         stack: list[tuple[Path, int]] = [(root, 0)]
         while stack:
             current, depth = stack.pop()
-            candidate = current / rel_dir / rel_file
-            try:
-                if candidate.exists() or candidate.is_symlink():
-                    resolved = candidate.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        manifests.append(candidate)
-            except OSError:
-                pass
+            manifest_dir = current / rel_dir
+            if is_safe_dir(manifest_dir):
+                candidate = manifest_dir / rel_file
+                try:
+                    if candidate.exists() or candidate.is_symlink():
+                        resolved = candidate.resolve()
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            manifests.append(candidate)
+                except OSError:
+                    pass
 
             if depth >= max_depth:
                 continue

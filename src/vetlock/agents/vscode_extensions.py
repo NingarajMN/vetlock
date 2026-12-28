@@ -427,12 +427,7 @@ def _scan_js_text(
         ctor_kind = match.group(1)
         span = _extract_call_args_span(text, match.end(), max_chars=MAX_CALL_SCAN_CHARS)
         if span is None:
-            # Consume bounded budget when a call looked quoted but failed to close cleanly.
-            next_non_ws = _skip_ws_and_comments(
-                text, match.end(), min(length, match.end() + MAX_CALL_SCAN_CHARS)
-            )
-            if next_non_ws < length and text[next_non_ws] in _QUOTE_CHARS:
-                scan_budget -= MAX_CALL_SCAN_CHARS
+            scan_budget -= MAX_CALL_SCAN_CHARS
             pos = match.end()
             continue
 
