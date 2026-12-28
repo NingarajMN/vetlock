@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
-from vetlock.models import Finding, ServerConfig, Severity, SkillArtifact
-from vetlock.pins import skill_hash
+from vetlock.models import Finding, ServerConfig, Severity, SkillArtifact, ToolDef
+from vetlock.pins import project_pin_key, skill_hash
 from vetlock.policy.schema import ServerRule, VetLockPolicy
 from vetlock.redaction import redact_text
 
@@ -33,6 +34,34 @@ def _split_url_pattern(pattern: str) -> SplitResult | None:
     return parts
 
 
+def _host_matches(cfg_host: str, rule_host: str) -> bool:
+    """Match hostnames with strict subdomain boundaries for leading '*.' wildcards."""
+    cfg = cfg_host.lower().rstrip(".")
+    rule = rule_host.lower().rstrip(".")
+    if not cfg or not rule:
+        return False
+    if not any(ch in rule for ch in "*?["):
+        return cfg == rule
+    if rule.startswith("*."):
+        suffix = rule[2:]
+        if not suffix:
+            return False
+        if not any(ch in suffix for ch in "*?["):
+            if cfg == suffix or not cfg.endswith("." + suffix):
+                return False
+            prefix = cfg[: -len(suffix) - 1]
+            return bool(prefix) and all(label for label in prefix.split("."))
+        for idx, ch in enumerate(cfg):
+            if ch == "." and idx > 0:
+                prefix = cfg[:idx]
+                if all(label for label in prefix.split(".")) and fnmatch.fnmatchcase(
+                    cfg[idx + 1 :], suffix
+                ):
+                    return True
+        return False
+    return fnmatch.fnmatchcase(cfg, rule)
+
+
 def _url_matches(url: str, pattern: str) -> bool:
     """Match URL against a pattern component-by-component without crossing boundaries."""
     cfg_parts = _split_url_pattern(url)
@@ -55,9 +84,9 @@ def _url_matches(url: str, pattern: str) -> bool:
     ):
         return False
 
-    cfg_host = (cfg_parts.hostname or "").lower()
-    rule_host = (rule_parts.hostname or "").lower()
-    if not fnmatch.fnmatchcase(cfg_host, rule_host):
+    cfg_host = cfg_parts.hostname or ""
+    rule_host = rule_parts.hostname or ""
+    if not _host_matches(cfg_host, rule_host):
         return False
 
     try:
@@ -122,20 +151,102 @@ def _describe_server(cfg: ServerConfig) -> str:
     return f"name={cfg.name}"
 
 
+def _extract_server_tool_names(
+    cfg: ServerConfig,
+    tools_by_server: Mapping[str, Sequence[str | ToolDef]] | None,
+) -> tuple[str, ...] | None:
+    """Resolve advertised tool names for cfg from an optional tools_by_server mapping."""
+    if tools_by_server is None:
+        return None
+    raw_tools = tools_by_server.get(cfg.key)
+    if raw_tools is None:
+        raw_tools = tools_by_server.get(cfg.name)
+    if raw_tools is None:
+        return None
+    return tuple(item if isinstance(item, str) else item.name for item in raw_tools)
+
+
+def _skill_lookup_candidates(artifact: SkillArtifact) -> list[str]:
+    """Return ordered allowed_sha256 lookup keys from most specific path to bare name."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(key: str) -> None:
+        if key and key not in seen:
+            seen.add(key)
+            candidates.append(key)
+
+    path_variants: list[Path] = [artifact.path]
+    try:
+        resolved = artifact.path.resolve()
+        if resolved != artifact.path:
+            path_variants.insert(0, resolved)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+    for variant in path_variants:
+        _add(variant.as_posix())
+
+    try:
+        cwd = Path.cwd()
+        cwd_resolved = cwd.resolve()
+    except (OSError, RuntimeError, ValueError):
+        cwd = None
+        cwd_resolved = None
+
+    for variant in path_variants:
+        for base in (cwd, cwd_resolved):
+            if base is None:
+                continue
+            try:
+                _add(variant.relative_to(base).as_posix())
+            except ValueError:
+                continue
+
+    for variant in path_variants:
+        parts = [part for part in variant.parts if part not in ("", "/", "\\") and ":" not in part]
+        for start in range(len(parts) - 1):
+            subpath = "/".join(parts[start:])
+            if "/" in subpath:
+                _add(subpath)
+
+    _add(project_pin_key(artifact.key, artifact.path))
+    _add(artifact.key)
+    _add(artifact.name)
+    return candidates
+
+
+def _lookup_allowed_sha256(
+    artifact: SkillArtifact,
+    allowed_sha256: Mapping[str, str],
+) -> str | None:
+    """Look up an expected SHA-256 digest by scoped path/key before bare artifact name."""
+    for candidate in _skill_lookup_candidates(artifact):
+        if candidate in allowed_sha256:
+            return allowed_sha256[candidate]
+    return None
+
+
 def evaluate_policy(
     policy: VetLockPolicy,
     configs: Sequence[ServerConfig] = (),
     skills: Sequence[SkillArtifact] = (),
+    *,
+    tools_by_server: Mapping[str, Sequence[str | ToolDef]] | None = None,
 ) -> list[Finding]:
     """Evaluate local MCP server configs and skills against a VetLockPolicy."""
     findings: list[Finding] = []
 
     for cfg in configs:
-        denied_rule = next(
-            (rule for rule in policy.deny_mcp if matches_server_rule(cfg, rule)),
+        server_tools = _extract_server_tool_names(cfg, tools_by_server)
+        matching_deny_rules = [
+            rule for rule in policy.deny_mcp if matches_server_rule(cfg, rule)
+        ]
+        server_level_deny = next(
+            (rule for rule in matching_deny_rules if "*" in rule.tools or server_tools is None),
             None,
         )
-        if denied_rule is not None:
+        if server_level_deny is not None:
             findings.append(
                 Finding(
                     rule_id="VL401",
@@ -144,11 +255,42 @@ def evaluate_policy(
                     message=redact_text(
                         f"MCP server '{cfg.key}' matches a denied policy rule"
                     ),
-                    evidence=redact_text(f"deny_mcp={_describe_rule(denied_rule)}"),
+                    evidence=redact_text(f"deny_mcp={_describe_rule(server_level_deny)}"),
                     source=cfg.source,
                 )
             )
             continue
+
+        denied_tools: set[str] = set()
+        if matching_deny_rules and server_tools is not None:
+            for tool_name in server_tools:
+                matched_rule = next(
+                    (
+                        rule
+                        for rule in matching_deny_rules
+                        if any(fnmatch.fnmatchcase(tool_name, pat) for pat in rule.tools)
+                    ),
+                    None,
+                )
+                if matched_rule is not None:
+                    denied_tools.add(tool_name)
+                    findings.append(
+                        Finding(
+                            rule_id="VL401",
+                            severity=Severity.HIGH,
+                            target_key=redact_text(cfg.key),
+                            tool=redact_text(tool_name),
+                            message=redact_text(
+                                f"Tool '{tool_name}' on MCP server '{cfg.key}' matches a "
+                                "denied policy rule"
+                            ),
+                            evidence=redact_text(
+                                f"deny_mcp={_describe_rule(matched_rule)} "
+                                f"tools={','.join(matched_rule.tools)}"
+                            ),
+                            source=cfg.source,
+                        )
+                    )
 
         if policy.strict_managed_only and not _is_server_allowed(cfg, policy.allow_mcp):
             findings.append(
@@ -164,14 +306,40 @@ def evaluate_policy(
                     source=cfg.source,
                 )
             )
+            continue
+
+        matching_allow_rules = [
+            rule for rule in policy.allow_mcp if matches_server_rule(cfg, rule)
+        ]
+        if matching_allow_rules and server_tools is not None:
+            allowed_patterns = [pat for rule in matching_allow_rules for pat in rule.tools]
+            if "*" not in allowed_patterns:
+                for tool_name in server_tools:
+                    if tool_name in denied_tools:
+                        continue
+                    if not any(
+                        fnmatch.fnmatchcase(tool_name, pat) for pat in allowed_patterns
+                    ):
+                        findings.append(
+                            Finding(
+                                rule_id="VL402",
+                                severity=Severity.HIGH,
+                                target_key=redact_text(cfg.key),
+                                tool=redact_text(tool_name),
+                                message=redact_text(
+                                    f"Tool '{tool_name}' on MCP server '{cfg.key}' is not "
+                                    "allowed by policy rule tools allowlist"
+                                ),
+                                evidence=redact_text(
+                                    f"tools={','.join(allowed_patterns)}"
+                                ),
+                                source=cfg.source,
+                            )
+                        )
 
     allowed_sha256 = policy.skills.allowed_sha256
     for artifact in skills:
-        expected_sha256: str | None = None
-        if artifact.key in allowed_sha256:
-            expected_sha256 = allowed_sha256[artifact.key]
-        elif artifact.name in allowed_sha256:
-            expected_sha256 = allowed_sha256[artifact.name]
+        expected_sha256 = _lookup_allowed_sha256(artifact, allowed_sha256)
 
         if expected_sha256 is not None:
             actual_sha256 = skill_hash(artifact)

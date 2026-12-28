@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from vetlock.agents.base import MAX_CONFIG_FILE_BYTES, is_safe_regular_file
 from vetlock.models import SchemaSnapshot, ServerConfig, TargetError, ToolDef
 from vetlock.redaction import redact_text
 
@@ -156,6 +155,8 @@ def _parse_args(raw: object, server_name: str) -> tuple[str, ...]:
 
 def _assert_safe_regular_file(path: Path, kind_label: str) -> None:
     """Ensure path is a non-symlink regular file within MAX_CONFIG_FILE_BYTES."""
+    from vetlock.agents.base import MAX_CONFIG_FILE_BYTES, is_safe_regular_file
+
     if is_safe_regular_file(path, max_bytes=MAX_CONFIG_FILE_BYTES):
         return
     st = path.lstat()

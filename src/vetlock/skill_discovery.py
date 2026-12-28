@@ -10,6 +10,7 @@ from vetlock.redaction import redact_text
 
 __all__ = [
     "IGNORED_DIRS",
+    "MAX_SKILL_FILE_BYTES",
     "discover_skills",
     "load_skill_file",
 ]
@@ -18,10 +19,13 @@ IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", ".worktrees"}
 )
 
+MAX_SKILL_FILE_BYTES = 10 * 1024 * 1024
+
 _MAX_DISCOVERY_DEPTH = 4
 _MAX_SCRIPTS_DEPTH = 3
 _SKILL_FILENAME = "SKILL.md"
 _CLAUDE_RULE_FILENAME = "CLAUDE.md"
+_COMPANION_SCRIPT_DIRS: tuple[str, ...] = ("scripts", "bin", "hooks", "lib", "tools")
 _RULE_SUFFIXES: frozenset[str] = frozenset({".md", ".mdc"})
 
 _KindMatcher = Callable[[Path], Literal["skill", "rule"] | None]
@@ -48,8 +52,20 @@ def _match_extra_file(path: Path) -> Literal["skill", "rule"] | None:
 
 
 def _read_utf8_text(path: Path) -> str:
-    """Read a text file as strict UTF-8 without stripping BOM and reject NUL bytes."""
+    """Read a text file as strict UTF-8 without stripping BOM and reject NUL or oversized files."""
+    try:
+        size = path.lstat().st_size
+    except OSError:
+        size = None
+    if size is not None and size > MAX_SKILL_FILE_BYTES:
+        raise ValueError(
+            f"Skill file {path.name} exceeds {MAX_SKILL_FILE_BYTES} byte limit ({size} bytes)"
+        )
     raw = path.read_bytes()
+    if len(raw) > MAX_SKILL_FILE_BYTES:
+        raise ValueError(
+            f"Skill file {path.name} exceeds {MAX_SKILL_FILE_BYTES} byte limit ({len(raw)} bytes)"
+        )
     if b"\x00" in raw:
         raise ValueError(f"Binary file contains NUL bytes: {path.name}")
     return raw.decode("utf-8")
@@ -57,12 +73,14 @@ def _read_utf8_text(path: Path) -> str:
 
 def _is_real_dir(path: Path) -> bool:
     """Return True if path is a directory and not a symlink (Python 3.12-compatible)."""
-    return stat.S_ISDIR(path.lstat().st_mode)
+    st_mode = path.lstat().st_mode
+    return not stat.S_ISLNK(st_mode) and stat.S_ISDIR(st_mode)
 
 
 def _is_real_file(path: Path) -> bool:
     """Return True if path is a regular file and not a symlink (Python 3.12-compatible)."""
-    return stat.S_ISREG(path.lstat().st_mode)
+    st_mode = path.lstat().st_mode
+    return not stat.S_ISLNK(st_mode) and stat.S_ISREG(st_mode)
 
 
 def _walk_directory(
@@ -121,45 +139,49 @@ def _walk_directory(
 
 
 def _collect_companion_scripts(
-    scripts_dir: Path,
+    skill_dir: Path,
     errors: list[TargetError] | None = None,
 ) -> tuple[Path, ...]:
-    """Collect regular files under a skill's sibling scripts/ directory up to depth 3."""
-    try:
-        if not _is_real_dir(scripts_dir):
-            return ()
-    except (FileNotFoundError, NotADirectoryError):
-        return ()
-    except (OSError, ValueError) as exc:
-        if errors is not None:
-            errors.append(
-                TargetError(
-                    target_kind="skill",
-                    path=scripts_dir,
-                    message=redact_text(str(exc)),
-                )
-            )
-        return ()
-
-    matches = _walk_directory(
-        scripts_dir,
-        max_depth=_MAX_SCRIPTS_DEPTH,
-        match_fn=_always_skill,
-        errors=errors,
-    )
+    """Collect regular files under sibling companion script directories up to depth 3."""
     seen: dict[Path, Path] = {}
-    for script_path, _ in matches:
+    for dirname in _COMPANION_SCRIPT_DIRS:
+        candidate_dir = skill_dir / dirname
         try:
-            seen.setdefault(script_path.resolve(), script_path)
+            st = candidate_dir.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError) as exc:
             if errors is not None:
                 errors.append(
                     TargetError(
                         target_kind="skill",
-                        path=script_path,
+                        path=candidate_dir,
                         message=redact_text(str(exc)),
                     )
                 )
+            continue
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+
+        matches = _walk_directory(
+            candidate_dir,
+            max_depth=_MAX_SCRIPTS_DEPTH,
+            match_fn=_always_skill,
+            errors=errors,
+        )
+        for script_path, _ in matches:
+            try:
+                seen.setdefault(script_path.resolve(), script_path)
+            except (OSError, ValueError) as exc:
+                if errors is not None:
+                    errors.append(
+                        TargetError(
+                            target_kind="skill",
+                            path=script_path,
+                            message=redact_text(str(exc)),
+                        )
+                    )
     return tuple(seen.values())
 
 
@@ -178,7 +200,7 @@ def _load_skill_with_errors(
 ) -> SkillArtifact:
     content = _read_utf8_text(path)
     companion_scripts = (
-        _collect_companion_scripts(path.parent / "scripts", errors=errors)
+        _collect_companion_scripts(path.parent, errors=errors)
         if path.name == _SKILL_FILENAME
         else ()
     )
@@ -192,7 +214,7 @@ def _load_skill_with_errors(
 
 
 def load_skill_file(path: Path, kind: Literal["skill", "rule"]) -> SkillArtifact:
-    """Load a skill or instruction/rule file and collect sibling scripts/ for SKILL.md."""
+    """Load a skill or instruction/rule file and collect sibling companion scripts for SKILL.md."""
     return _load_skill_with_errors(path, kind, errors=None)
 
 
@@ -222,8 +244,9 @@ def _scan_optional_dir(
     errors: list[TargetError],
 ) -> None:
     try:
-        if not directory.exists() or not directory.is_dir():
-            return
+        st = directory.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
     except (OSError, ValueError) as exc:
         errors.append(
             TargetError(
@@ -232,6 +255,9 @@ def _scan_optional_dir(
                 message=redact_text(str(exc)),
             )
         )
+        return
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return
 
     for file_path, kind in _walk_directory(
@@ -255,6 +281,8 @@ def discover_skills(
 
     explicit_files: tuple[tuple[Path, Literal["skill", "rule"]], ...] = (
         (cwd / "CLAUDE.md", "rule"),
+        (cwd / "AGENTS.md", "rule"),
+        (cwd / "GEMINI.md", "rule"),
         (cwd / ".cursorrules", "rule"),
         (cwd / ".github" / "copilot-instructions.md", "rule"),
     )
@@ -286,33 +314,52 @@ def discover_skills(
 
     for extra_dir in extra_dirs:
         try:
-            if not extra_dir.exists():
+            st = extra_dir.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            try:
                 resolved = extra_dir.resolve()
-                if resolved not in missing_seen:
-                    missing_seen.add(resolved)
-                    errors.append(
-                        TargetError(
-                            target_kind="skill",
-                            path=extra_dir,
-                            message=redact_text(f"Skill directory does not exist: {extra_dir}"),
-                        )
-                    )
-                continue
-            if not extra_dir.is_dir():
+            except (OSError, ValueError):
+                resolved = extra_dir
+            if resolved not in missing_seen:
+                missing_seen.add(resolved)
                 errors.append(
                     TargetError(
                         target_kind="skill",
                         path=extra_dir,
-                        message=redact_text(f"Skill path is not a directory: {extra_dir}"),
+                        message=redact_text(f"Skill directory does not exist: {extra_dir}"),
                     )
                 )
-                continue
+            continue
         except (OSError, ValueError) as exc:
             errors.append(
                 TargetError(
                     target_kind="skill",
                     path=extra_dir,
                     message=redact_text(str(exc)),
+                )
+            )
+            continue
+
+        if stat.S_ISLNK(st.st_mode):
+            errors.append(
+                TargetError(
+                    target_kind="skill",
+                    path=extra_dir,
+                    message=redact_text(
+                        f"Refusing to follow symlinked skill directory: {extra_dir}"
+                    ),
+                    failure_code="VL_E002",
+                )
+            )
+            continue
+
+        if not stat.S_ISDIR(st.st_mode):
+            errors.append(
+                TargetError(
+                    target_kind="skill",
+                    path=extra_dir,
+                    message=redact_text(f"Skill path is not a directory: {extra_dir}"),
+                    failure_code="VL_E002",
                 )
             )
             continue
@@ -335,6 +382,7 @@ def discover_skills(
                     target_kind="skill",
                     path=file_path,
                     message=redact_text(str(exc)),
+                    failure_code="VL_E002",
                 )
             )
 

@@ -508,29 +508,32 @@ def _skill_has_unreadable_error(
     artifact: SkillArtifact,
     skill_errors: Sequence[TargetError],
 ) -> bool:
-    """Return True when any skill TargetError affects artifact or its scripts/ tree."""
+    """Return True when any blocking skill TargetError affects artifact or companion dirs."""
     if not skill_errors:
         return False
 
     exact_paths = {artifact.path, *artifact.companion_scripts}
     exact_resolved = {_safe_resolve(p) for p in exact_paths}
-    scripts_dir = artifact.path.parent / "scripts" if artifact.path.name == "SKILL.md" else None
-    scripts_resolved = _safe_resolve(scripts_dir) if scripts_dir is not None else None
+    companion_dirs = (
+        tuple(
+            artifact.path.parent / dirname
+            for dirname in ("scripts", "bin", "hooks", "lib", "tools")
+        )
+        if artifact.path.name == "SKILL.md"
+        else ()
+    )
+    companion_resolved = tuple(_safe_resolve(d) for d in companion_dirs)
 
     for err in skill_errors:
-        if err.target_kind != "skill":
+        if err.target_kind != "skill" or not err.is_failure:
             continue
         err_path = err.path
         err_resolved = _safe_resolve(err_path)
         if err_path in exact_paths or err_resolved in exact_resolved:
             return True
-        if scripts_dir is not None and (
-            err_path == scripts_dir or err_path.is_relative_to(scripts_dir)
-        ):
+        if any(err_path == d or err_path.is_relative_to(d) for d in companion_dirs):
             return True
-        if scripts_resolved is not None and (
-            err_resolved == scripts_resolved or err_resolved.is_relative_to(scripts_resolved)
-        ):
+        if any(err_resolved == d or err_resolved.is_relative_to(d) for d in companion_resolved):
             return True
     return False
 

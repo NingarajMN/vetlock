@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from vetlock.checks.heuristics import iter_tool_text
+from vetlock.checks.skills import _read_script_text
 from vetlock.models import Finding, Severity, SkillArtifact, ToolDef
 from vetlock.redaction import redact_finding, redact_text
 
@@ -149,14 +150,6 @@ def classify_tool(
     return []
 
 
-def _read_script_text(path: Path) -> str | None:
-    """Read a companion script as UTF-8 (replacing invalid bytes); None for NUL binaries."""
-    raw = path.read_bytes()
-    if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
-
-
 def classify_skill(
     artifact: SkillArtifact,
     clf: InjectionClassifier,
@@ -174,7 +167,7 @@ def classify_skill(
     for script_path in artifact.companion_scripts:
         try:
             script_text = _read_script_text(script_path)
-        except OSError:
+        except (OSError, ValueError):
             continue
         if script_text is None or not script_text.strip():
             continue
