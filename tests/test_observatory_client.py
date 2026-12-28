@@ -832,3 +832,59 @@ class TestLookupAndCheckConfigs:
         assert "ghp_…" in finding.target_key
         assert "ghp_…" in finding.message
         assert "ghp_…" in finding.evidence
+
+    def test_unrated_grade_u_parsed_and_emits_no_findings(self) -> None:
+        payload = _sample_index_payload(
+            [
+                {
+                    "canonical_id": "npm:unrated-mcp",
+                    "kind": "npm_mcp",
+                    "display_name": "Unrated MCP",
+                    "grade": "U",
+                    "score": None,
+                    "drift_count": 0,
+                    "latest_snapshot_at": None,
+                },
+                {
+                    "canonical_id": "npm:unrated-bool-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Bad Bool Score",
+                    "grade": "U",
+                    "score": True,
+                    "drift_count": 0,
+                },
+                {
+                    "canonical_id": "npm:unrated-str-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Bad Str Score",
+                    "grade": "U",
+                    "score": "none",
+                    "drift_count": 0,
+                },
+                {
+                    "canonical_id": "npm:unrated-neg-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Bad Neg Score",
+                    "grade": "U",
+                    "score": -5,
+                    "drift_count": 0,
+                },
+                {
+                    "canonical_id": "npm:unrated-over-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Bad Over Score",
+                    "grade": "U",
+                    "score": 105,
+                    "drift_count": 0,
+                },
+            ]
+        )
+        client = TrustRegistryClient.from_dict(payload)
+        assert list(client.entries) == ["npm:unrated-mcp"]
+        entry = client.entries["npm:unrated-mcp"]
+        assert entry.grade == "U"
+        assert entry.score is None
+
+        cfg = _cfg(name="u-srv", command="npx", args=("unrated-mcp",))
+        assert client.lookup(cfg) == entry
+        assert client.check_configs([cfg]) == []

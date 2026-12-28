@@ -47,6 +47,9 @@ from vetlock.observatory.registry import (
     parse_catalog_entries,
 )
 from vetlock.observatory.scoring import (
+    SCORING_VERSION,
+    ConfidenceLevel,
+    FreshnessStatus,
     Grade,
     TrustScore,
     compute_trust_score,
@@ -58,9 +61,12 @@ __all__ = [
     "DEFAULT_REGISTRY_ENDPOINTS",
     "MAX_RESPONSE_BYTES",
     "RESEARCH_USER_AGENT",
+    "SCORING_VERSION",
+    "ConfidenceLevel",
     "DiffFinding",
     "DriftEvent",
     "DriftTier",
+    "FreshnessStatus",
     "Grade",
     "HarvestSource",
     "HttpFetcher",

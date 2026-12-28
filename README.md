@@ -2,7 +2,7 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.7.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `0.7.1` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
 ## Offline-by-Default & Security Hardening Guarantees
 
@@ -28,6 +28,10 @@ When explicitly running `vetlock sandbox`:
 
 ## Scope (v0.7)
 
+- **v0.7.1 Honest Trust Scores (`observatory/scoring.py`, `observatory/client.py`, `apps/registry-web/`)**:
+  - Unpolled and 100%-failing observatory targets now receive honest `UNRATED` Grade `U` (`score: null`, `confidence: "none"`, `freshness_status: "never_polled"`) instead of Grade `A` / `100`
+  - Freshness decay (`fresh` ≤7d `0`, `stale` 7–30d `-10`, `expired` >30d `-25`) and confidence levels (`high`, `medium`, `low`, `none`) derived from snapshot count, freshness, and poll success rate, with `drifts_truncated` and `schema_version: 2` / `scoring_version: 2` / `tool_version` exported in `index.json`
+  - `TrustRegistryClient` accepts Grade `U` with `score: null` and emits no `VL601`–`VL603` findings; `apps/registry-web/` adds the `U` grade pill, neutral `.grade-U` badge, separate `Unrated (U)` KPI counter, and telemetry rows in the detail drawer
 - **v0.7.0 Security Hardening (`consent.py`, `net_security.py`, `redaction.py`, `sandbox/`)**:
   - Per-target `--connect` interactive `[y/N]` consent gate on stderr with `--yes` / `--dangerously-run-mcp-servers` and `--server` filter, plus stdio loader env var stripping and isolated temp `cwd`
   - Centralized network destination validation (`public`, `private`, `local_approved` policies), DNS SSRF & redirect protection, and HTTPS-only `observatory poll`
@@ -46,7 +50,7 @@ When explicitly running `vetlock sandbox`:
 - **Longitudinal MCP Drift Observatory (`vetlock observatory`)**:
   - Multi-source catalog ingestion & deduplication (`vetlock observatory import`) normalizing Official MCP Registry, Smithery, Glama, npm, PyPI, and skill repo entries into an append-only SQLite WAL store (`~/.vetlock/observatory.db`)
   - Bounded-concurrency, opt-out-aware read-only remote polling (`vetlock observatory poll`) with 3-tier diff classification (`noise`, `suspicious`, `malicious`) and unversioned mutation detection
-  - Severity-filtered drift inspection (`vetlock observatory diffs`) and deterministic `A`–`F` behavioral trust score export (`vetlock observatory export`) producing static `index.json` + `targets/<sha256>.json` feeds
+  - Severity-filtered drift inspection (`vetlock observatory diffs`) and deterministic `A`–`F` / `U` (`UNRATED`) behavioral trust score export (`vetlock observatory export`) producing static `index.json` (schema v2 / scoring v2) + `targets/<sha256>.json` feeds
 
 - **Cross-IDE Managed Policy Compiler (`vetlock policy compile`)**: compiles one canonical [`vetlock.yaml`](examples/vetlock.yaml) into validated native managed JSON configs for **Claude Code** (`claude-code/managed-settings.json`), **GitHub Copilot** (`copilot/managed-settings.json`), and **Cursor** (`cursor/permissions.json`), enforcing single-key transport matchers (`server_url` XOR `server_command` XOR `server_name`), atomic file writes, a structured **Policy Compatibility Report** (`supported`, `partial`, `unsupported`, `requires_admin_deployment`), and fail-closed `--strict` mode (exits `1` and writes zero files on any unsupported control)
 - **Local Policy Compliance Checker (`vetlock policy check`)**: evaluates local MCP configs and workspace skills/rules offline against `vetlock.yaml` (`VL401`–`VL404`) with Rich, JSON, and SARIF 2.1.0 output and fail-closed CI exit codes (`0/1/2/3`)
@@ -134,7 +138,7 @@ vetlock observatory poll --opt-out-file opt-out.txt --json
 # Inspect detected high/critical longitudinal tool drift events
 vetlock observatory diffs --min-severity high --json
 
-# Export deterministic A-F trust scores and drift feeds as static JSON
+# Export deterministic A-F / U (UNRATED) trust scores and drift feeds as static JSON
 vetlock observatory export --out-dir ./registry-export
 
 # Scan local MCP configs against a local or remote Trust Registry feed (VL601-VL603)
@@ -413,20 +417,20 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.7.0 hardens live `--connect` consent and stdio execution, centralizes network/DNS SSRF validation, expands secret redaction and owner-only storage permissions across SQLite, registry caches, and `pins.json`, and enforces safe sandbox defaults with honest capability reporting on top of the Trust Registry (`vetlock scan --registry`, `VL601`–`VL603`), Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`), Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
+VetLock v0.7.1 builds on the v0.7.0 security hardening release with honest `UNRATED` Grade `U` trust scores, freshness decay, and confidence reporting across the observatory, client, and static registry web UI. It hardens live `--connect` consent and stdio execution, centralizes network/DNS SSRF validation, expands secret redaction and owner-only storage permissions across SQLite, registry caches, and `pins.json`, and enforces safe sandbox defaults with honest capability reporting on top of the Trust Registry (`vetlock scan --registry`, `VL601`–`VL603`), Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`), Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
 
 Key remaining boundaries:
 
 - **DNS rebinding TOCTOU window:** Pre-connect DNS validation in `net_security.py` reduces DNS SSRF, but stdlib `urllib` and `httpx` re-resolve hostnames on socket connect; a residual sub-second DNS rebinding TOCTOU window remains until a custom pinned-socket transport is added.
 - **Sandbox runtime & gVisor execution limits:** `vetlock sandbox run --runtime gvisor` generates a hardened `docker run` command spec only and does **not** execute containers; `--runtime local` executes directly on the host OS (`process_only`) without kernel/filesystem/network namespace isolation, leaving `VL501`, `VL503`, and `VL504` unmeasured in local mode.
 - **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
-- **Hash-baseline & metadata inspection boundaries:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes that preserve the exact same advertised `tools/list` schema, and unpolled/failing observatory trust scores (`UNRATED` Grade `U`) plus full MCP `instructions`/`prompts`/`resources` inspection are tracked for upcoming releases (`v0.7.1` / `v0.8.0`).
+- **Hash-baseline & metadata inspection boundaries:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes that preserve the exact same advertised `tools/list` schema, and full MCP `instructions`/`prompts`/`resources` inspection is tracked for upcoming release `v0.8.0`.
 - **Heuristic & classifier evasion limits:** Pattern-based rules (`VL101`–`VL108`) and Llama Prompt Guard 2 (`VL201`) reduce false negatives against known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can still be evaded by novel phrasing, adversarial inputs, or multi-file indirection.
 - **No runtime indirect prompt-injection control:** Pre-execution inspection cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
 
 Planned progression:
 
-- **Phase 2 & v0.7.0 hardening (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor spec generation (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), and security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0; `UNRATED` Grade `U` and full MCP `instructions`/`prompts`/`resources` inspection planned for `v0.7.1`/`v0.8.0`).
+- **Phase 2 & v0.7.x hardening (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor spec generation (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0), and honest `UNRATED` Grade `U` trust scores with freshness decay and confidence reporting (v0.7.1; full MCP `instructions`/`prompts`/`resources` inspection planned for `v0.8.0`).
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 

@@ -6,10 +6,11 @@ import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from vetlock import __version__
 from vetlock.checks.heuristics import check_tool_heuristics
 from vetlock.models import Finding, Severity, ToolDef
 from vetlock.observatory.models import DriftEvent, TargetRecord
@@ -17,15 +18,21 @@ from vetlock.observatory.store import ObservatoryStore
 from vetlock.redaction import redact_text
 
 __all__ = [
+    "SCORING_VERSION",
+    "ConfidenceLevel",
+    "FreshnessStatus",
     "Grade",
     "TrustScore",
     "compute_trust_score",
     "export_registry_json",
 ]
 
-Grade = Literal["A", "B", "C", "D", "F"]
+Grade = Literal["A", "B", "C", "D", "F", "U"]
+FreshnessStatus = Literal["fresh", "stale", "expired", "never_polled"]
+ConfidenceLevel = Literal["high", "medium", "low", "none"]
 
-_SCHEMA_VERSION = 1
+SCORING_VERSION = 2
+_SCHEMA_VERSION = 2
 _DRIFT_QUERY_LIMIT = 1000
 _SNAPSHOT_FAILURE_WINDOW = 20
 _REPEATED_FAILURE_THRESHOLD = 2
@@ -33,6 +40,11 @@ _REPEATED_FAILURE_PENALTY = 10
 _UNVERSIONED_MUTATION_PENALTY = 45
 _MALICIOUS_DRIFT_PENALTY = 50
 _SUSPICIOUS_DRIFT_PENALTY = 20
+_FRESH_MAX_AGE = timedelta(days=7)
+_STALE_MAX_AGE = timedelta(days=30)
+_FUTURE_SKEW_TOLERANCE = timedelta(minutes=5)
+_STALE_PENALTY = 10
+_EXPIRED_PENALTY = 25
 
 _STATIC_SEVERITY_PENALTIES: dict[Severity, int] = {
     Severity.CRITICAL: 40,
@@ -51,10 +63,17 @@ class TrustScore:
 
     canonical_id: str
     grade: Grade
-    score: int
+    score: int | None
     reasons: tuple[str, ...]
     latest_snapshot_at: str | None
     drift_count: int
+    snapshot_count: int = 0
+    poll_success_rate: float | None = None
+    last_attempt_at: str | None = None
+    freshness_status: FreshnessStatus = "never_polled"
+    confidence: ConfidenceLevel = "none"
+    drifts_truncated: bool = False
+    scoring_version: int = SCORING_VERSION
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -74,6 +93,76 @@ def _score_to_grade(score: int) -> Grade:
     if score >= 40:
         return "D"
     return "F"
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _parse_iso_timestamp(raw: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return _normalize_utc(parsed)
+
+
+def _assess_freshness(
+    captured_at: str,
+    ref_now: datetime,
+) -> tuple[FreshnessStatus, int, str | None]:
+    parsed = _parse_iso_timestamp(captured_at)
+    if parsed is None:
+        return (
+            "stale",
+            _STALE_PENALTY,
+            f"Latest snapshot timestamp could not be parsed ({captured_at}); treated as stale.",
+        )
+
+    age = _normalize_utc(ref_now) - parsed
+    if age < -_FUTURE_SKEW_TOLERANCE:
+        return (
+            "stale",
+            _STALE_PENALTY,
+            f"Latest snapshot timestamp is in the future ({captured_at}); treated as stale.",
+        )
+    if age <= _FRESH_MAX_AGE:
+        return ("fresh", 0, None)
+    age_days = age.days
+    if age <= _STALE_MAX_AGE:
+        return (
+            "stale",
+            _STALE_PENALTY,
+            f"Latest snapshot is stale ({age_days} days old; > 7 days).",
+        )
+    return (
+        "expired",
+        _EXPIRED_PENALTY,
+        f"Latest snapshot is expired ({age_days} days old; > 30 days).",
+    )
+
+
+def _compute_confidence(
+    *,
+    success_count: int,
+    freshness_status: FreshnessStatus,
+    poll_success_rate: float | None,
+) -> ConfidenceLevel:
+    if (
+        success_count <= 1
+        or freshness_status == "expired"
+        or (poll_success_rate is not None and poll_success_rate < 0.5)
+    ):
+        return "low"
+    if (
+        success_count < 5
+        or freshness_status == "stale"
+        or (poll_success_rate is not None and poll_success_rate < 0.8)
+    ):
+        return "medium"
+    return "high"
 
 
 def _deserialize_tools(tools_json: str, server_key: str) -> list[ToolDef]:
@@ -131,27 +220,66 @@ def _collect_static_findings(tools: list[ToolDef]) -> list[Finding]:
     )
 
 
-def compute_trust_score(target: TargetRecord, store: ObservatoryStore) -> TrustScore:
-    """Compute a deterministic A-F behavioral trust score from SQLite observatory history."""
+def compute_trust_score(
+    target: TargetRecord,
+    store: ObservatoryStore,
+    *,
+    now: datetime | None = None,
+) -> TrustScore:
+    """Compute a deterministic A-F (or unrated U) behavioral trust score from SQLite history."""
+    recent_snapshots = store.list_snapshots(
+        target.canonical_id,
+        limit=_SNAPSHOT_FAILURE_WINDOW,
+    )
+    latest_snapshot = store.latest_successful_snapshot(target.canonical_id)
+    snapshot_count = len(recent_snapshots)
+    last_attempt_at = recent_snapshots[0].captured_at if recent_snapshots else None
+    success_count = sum(1 for snap in recent_snapshots if snap.error is None)
+    failure_count = snapshot_count - success_count
+    poll_success_rate = round(success_count / snapshot_count, 4) if snapshot_count > 0 else None
+
+    raw_drifts = store.list_drifts(canonical_id=target.canonical_id, limit=_DRIFT_QUERY_LIMIT + 1)
+    drifts_truncated = len(raw_drifts) > _DRIFT_QUERY_LIMIT
+    drifts = raw_drifts[:_DRIFT_QUERY_LIMIT]
+
+    if latest_snapshot is None:
+        if snapshot_count == 0:
+            unrated_reason = "Target has never been successfully polled; trust score is unrated."
+        else:
+            unrated_reason = (
+                f"All {failure_count} recent poll attempt(s) failed; trust score is unrated."
+            )
+        return TrustScore(
+            canonical_id=target.canonical_id,
+            grade="U",
+            score=None,
+            reasons=(unrated_reason,),
+            latest_snapshot_at=None,
+            drift_count=len(drifts),
+            snapshot_count=snapshot_count,
+            poll_success_rate=poll_success_rate,
+            last_attempt_at=last_attempt_at,
+            freshness_status="never_polled",
+            confidence="none",
+            drifts_truncated=drifts_truncated,
+            scoring_version=SCORING_VERSION,
+        )
+
     raw_score = 100
     reasons: list[str] = []
+    latest_snapshot_at = latest_snapshot.captured_at
 
-    latest_snapshot = store.latest_successful_snapshot(target.canonical_id)
-    latest_snapshot_at = latest_snapshot.captured_at if latest_snapshot is not None else None
+    tools = _deserialize_tools(latest_snapshot.tools_json, target.canonical_id)
+    for finding in _collect_static_findings(tools):
+        penalty = _STATIC_SEVERITY_PENALTIES.get(finding.severity, 0)
+        if penalty <= 0:
+            continue
+        raw_score -= penalty
+        tool_ctx = f" on tool '{finding.tool}'" if finding.tool else ""
+        reasons.append(
+            f"{finding.rule_id} ({finding.severity.name}){tool_ctx}: {finding.message}"
+        )
 
-    if latest_snapshot is not None:
-        tools = _deserialize_tools(latest_snapshot.tools_json, target.canonical_id)
-        for finding in _collect_static_findings(tools):
-            penalty = _STATIC_SEVERITY_PENALTIES.get(finding.severity, 0)
-            if penalty <= 0:
-                continue
-            raw_score -= penalty
-            tool_ctx = f" on tool '{finding.tool}'" if finding.tool else ""
-            reasons.append(
-                f"{finding.rule_id} ({finding.severity.name}){tool_ctx}: {finding.message}"
-            )
-
-    drifts = store.list_drifts(canonical_id=target.canonical_id, limit=_DRIFT_QUERY_LIMIT)
     for event in drifts:
         if event.tier == "malicious":
             raw_score -= _MALICIOUS_DRIFT_PENALTY
@@ -172,18 +300,28 @@ def compute_trust_score(target: TargetRecord, store: ObservatoryStore) -> TrustS
                 f"Unversioned mutation on tool '{event.tool_name}' ({event.detected_at})"
             )
 
-    recent_snapshots = store.list_snapshots(
-        target.canonical_id,
-        limit=_SNAPSHOT_FAILURE_WINDOW,
-    )
-    failure_count = sum(1 for snap in recent_snapshots if snap.error is not None)
     if failure_count >= _REPEATED_FAILURE_THRESHOLD:
         raw_score -= _REPEATED_FAILURE_PENALTY
         reasons.append(
             f"Repeated poll failures: {failure_count} of last "
-            f"{len(recent_snapshots)} snapshots failed"
+            f"{snapshot_count} snapshots failed"
         )
 
+    ref_now = now if now is not None else datetime.now(UTC)
+    freshness_status, freshness_penalty, freshness_reason = _assess_freshness(
+        latest_snapshot_at,
+        ref_now,
+    )
+    if freshness_penalty > 0:
+        raw_score -= freshness_penalty
+    if freshness_reason is not None:
+        reasons.append(freshness_reason)
+
+    confidence = _compute_confidence(
+        success_count=success_count,
+        freshness_status=freshness_status,
+        poll_success_rate=poll_success_rate,
+    )
     score = max(0, min(100, raw_score))
     return TrustScore(
         canonical_id=target.canonical_id,
@@ -192,6 +330,13 @@ def compute_trust_score(target: TargetRecord, store: ObservatoryStore) -> TrustS
         reasons=tuple(redact_text(reason) for reason in reasons),
         latest_snapshot_at=latest_snapshot_at,
         drift_count=len(drifts),
+        snapshot_count=snapshot_count,
+        poll_success_rate=poll_success_rate,
+        last_attempt_at=last_attempt_at,
+        freshness_status=freshness_status,
+        confidence=confidence,
+        drifts_truncated=drifts_truncated,
+        scoring_version=SCORING_VERSION,
     )
 
 
@@ -238,6 +383,7 @@ def _serialize_drift_event(event: DriftEvent) -> dict[str, Any]:
 
 def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
     """Export static redacted registry index.json and per-target detail JSON feeds."""
+    ref_now = datetime.now(UTC)
     targets = sorted(
         store.list_targets(active_only=True),
         key=lambda target: target.canonical_id,
@@ -248,8 +394,12 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
     index_targets: list[dict[str, Any]] = []
     active_target_files: set[str] = set()
     for target in targets:
-        trust = compute_trust_score(target, store)
-        drifts = store.list_drifts(canonical_id=target.canonical_id, limit=_DRIFT_QUERY_LIMIT)
+        trust = compute_trust_score(target, store, now=ref_now)
+        raw_drifts = store.list_drifts(
+            canonical_id=target.canonical_id,
+            limit=_DRIFT_QUERY_LIMIT + 1,
+        )
+        drifts = raw_drifts[:_DRIFT_QUERY_LIMIT]
         sha256_prefix = hashlib.sha256(target.canonical_id.encode("utf-8")).hexdigest()[:16]
         detail_filename = f"{sha256_prefix}.json"
         detail_rel_path = f"targets/{detail_filename}"
@@ -260,6 +410,11 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
         safe_latest_snapshot_at = (
             redact_text(trust.latest_snapshot_at)
             if trust.latest_snapshot_at is not None
+            else None
+        )
+        safe_last_attempt_at = (
+            redact_text(trust.last_attempt_at)
+            if trust.last_attempt_at is not None
             else None
         )
 
@@ -278,6 +433,13 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
                 "reasons": [redact_text(reason) for reason in trust.reasons],
                 "latest_snapshot_at": safe_latest_snapshot_at,
                 "drift_count": trust.drift_count,
+                "snapshot_count": trust.snapshot_count,
+                "poll_success_rate": trust.poll_success_rate,
+                "last_attempt_at": safe_last_attempt_at,
+                "freshness_status": trust.freshness_status,
+                "confidence": trust.confidence,
+                "drifts_truncated": trust.drifts_truncated,
+                "scoring_version": trust.scoring_version,
             },
             "drifts": [_serialize_drift_event(event) for event in drifts],
         }
@@ -292,6 +454,13 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
                 "score": trust.score,
                 "drift_count": trust.drift_count,
                 "latest_snapshot_at": safe_latest_snapshot_at,
+                "snapshot_count": trust.snapshot_count,
+                "poll_success_rate": trust.poll_success_rate,
+                "last_attempt_at": safe_last_attempt_at,
+                "freshness_status": trust.freshness_status,
+                "confidence": trust.confidence,
+                "drifts_truncated": trust.drifts_truncated,
+                "scoring_version": trust.scoring_version,
                 "detail_path": detail_rel_path,
             }
         )
@@ -299,7 +468,9 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
     index_path = out_dir / "index.json"
     index_payload: dict[str, Any] = {
         "schema_version": _SCHEMA_VERSION,
-        "generated_at": datetime.now(UTC).isoformat(),
+        "scoring_version": SCORING_VERSION,
+        "tool_version": redact_text(__version__),
+        "generated_at": ref_now.isoformat(),
         "total_targets": len(index_targets),
         "targets": index_targets,
     }

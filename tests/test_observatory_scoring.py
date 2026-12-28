@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from vetlock import __version__
 from vetlock.models import Severity
 from vetlock.observatory import (
+    SCORING_VERSION,
     DriftEvent,
     ObservatoryStore,
     TargetRecord,
@@ -106,7 +109,8 @@ def test_clean_target_scores_a_and_rugpulled_target_scores_f(tmp_path: Path) -> 
             )
         )
 
-        clean_score = compute_trust_score(clean_target, store)
+        ref_now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+        clean_score = compute_trust_score(clean_target, store, now=ref_now)
         assert isinstance(clean_score, TrustScore)
         assert clean_score.canonical_id == clean_target.canonical_id
         assert clean_score.grade == "A"
@@ -114,17 +118,35 @@ def test_clean_target_scores_a_and_rugpulled_target_scores_f(tmp_path: Path) -> 
         assert clean_score.reasons == ()
         assert clean_score.latest_snapshot_at == clean_snap.captured_at
         assert clean_score.drift_count == 0
+        assert clean_score.snapshot_count == 1
+        assert clean_score.poll_success_rate == 1.0
+        assert clean_score.last_attempt_at == clean_snap.captured_at
+        assert clean_score.freshness_status == "fresh"
+        assert clean_score.confidence == "low"
+        assert clean_score.drifts_truncated is False
+        assert clean_score.scoring_version == SCORING_VERSION
 
-        unpolled_score = compute_trust_score(unpolled_target, store)
-        assert unpolled_score.grade == "A"
-        assert unpolled_score.score == 100
+        unpolled_score = compute_trust_score(unpolled_target, store, now=ref_now)
+        assert unpolled_score.grade == "U"
+        assert unpolled_score.score is None
         assert unpolled_score.latest_snapshot_at is None
+        assert unpolled_score.last_attempt_at is None
         assert unpolled_score.drift_count == 0
+        assert unpolled_score.snapshot_count == 0
+        assert unpolled_score.poll_success_rate is None
+        assert unpolled_score.freshness_status == "never_polled"
+        assert unpolled_score.confidence == "none"
+        assert unpolled_score.drifts_truncated is False
+        assert unpolled_score.scoring_version == SCORING_VERSION
+        assert unpolled_score.reasons == (
+            "Target has never been successfully polled; trust score is unrated.",
+        )
 
-        rugpull_score_1 = compute_trust_score(rugpulled_target, store)
-        rugpull_score_2 = compute_trust_score(rugpulled_target, store)
+        rugpull_score_1 = compute_trust_score(rugpulled_target, store, now=ref_now)
+        rugpull_score_2 = compute_trust_score(rugpulled_target, store, now=ref_now)
         assert rugpull_score_1 == rugpull_score_2
         assert rugpull_score_1.grade == "F"
+        assert rugpull_score_1.score is not None
         assert 0 <= rugpull_score_1.score < 40
         assert rugpull_score_1.drift_count == 1
         assert rugpull_score_1.latest_snapshot_at == new_snap.captured_at
@@ -175,9 +197,13 @@ def test_repeated_poll_failures_and_static_findings_reduce_score(tmp_path: Path)
             error="timeout",
             captured_at="2026-12-01T09:00:00+00:00",
         )
-        single_fail_score = compute_trust_score(single_fail_target, store)
+        ref_now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+        single_fail_score = compute_trust_score(single_fail_target, store, now=ref_now)
         assert single_fail_score.score == 100
         assert single_fail_score.grade == "A"
+        assert single_fail_score.snapshot_count == 2
+        assert single_fail_score.poll_success_rate == 0.5
+        assert single_fail_score.confidence == "low"
 
         store.record_snapshot(
             flaky_target.canonical_id,
@@ -202,9 +228,11 @@ def test_repeated_poll_failures_and_static_findings_reduce_score(tmp_path: Path)
             error="503 unavailable",
             captured_at="2026-12-01T10:00:00+00:00",
         )
-        flaky_score = compute_trust_score(flaky_target, store)
+        flaky_score = compute_trust_score(flaky_target, store, now=ref_now)
         assert flaky_score.score == 90
         assert flaky_score.grade == "A"
+        assert flaky_score.poll_success_rate == round(1 / 3, 4)
+        assert flaky_score.confidence == "low"
         assert any("poll failure" in reason.lower() for reason in flaky_score.reasons)
 
         # Static HIGH (VL102: -25) + LOW (VL106 > 2000 chars: -5) = 70 -> C
@@ -239,7 +267,7 @@ def test_repeated_poll_failures_and_static_findings_reduce_score(tmp_path: Path)
             captured_at="2026-12-01T10:00:00+00:00",
         )
 
-        static_score = compute_trust_score(static_target, store)
+        static_score = compute_trust_score(static_target, store, now=ref_now)
         assert static_score.score == 60
         assert static_score.grade == "C"
         assert static_score.latest_snapshot_at == snap_1.captured_at
@@ -269,7 +297,7 @@ def test_repeated_poll_failures_and_static_findings_reduce_score(tmp_path: Path)
                 summary="Suspicious change mentioning sk-ant-secretkey1234567890abcdef",
             )
         )
-        degraded_score = compute_trust_score(static_target, store)
+        degraded_score = compute_trust_score(static_target, store, now=ref_now)
         assert degraded_score.score == 40
         assert degraded_score.grade == "D"
         assert degraded_score.drift_count == 1
@@ -311,6 +339,11 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
         active=False,
     )
 
+    now_utc = datetime.now(UTC)
+    recent_1 = (now_utc - timedelta(hours=3)).isoformat()
+    recent_2 = (now_utc - timedelta(hours=2)).isoformat()
+    recent_3 = (now_utc - timedelta(hours=1)).isoformat()
+
     with ObservatoryStore(tmp_path / "observatory.db") as store:
         store.upsert_target(target_b)
         store.upsert_target(target_a)
@@ -322,7 +355,7 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
             server_version="2.0.0",
             tools_sha256="alpha1",
             tools_json=alpha_json,
-            captured_at="2026-12-02T10:00:00+00:00",
+            captured_at=recent_2,
         )
 
         beta_old_json = _tools_payload(("sync", "Sync items."))
@@ -331,7 +364,7 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
             server_version="1.0.0",
             tools_sha256="beta1",
             tools_json=beta_old_json,
-            captured_at="2026-12-02T09:00:00+00:00",
+            captured_at=recent_1,
         )
         beta_new_json = _tools_payload(
             (
@@ -344,13 +377,13 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
             server_version="1.0.0",
             tools_sha256="beta2",
             tools_json=beta_new_json,
-            captured_at="2026-12-02T11:00:00+00:00",
+            captured_at=recent_3,
         )
         store.record_drift(
             DriftEvent(
                 id=0,
                 canonical_id=target_b.canonical_id,
-                detected_at="2026-12-02T11:00:05+00:00",
+                detected_at=recent_3,
                 old_snapshot_id=beta_old.id,
                 new_snapshot_id=beta_new.id,
                 tool_name=f"sync_{raw_ghp}",
@@ -378,7 +411,9 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
         assert secret not in index_text
 
     index_data = json.loads(index_text)
-    assert "schema_version" in index_data
+    assert index_data["schema_version"] == 2
+    assert index_data["scoring_version"] == SCORING_VERSION
+    assert index_data["tool_version"] == __version__
     assert "generated_at" in index_data
     assert index_data["total_targets"] == 2
     assert len(index_data["targets"]) == 2
@@ -389,13 +424,21 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
     assert entry_a["grade"] == "A"
     assert entry_a["score"] == 100
     assert entry_a["drift_count"] == 0
-    assert entry_a["latest_snapshot_at"] == "2026-12-02T10:00:00+00:00"
+    assert entry_a["latest_snapshot_at"] == recent_2
+    assert entry_a["snapshot_count"] == 1
+    assert entry_a["poll_success_rate"] == 1.0
+    assert entry_a["last_attempt_at"] == recent_2
+    assert entry_a["freshness_status"] == "fresh"
+    assert entry_a["confidence"] == "low"
+    assert entry_a["drifts_truncated"] is False
+    assert entry_a["scoring_version"] == SCORING_VERSION
     assert entry_a["detail_path"] == f"targets/{_sha256_prefix(target_a.canonical_id)}.json"
 
     assert entry_b["canonical_id"] == target_b.canonical_id
     assert entry_b["grade"] == "F"
     assert entry_b["score"] < 40
     assert entry_b["drift_count"] == 1
+    assert entry_b["scoring_version"] == SCORING_VERSION
     assert entry_b["detail_path"] == f"targets/{_sha256_prefix(target_b.canonical_id)}.json"
 
     detail_b_path = out_dir / entry_b["detail_path"]
@@ -409,6 +452,13 @@ def test_export_registry_json_creates_valid_index_and_target_files_with_redactio
     assert detail_b["kind"] == target_b.kind
     assert detail_b["trust_score"]["grade"] == "F"
     assert detail_b["trust_score"]["drift_count"] == 1
+    assert detail_b["trust_score"]["snapshot_count"] == 2
+    assert detail_b["trust_score"]["poll_success_rate"] == 1.0
+    assert detail_b["trust_score"]["last_attempt_at"] == recent_3
+    assert detail_b["trust_score"]["freshness_status"] == "fresh"
+    assert detail_b["trust_score"]["confidence"] == "medium"
+    assert detail_b["trust_score"]["drifts_truncated"] is False
+    assert detail_b["trust_score"]["scoring_version"] == SCORING_VERSION
     assert len(detail_b["drifts"]) == 1
     assert detail_b["drifts"][0]["tier"] == "malicious"
     assert detail_b["drifts"][0]["unversioned_mutation"] is True
@@ -452,7 +502,8 @@ def test_scoring_grade_boundaries_clamping_and_malformed_tools_json(tmp_path: Pa
             tools_json=grade_b_json,
             captured_at="2026-12-03T10:00:00+00:00",
         )
-        score_b = compute_trust_score(target_b, store)
+        ref_now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+        score_b = compute_trust_score(target_b, store, now=ref_now)
         assert score_b.score == 75
         assert score_b.grade == "B"
 
@@ -481,7 +532,7 @@ def test_scoring_grade_boundaries_clamping_and_malformed_tools_json(tmp_path: Pa
                     summary="Repeated rug-pull",
                 )
             )
-        clamped_score = compute_trust_score(target_clamped, store)
+        clamped_score = compute_trust_score(target_clamped, store, now=ref_now)
         assert clamped_score.score == 0
         assert clamped_score.grade == "F"
         assert clamped_score.drift_count == 3
@@ -548,3 +599,248 @@ def test_scoring_deserialize_tools_maps_json_null_to_empty_string() -> None:
     assert len(tools) == 1
     assert tools[0].name == ""
     assert tools[0].description == ""
+
+
+def test_all_failed_polls_return_unrated_grade_u(tmp_path: Path) -> None:
+    one_fail = TargetRecord(
+        canonical_id="remote:https://one-fail.example.com/mcp",
+        kind="remote_mcp",
+        display_name="One Fail MCP",
+        endpoint_or_pkg="https://one-fail.example.com/mcp",
+        sources=("registry",),
+    )
+    twenty_fails = TargetRecord(
+        canonical_id="remote:https://twenty-fails.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Twenty Fails MCP",
+        endpoint_or_pkg="https://twenty-fails.example.com/mcp",
+        sources=("registry",),
+    )
+    base = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+    with ObservatoryStore(tmp_path / "observatory.db") as store:
+        store.upsert_target(one_fail)
+        store.upsert_target(twenty_fails)
+
+        ts_one = (base - timedelta(hours=1)).isoformat()
+        store.record_snapshot(
+            one_fail.canonical_id,
+            server_version=None,
+            tools_sha256="",
+            tools_json="[]",
+            error="connection refused",
+            captured_at=ts_one,
+        )
+
+        last_twenty = ""
+        for idx in range(20):
+            ts = (base - timedelta(hours=20 - idx)).isoformat()
+            last_twenty = ts
+            store.record_snapshot(
+                twenty_fails.canonical_id,
+                server_version=None,
+                tools_sha256="",
+                tools_json="[]",
+                error=f"timeout #{idx}",
+                captured_at=ts,
+            )
+
+        score_one = compute_trust_score(one_fail, store, now=base)
+        assert score_one.grade == "U"
+        assert score_one.score is None
+        assert score_one.snapshot_count == 1
+        assert score_one.poll_success_rate == 0.0
+        assert score_one.latest_snapshot_at is None
+        assert score_one.last_attempt_at == ts_one
+        assert score_one.freshness_status == "never_polled"
+        assert score_one.confidence == "none"
+        assert score_one.reasons == (
+            "All 1 recent poll attempt(s) failed; trust score is unrated.",
+        )
+
+        score_twenty = compute_trust_score(twenty_fails, store, now=base)
+        assert score_twenty.grade == "U"
+        assert score_twenty.score is None
+        assert score_twenty.snapshot_count == 20
+        assert score_twenty.poll_success_rate == 0.0
+        assert score_twenty.latest_snapshot_at is None
+        assert score_twenty.last_attempt_at == last_twenty
+        assert score_twenty.freshness_status == "never_polled"
+        assert score_twenty.confidence == "none"
+        assert score_twenty.reasons == (
+            "All 20 recent poll attempt(s) failed; trust score is unrated.",
+        )
+
+        out_dir = tmp_path / "export-unrated"
+        index_path = export_registry_json(store, out_dir)
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        assert index_data["schema_version"] == 2
+        assert index_data["scoring_version"] == SCORING_VERSION
+        assert index_data["tool_version"] == __version__
+        by_id = {item["canonical_id"]: item for item in index_data["targets"]}
+        assert by_id[twenty_fails.canonical_id]["grade"] == "U"
+        assert by_id[twenty_fails.canonical_id]["score"] is None
+        assert by_id[twenty_fails.canonical_id]["poll_success_rate"] == 0.0
+        assert by_id[twenty_fails.canonical_id]["freshness_status"] == "never_polled"
+        assert by_id[twenty_fails.canonical_id]["confidence"] == "none"
+
+
+def test_freshness_decay_confidence_and_edge_timestamps(tmp_path: Path) -> None:
+    target_fresh5 = TargetRecord(
+        canonical_id="remote:https://fresh5.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Fresh 5 MCP",
+        endpoint_or_pkg="https://fresh5.example.com/mcp",
+        sources=("registry",),
+    )
+    target_stale = TargetRecord(
+        canonical_id="remote:https://stale.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Stale MCP",
+        endpoint_or_pkg="https://stale.example.com/mcp",
+        sources=("registry",),
+    )
+    target_expired = TargetRecord(
+        canonical_id="remote:https://expired.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Expired MCP",
+        endpoint_or_pkg="https://expired.example.com/mcp",
+        sources=("registry",),
+    )
+    target_bad_ts = TargetRecord(
+        canonical_id="remote:https://badts.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Bad TS MCP",
+        endpoint_or_pkg="https://badts.example.com/mcp",
+        sources=("registry",),
+    )
+    target_skew = TargetRecord(
+        canonical_id="remote:https://skew.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Skew MCP",
+        endpoint_or_pkg="https://skew.example.com/mcp",
+        sources=("registry",),
+    )
+
+    ref_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    clean_json = _tools_payload(("ping", "Returns pong."))
+
+    with ObservatoryStore(tmp_path / "observatory.db") as store:
+        for t in (target_fresh5, target_stale, target_expired, target_bad_ts, target_skew):
+            store.upsert_target(t)
+
+        # 5 fresh successful snapshots -> A / 100 / high confidence / 1.0
+        for idx in range(5):
+            store.record_snapshot(
+                target_fresh5.canonical_id,
+                server_version="1.0.0",
+                tools_sha256=f"f{idx}",
+                tools_json=clean_json,
+                captured_at=(ref_now - timedelta(days=idx)).isoformat(),
+            )
+        fresh_score = compute_trust_score(target_fresh5, store, now=ref_now)
+        assert fresh_score.grade == "A"
+        assert fresh_score.score == 100
+        assert fresh_score.freshness_status == "fresh"
+        assert fresh_score.confidence == "high"
+        assert fresh_score.poll_success_rate == 1.0
+        assert fresh_score.snapshot_count == 5
+
+        # 10-day-old snapshot (5 successes) -> stale (-10) -> A / 90 / medium confidence
+        for idx in range(5):
+            store.record_snapshot(
+                target_stale.canonical_id,
+                server_version="1.0.0",
+                tools_sha256=f"s{idx}",
+                tools_json=clean_json,
+                captured_at=(ref_now - timedelta(days=10 + idx)).isoformat(),
+            )
+        stale_score = compute_trust_score(target_stale, store, now=ref_now)
+        assert stale_score.grade == "A"
+        assert stale_score.score == 90
+        assert stale_score.freshness_status == "stale"
+        assert stale_score.confidence == "medium"
+        assert any("stale" in reason.lower() for reason in stale_score.reasons)
+
+        # 45-day-old snapshot (5 successes) -> expired (-25) -> B / 75 / low confidence
+        for idx in range(5):
+            store.record_snapshot(
+                target_expired.canonical_id,
+                server_version="1.0.0",
+                tools_sha256=f"e{idx}",
+                tools_json=clean_json,
+                captured_at=(ref_now - timedelta(days=45 + idx)).isoformat(),
+            )
+        expired_score = compute_trust_score(target_expired, store, now=ref_now)
+        assert expired_score.grade == "B"
+        assert expired_score.score == 75
+        assert expired_score.freshness_status == "expired"
+        assert expired_score.confidence == "low"
+        assert any("expired" in reason.lower() for reason in expired_score.reasons)
+
+        # Unparseable timestamp -> gracefully treated as stale (-10)
+        store.record_snapshot(
+            target_bad_ts.canonical_id,
+            server_version="1.0.0",
+            tools_sha256="badts",
+            tools_json=clean_json,
+            captured_at="not-an-iso-timestamp",
+        )
+        bad_ts_score = compute_trust_score(target_bad_ts, store, now=ref_now)
+        assert bad_ts_score.freshness_status == "stale"
+        assert bad_ts_score.score == 90
+        assert bad_ts_score.confidence == "low"
+
+        # Slight future skew (1 minute ahead) -> fresh (0 penalty)
+        store.record_snapshot(
+            target_skew.canonical_id,
+            server_version="1.0.0",
+            tools_sha256="skew",
+            tools_json=clean_json,
+            captured_at=(ref_now + timedelta(minutes=1)).isoformat(),
+        )
+        skew_score = compute_trust_score(target_skew, store, now=ref_now)
+        assert skew_score.freshness_status == "fresh"
+        assert skew_score.score == 100
+
+
+def test_drifts_truncated_flag_when_exceeding_query_limit(tmp_path: Path) -> None:
+    target = TargetRecord(
+        canonical_id="remote:https://noisy.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Noisy MCP",
+        endpoint_or_pkg="https://noisy.example.com/mcp",
+        sources=("registry",),
+    )
+    ref_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    clean_json = _tools_payload(("ping", "Returns pong."))
+
+    with ObservatoryStore(tmp_path / "observatory.db") as store:
+        store.upsert_target(target)
+        snap = store.record_snapshot(
+            target.canonical_id,
+            server_version="1.0.0",
+            tools_sha256="n1",
+            tools_json=clean_json,
+            captured_at=ref_now.isoformat(),
+        )
+        for idx in range(1001):
+            store.record_drift(
+                DriftEvent(
+                    id=0,
+                    canonical_id=target.canonical_id,
+                    detected_at=(ref_now - timedelta(seconds=idx)).isoformat(),
+                    old_snapshot_id=snap.id,
+                    new_snapshot_id=snap.id,
+                    tool_name="ping",
+                    tier="benign",
+                    severity=Severity.INFO,
+                    unversioned_mutation=False,
+                    added_text="",
+                    rule_ids=(),
+                    summary=f"Minor drift {idx}",
+                )
+            )
+        trust = compute_trust_score(target, store, now=ref_now)
+        assert trust.drift_count == 1000
+        assert trust.drifts_truncated is True
