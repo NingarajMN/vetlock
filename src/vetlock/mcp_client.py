@@ -240,8 +240,6 @@ def _to_plain_dict(value: Any) -> dict[str, Any] | None:
 
 def _is_method_not_found(exc: BaseException) -> bool:
     """Return True if exc indicates an optional MCP method is unsupported."""
-    if isinstance(exc, AttributeError):
-        return True
     if isinstance(exc, BaseExceptionGroup):
         leaves = [
             leaf
@@ -326,7 +324,12 @@ async def _paginate_list(
         next_cursor = getattr(result, "nextCursor", None)
         if next_cursor is None:
             next_cursor = getattr(result, "next_cursor", None)
-        if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+        if not next_cursor or not isinstance(next_cursor, str):
+            break
+        if next_cursor in seen_cursors:
+            partial_errors.append(
+                redact_text(f"{label} stopped on repeated pagination cursor")
+            )
             break
         if pages >= MAX_LIST_PAGES:
             partial_errors.append(
@@ -458,6 +461,8 @@ async def _collect_optional_primitive(
     partial_errors: list[str],
 ) -> list[Any]:
     """Query an optional MCP primitive, isolating errors and ignoring Method Not Found."""
+    if not callable(getattr(session, method_name, None)):
+        return []
     try:
         return await _paginate_list(
             session,

@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -699,6 +699,12 @@ def test_models_backward_compatible_defaults() -> None:
     err = TargetError(target_kind="live_server", path=Path("mcp.json"), message="boom")
     assert err.failure_code is None
     assert err.is_failure is True
-    for kind in ("pin_store", "registry", "policy", "sandbox"):
+    extra_kinds: tuple[Literal["pin_store", "registry", "policy", "sandbox"], ...] = (
+        "pin_store",
+        "registry",
+        "policy",
+        "sandbox",
+    )
+    for kind in extra_kinds:
         typed_err = TargetError(target_kind=kind, path=Path("x"), message="m", is_failure=False)
         assert typed_err.is_failure is False

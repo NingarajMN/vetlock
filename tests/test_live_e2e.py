@@ -123,7 +123,8 @@ def test_live_hang_server_exits_3_under_ci(
     assert payload["coverage"]["configs_scanned"] == 1
     assert payload["coverage"]["configs_failed"] == 1
     assert len(payload["errors"]) == 1
-    assert payload["errors"][0]["target_kind"] == "config"
+    assert payload["errors"][0]["target_kind"] == "live_server"
+    assert payload["errors"][0]["failure_code"] == "VL_E001"
     assert "timeout" in payload["errors"][0]["message"].lower()
 
 
