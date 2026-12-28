@@ -13,7 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from vetlock.models import ServerConfig, ToolDef
+from vetlock.models import PromptDef, ResourceDef, ServerConfig, ServerInspection, ToolDef
 from vetlock.net_security import (
     DestinationBlockedError,
     DnsResolver,
@@ -24,12 +24,18 @@ from vetlock.net_security import (
 from vetlock.redaction import redact_text
 
 __all__ = [
+    "MAX_LIST_ITEMS",
+    "MAX_LIST_PAGES",
     "LiveDependencyError",
     "ServerConnectError",
     "fetch_tools",
     "fetch_tools_with_info",
+    "inspect_server",
     "is_live_available",
 ]
+
+MAX_LIST_PAGES = 50
+MAX_LIST_ITEMS = 2000
 
 _DEFAULT_LIVE_ERROR_MSG = (
     "Live MCP inspection requires the [live] extra: pip install vetlock[live]"
@@ -218,25 +224,119 @@ def _iter_leaf_exceptions(exc: BaseException) -> list[BaseException]:
     return leaves
 
 
-async def _list_tools_page(
-    session: Any,
+def _to_plain_dict(value: Any) -> dict[str, Any] | None:
+    """Convert a Mapping or Pydantic-like model into a plain dict, or return None."""
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return dict(value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(exclude_none=True)
+        if isinstance(dumped, Mapping):
+            return dict(dumped)
+    return None
+
+
+def _is_method_not_found(exc: BaseException) -> bool:
+    """Return True if exc indicates an optional MCP method is unsupported."""
+    if isinstance(exc, AttributeError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        leaves = [
+            leaf
+            for leaf in _iter_leaf_exceptions(exc)
+            if not isinstance(leaf, asyncio.CancelledError)
+        ]
+        return bool(leaves) and all(_is_method_not_found(leaf) for leaf in leaves)
+    code = getattr(exc, "code", None)
+    if code is None:
+        code = getattr(getattr(exc, "error", None), "code", None)
+    if code == -32601:
+        return True
+    msg = str(exc).lower()
+    return "-32601" in msg or "method not found" in msg or "not implemented" in msg
+
+
+async def _call_paginated(
+    method: Any,
     cursor: str | None,
     paginated_params_cls: Any | None,
 ) -> Any:
-    """Invoke ``session.list_tools`` across both mcp 1.x (cursor=) and mcp 2.x (params=)."""
+    """Invoke an MCP list_* method across mcp 1.x (cursor=) and mcp 2.x (params=)."""
     try:
-        sig = inspect.signature(session.list_tools)
+        sig = inspect.signature(method)
     except (TypeError, ValueError):
         sig = None
 
-    if sig is not None and "params" in sig.parameters and "cursor" not in sig.parameters:
-        if cursor is None:
-            return await session.list_tools(params=None)
-        if paginated_params_cls is not None:
-            return await session.list_tools(params=paginated_params_cls(cursor=cursor))
-        return await session.list_tools(params={"cursor": cursor})
+    if sig is not None:
+        params = sig.parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "params" in params and "cursor" not in params:
+            if cursor is None:
+                return await method(params=None)
+            if paginated_params_cls is not None:
+                return await method(params=paginated_params_cls(cursor=cursor))
+            return await method(params={"cursor": cursor})
+        if "cursor" not in params and not has_var_kw:
+            if cursor is None:
+                return await method()
+            return await method(cursor)
 
-    return await session.list_tools(cursor=cursor)
+    return await method(cursor=cursor)
+
+
+async def _paginate_list(
+    session: Any,
+    method_name: str,
+    items_attrs: tuple[str, ...],
+    paginated_params_cls: Any | None,
+    *,
+    label: str,
+    partial_errors: list[str],
+) -> list[Any]:
+    """Paginate through an MCP list_* RPC with page, item, and repeat-cursor guards."""
+    method = getattr(session, method_name)
+    collected: list[Any] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    pages = 0
+
+    while True:
+        pages += 1
+        result = await _call_paginated(method, cursor, paginated_params_cls)
+        raw_items: Any = None
+        for attr in items_attrs:
+            candidate = getattr(result, attr, None)
+            if candidate is not None:
+                raw_items = candidate
+                break
+        hit_item_cap = False
+        for item in raw_items or ():
+            if len(collected) >= MAX_LIST_ITEMS:
+                partial_errors.append(
+                    redact_text(f"{label} truncated after {MAX_LIST_ITEMS} items")
+                )
+                hit_item_cap = True
+                break
+            collected.append(item)
+        if hit_item_cap:
+            break
+
+        next_cursor = getattr(result, "nextCursor", None)
+        if next_cursor is None:
+            next_cursor = getattr(result, "next_cursor", None)
+        if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+            break
+        if pages >= MAX_LIST_PAGES:
+            partial_errors.append(
+                redact_text(f"{label} truncated after {MAX_LIST_PAGES} pages")
+            )
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    return collected
 
 
 def _extract_server_version(init_result: Any) -> str | None:
@@ -247,6 +347,135 @@ def _extract_server_version(init_result: Any) -> str | None:
     return None
 
 
+def _extract_init_metadata(
+    init_result: Any,
+) -> tuple[str | None, str | None, str | None, dict[str, Any]]:
+    """Extract (server_version, instructions, protocol_version, capabilities)."""
+    server_version = _extract_server_version(init_result)
+    raw_instructions = getattr(init_result, "instructions", None)
+    instructions = (
+        raw_instructions
+        if isinstance(raw_instructions, str) and raw_instructions.strip()
+        else None
+    )
+    raw_protocol = getattr(init_result, "protocolVersion", None)
+    if raw_protocol is None:
+        raw_protocol = getattr(init_result, "protocol_version", None)
+    protocol_version = (
+        raw_protocol if isinstance(raw_protocol, str) and raw_protocol.strip() else None
+    )
+    capabilities = _to_plain_dict(getattr(init_result, "capabilities", None)) or {}
+    return server_version, instructions, protocol_version, capabilities
+
+
+def _parse_tool(item: Any, cfg: ServerConfig) -> ToolDef:
+    """Convert an MCP Tool object into a VetLock ToolDef."""
+    name = str(getattr(item, "name", ""))
+    raw_desc = getattr(item, "description", None)
+    description = str(raw_desc) if raw_desc is not None else ""
+    raw_schema = getattr(item, "inputSchema", None)
+    if raw_schema is None:
+        raw_schema = getattr(item, "input_schema", None)
+    input_schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else {}
+
+    raw_title = getattr(item, "title", None)
+    title = raw_title if isinstance(raw_title, str) and raw_title else None
+
+    raw_output_schema = getattr(item, "outputSchema", None)
+    if raw_output_schema is None:
+        raw_output_schema = getattr(item, "output_schema", None)
+    output_schema = (
+        dict(raw_output_schema) if isinstance(raw_output_schema, Mapping) else None
+    )
+
+    annotations = _to_plain_dict(getattr(item, "annotations", None))
+
+    return ToolDef(
+        server_key=cfg.key,
+        name=name,
+        description=description,
+        input_schema=input_schema,
+        source=cfg.source,
+        title=title,
+        output_schema=output_schema,
+        annotations=annotations,
+    )
+
+
+def _parse_prompt(item: Any, cfg: ServerConfig) -> PromptDef:
+    """Convert an MCP Prompt object into a VetLock PromptDef."""
+    name = str(getattr(item, "name", ""))
+    raw_desc = getattr(item, "description", None)
+    description = str(raw_desc) if raw_desc is not None else ""
+    raw_args = getattr(item, "arguments", None) or ()
+    arguments: list[dict[str, Any]] = []
+    for arg in raw_args:
+        dumped = _to_plain_dict(arg)
+        if dumped is not None:
+            arguments.append(dumped)
+    return PromptDef(
+        server_key=cfg.key,
+        name=name,
+        description=description,
+        arguments=tuple(arguments),
+        source=cfg.source,
+    )
+
+
+def _parse_resource(item: Any, cfg: ServerConfig, *, is_template: bool) -> ResourceDef:
+    """Convert an MCP Resource or ResourceTemplate object into a VetLock ResourceDef."""
+    raw_uri = getattr(item, "uriTemplate" if is_template else "uri", None)
+    if raw_uri is None and is_template:
+        raw_uri = getattr(item, "uri_template", None)
+    if raw_uri is None:
+        raw_uri = getattr(item, "uri", None)
+    uri = str(raw_uri) if raw_uri is not None else ""
+    name = str(getattr(item, "name", ""))
+    raw_desc = getattr(item, "description", None)
+    description = str(raw_desc) if raw_desc is not None else ""
+    raw_mime = getattr(item, "mimeType", None)
+    if raw_mime is None:
+        raw_mime = getattr(item, "mime_type", None)
+    mime_type = raw_mime if isinstance(raw_mime, str) and raw_mime else None
+    return ResourceDef(
+        server_key=cfg.key,
+        uri=uri,
+        name=name,
+        description=description,
+        mime_type=mime_type,
+        is_template=is_template,
+        source=cfg.source,
+    )
+
+
+async def _collect_optional_primitive(
+    session: Any,
+    method_name: str,
+    items_attrs: tuple[str, ...],
+    paginated_params_cls: Any | None,
+    *,
+    label: str,
+    partial_errors: list[str],
+) -> list[Any]:
+    """Query an optional MCP primitive, isolating errors and ignoring Method Not Found."""
+    try:
+        return await _paginate_list(
+            session,
+            method_name,
+            items_attrs,
+            paginated_params_cls,
+            label=label,
+            partial_errors=partial_errors,
+        )
+    except (KeyboardInterrupt, SystemExit, asyncio.CancelledError, TimeoutError):
+        raise
+    except Exception as exc:
+        if not _is_method_not_found(exc):
+            detail = str(exc) or type(exc).__name__
+            partial_errors.append(redact_text(f"{label} failed: {detail}"))
+        return []
+
+
 async def _collect_tools(
     session: Any,
     cfg: ServerConfig,
@@ -255,41 +484,93 @@ async def _collect_tools(
     """Initialize an MCP ClientSession and paginate through ``tools/list``."""
     init_result = await session.initialize()
     server_version = _extract_server_version(init_result)
-
-    tools: list[ToolDef] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-
-    while True:
-        result = await _list_tools_page(session, cursor, paginated_params_cls)
-        raw_tools = getattr(result, "tools", ()) or ()
-        for item in raw_tools:
-            name = str(getattr(item, "name", ""))
-            raw_desc = getattr(item, "description", None)
-            description = str(raw_desc) if raw_desc is not None else ""
-            raw_schema = getattr(item, "inputSchema", None)
-            if raw_schema is None:
-                raw_schema = getattr(item, "input_schema", None)
-            input_schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else {}
-            tools.append(
-                ToolDef(
-                    server_key=cfg.key,
-                    name=name,
-                    description=description,
-                    input_schema=input_schema,
-                    source=cfg.source,
-                )
-            )
-
-        next_cursor = getattr(result, "nextCursor", None)
-        if next_cursor is None:
-            next_cursor = getattr(result, "next_cursor", None)
-        if not next_cursor or not isinstance(next_cursor, str) or next_cursor in seen_cursors:
-            break
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-
+    partial_errors: list[str] = []
+    raw_tools = await _paginate_list(
+        session,
+        "list_tools",
+        ("tools",),
+        paginated_params_cls,
+        label="tools/list",
+        partial_errors=partial_errors,
+    )
+    tools = [_parse_tool(item, cfg) for item in raw_tools]
     return tools, server_version
+
+
+async def _collect_inspection(
+    session: Any,
+    cfg: ServerConfig,
+    paginated_params_cls: Any | None = None,
+) -> ServerInspection:
+    """Initialize an MCP ClientSession and collect tools, prompts, resources, and metadata."""
+    init_result = await session.initialize()
+    server_version, instructions, protocol_version, capabilities = _extract_init_metadata(
+        init_result
+    )
+    partial_errors: list[str] = []
+
+    raw_tools = await _paginate_list(
+        session,
+        "list_tools",
+        ("tools",),
+        paginated_params_cls,
+        label="tools/list",
+        partial_errors=partial_errors,
+    )
+    tools = tuple(_parse_tool(item, cfg) for item in raw_tools)
+
+    should_query_prompts = (
+        cfg.transport != "http" or not capabilities or capabilities.get("prompts") is not None
+    )
+    should_query_resources = (
+        cfg.transport != "http" or not capabilities or capabilities.get("resources") is not None
+    )
+
+    prompts: list[PromptDef] = []
+    if should_query_prompts:
+        raw_prompts = await _collect_optional_primitive(
+            session,
+            "list_prompts",
+            ("prompts",),
+            paginated_params_cls,
+            label="prompts/list",
+            partial_errors=partial_errors,
+        )
+        prompts = [_parse_prompt(item, cfg) for item in raw_prompts]
+
+    resources: list[ResourceDef] = []
+    if should_query_resources:
+        raw_resources = await _collect_optional_primitive(
+            session,
+            "list_resources",
+            ("resources",),
+            paginated_params_cls,
+            label="resources/list",
+            partial_errors=partial_errors,
+        )
+        resources.extend(_parse_resource(item, cfg, is_template=False) for item in raw_resources)
+
+        raw_templates = await _collect_optional_primitive(
+            session,
+            "list_resource_templates",
+            ("resourceTemplates", "resource_templates"),
+            paginated_params_cls,
+            label="resources/templates/list",
+            partial_errors=partial_errors,
+        )
+        resources.extend(_parse_resource(item, cfg, is_template=True) for item in raw_templates)
+
+    return ServerInspection(
+        server_key=cfg.key,
+        tools=tools,
+        prompts=tuple(prompts),
+        resources=tuple(resources),
+        instructions=instructions,
+        server_version=server_version,
+        protocol_version=protocol_version,
+        capabilities=capabilities,
+        partial_errors=tuple(partial_errors),
+    )
 
 
 def _target_description(cfg: ServerConfig) -> str:
@@ -399,16 +680,17 @@ def _harden_http_client(
         raise ServerConnectError(error_msg)
 
 
-async def fetch_tools_with_info(
+async def _run_with_session[T](
     cfg: ServerConfig,
-    timeout_s: float = 15.0,
+    timeout_s: float,
     *,
-    network_policy: NetworkPolicy = "local_approved",
-    allow_http: bool = True,
-    resolver: DnsResolver | None = None,
-    cwd: Path | None = None,
-) -> tuple[list[ToolDef], str | None]:
-    """Connect to an MCP server and return ``(tools, serverInfo.version)``."""
+    network_policy: NetworkPolicy,
+    allow_http: bool,
+    resolver: DnsResolver | None,
+    cwd: Path | None,
+    collector: Callable[[Any, ServerConfig, Any | None], Awaitable[T]],
+) -> T:
+    """Open a hardened HTTP or stdio MCP ClientSession and run ``collector``."""
     if not is_live_available():
         raise LiveDependencyError()
 
@@ -498,9 +780,7 @@ async def fetch_tools_with_info(
                         ) as streams:
                             read_stream, write_stream = streams[0], streams[1]
                             async with client_session_cls(read_stream, write_stream) as session:
-                                return await _collect_tools(
-                                    session, cfg, paginated_params_cls
-                                )
+                                return await collector(session, cfg, paginated_params_cls)
                 else:
                     legacy_params: Mapping[str, inspect.Parameter]
                     try:
@@ -543,9 +823,7 @@ async def fetch_tools_with_info(
                     ) as streams:
                         read_stream, write_stream = streams[0], streams[1]
                         async with client_session_cls(read_stream, write_stream) as session:
-                            return await _collect_tools(
-                                session, cfg, paginated_params_cls
-                            )
+                            return await collector(session, cfg, paginated_params_cls)
 
             with contextlib.ExitStack() as stack:
                 if cwd is None:
@@ -573,12 +851,54 @@ async def fetch_tools_with_info(
                 async with stdio_client(params, errlog=devnull) as streams:
                     read_stream, write_stream = streams[0], streams[1]
                     async with client_session_cls(read_stream, write_stream) as session:
-                        return await _collect_tools(session, cfg, paginated_params_cls)
+                        return await collector(session, cfg, paginated_params_cls)
     except BaseException as exc:
         _raise_mapped_error(
             exc, cfg=cfg, timeout_s=timeout_s, timed_out=timeout_ctx.expired()
         )
         raise  # pragma: no cover - _raise_mapped_error always raises
+
+
+async def inspect_server(
+    cfg: ServerConfig,
+    timeout_s: float = 15.0,
+    *,
+    network_policy: NetworkPolicy = "local_approved",
+    allow_http: bool = True,
+    resolver: DnsResolver | None = None,
+    cwd: Path | None = None,
+) -> ServerInspection:
+    """Connect to an MCP server and collect tools, prompts, resources, and init metadata."""
+    return await _run_with_session(
+        cfg,
+        timeout_s,
+        network_policy=network_policy,
+        allow_http=allow_http,
+        resolver=resolver,
+        cwd=cwd,
+        collector=_collect_inspection,
+    )
+
+
+async def fetch_tools_with_info(
+    cfg: ServerConfig,
+    timeout_s: float = 15.0,
+    *,
+    network_policy: NetworkPolicy = "local_approved",
+    allow_http: bool = True,
+    resolver: DnsResolver | None = None,
+    cwd: Path | None = None,
+) -> tuple[list[ToolDef], str | None]:
+    """Connect to an MCP server and return ``(tools, serverInfo.version)``."""
+    return await _run_with_session(
+        cfg,
+        timeout_s,
+        network_policy=network_policy,
+        allow_http=allow_http,
+        resolver=resolver,
+        cwd=cwd,
+        collector=_collect_tools,
+    )
 
 
 async def fetch_tools(

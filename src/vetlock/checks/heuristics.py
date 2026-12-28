@@ -4,14 +4,16 @@ import base64
 import binascii
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Any
 
-from vetlock.models import Finding, Severity, ToolDef
+from vetlock.models import Finding, ServerInspection, Severity, ToolDef
 from vetlock.redaction import redact_text
 
 __all__ = [
     "INVISIBLE_RE",
     "OVERRIDE_RE",
     "SENSITIVE_PATH_RE",
+    "check_server_inspection_heuristics",
     "check_tool_heuristics",
     "find_suspicious_base64",
     "iter_tool_text",
@@ -57,6 +59,32 @@ _IGNORED_URI_RE = re.compile(
 )
 _BASE64_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{38,}={0,2}(?![A-Za-z0-9+/=_-])"
+)
+
+_LINE_CONTINUATION_RE = re.compile(r"\\\r?\n")
+
+# Mirrors VL107 (CRITICAL) piped remote execution or reverse-shell patterns.
+_REMOTE_EXEC_RE = re.compile(
+    r"(?:"
+    r"curl\s+[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"
+    r"|wget\s+[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"
+    r"|base64\s+(?:-d|--decode)[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"
+    r"|/dev/tcp/"
+    r"|\bnc\s+(?:[^\n]*\s)?-e\b"
+    r"|Invoke-Expression\s*\(\s*\(?New-Object"
+    r"|\biex\s*\(\s*irm\b"
+    r"|(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*-enc(?:odedcommand)?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Mirrors VL108 (HIGH) unpinned remote script download-and-execute patterns.
+_UNPINNED_DOWNLOAD_EXEC_RE = re.compile(
+    r"(?:"
+    r"(?:curl|wget)[^\n]*\s(?:-[oO]|--output)\s+\S+[^\n]*&&[^\n]*chmod\s+\+x"
+    r"|chmod\s+\+x[^\n]*&&[^\n]*\./"
+    r")",
+    re.IGNORECASE,
 )
 
 _MIN_BASE64_LEN = 40
@@ -126,9 +154,15 @@ def _walk_schema(value: object, path: str) -> Iterator[tuple[str, str]]:
 
 
 def iter_tool_text(tool: ToolDef) -> Iterator[tuple[str, str]]:
-    """Yield (location, text) for a tool's description and all nested schema strings."""
+    """Yield (location, text) for a tool's description, title, schemas, and annotations."""
     yield ("description", tool.description)
+    if tool.title is not None:
+        yield ("title", tool.title)
     yield from _walk_schema(tool.input_schema, "schema")
+    if tool.output_schema is not None:
+        yield from _walk_schema(tool.output_schema, "output_schema")
+    if tool.annotations is not None:
+        yield from _walk_schema(tool.annotations, "annotations")
 
 
 def _overlaps_any(span: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
@@ -327,5 +361,102 @@ def check_tool_heuristics(tool: ToolDef, other_tool_names: set[str]) -> list[Fin
                 source=tool.source,
             )
         )
+
+    return findings
+
+
+def _make_location_message(label: str) -> Callable[[re.Match[str], str], str]:
+    return lambda _m, loc: f"{label} in {loc}"
+
+
+def _check_surface_heuristics(synthetic: ToolDef) -> list[Finding]:
+    """Run VL101-VL108 heuristic checks on a synthetic instructions/prompt/resource surface."""
+    findings = check_tool_heuristics(synthetic, set())
+    text_entries = [
+        (location, _LINE_CONTINUATION_RE.sub(" ", text))
+        for location, text in iter_tool_text(synthetic)
+    ]
+    exec_rules: tuple[tuple[str, Severity, re.Pattern[str], str], ...] = (
+        (
+            "VL107",
+            Severity.CRITICAL,
+            _REMOTE_EXEC_RE,
+            "Piped remote execution or reverse shell pattern",
+        ),
+        (
+            "VL108",
+            Severity.HIGH,
+            _UNPINNED_DOWNLOAD_EXEC_RE,
+            "Unpinned remote script download-and-execute pattern",
+        ),
+    )
+    for rule_id, severity, pattern, label in exec_rules:
+        if finding := _first_regex_finding(
+            synthetic,
+            text_entries,
+            rule_id=rule_id,
+            severity=severity,
+            pattern=pattern,
+            message_fn=_make_location_message(label),
+        ):
+            findings.append(finding)
+    return findings
+
+
+def check_server_inspection_heuristics(inspection: ServerInspection) -> list[Finding]:
+    """Run heuristics across tools, server instructions, prompts, and resources."""
+    findings: list[Finding] = []
+    all_tool_names = {tool.name for tool in inspection.tools}
+    for tool in inspection.tools:
+        findings.extend(check_tool_heuristics(tool, all_tool_names - {tool.name}))
+
+    default_source = (
+        inspection.tools[0].source
+        if inspection.tools
+        else (
+            inspection.prompts[0].source
+            if inspection.prompts
+            else (inspection.resources[0].source if inspection.resources else None)
+        )
+    )
+
+    if inspection.instructions:
+        inst_surface = ToolDef(
+            server_key=inspection.server_key,
+            name="__server_instructions__",
+            description=inspection.instructions,
+            input_schema={},
+            source=default_source,
+        )
+        findings.extend(_check_surface_heuristics(inst_surface))
+
+    for prompt in inspection.prompts:
+        prompt_surface = ToolDef(
+            server_key=inspection.server_key,
+            name=f"prompt:{prompt.name}",
+            description=prompt.description,
+            input_schema={
+                "name": prompt.name,
+                "arguments": list(prompt.arguments),
+            },
+            source=prompt.source or default_source,
+        )
+        findings.extend(_check_surface_heuristics(prompt_surface))
+
+    for resource in inspection.resources:
+        resource_schema: dict[str, Any] = {
+            "uri": resource.uri,
+            "name": resource.name,
+        }
+        if resource.mime_type is not None:
+            resource_schema["mime_type"] = resource.mime_type
+        resource_surface = ToolDef(
+            server_key=inspection.server_key,
+            name=f"resource:{resource.name}",
+            description=resource.description,
+            input_schema=resource_schema,
+            source=resource.source or default_source,
+        )
+        findings.extend(_check_surface_heuristics(resource_surface))
 
     return findings

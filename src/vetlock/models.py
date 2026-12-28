@@ -9,8 +9,11 @@ from typing import Any, Literal
 __all__ = [
     "CoverageStats",
     "Finding",
+    "PromptDef",
+    "ResourceDef",
     "SchemaSnapshot",
     "ServerConfig",
+    "ServerInspection",
     "Severity",
     "SkillArtifact",
     "TargetError",
@@ -55,13 +58,55 @@ class ServerConfig:
 
 @dataclass(frozen=True)
 class ToolDef:
-    """Single MCP tool definition loaded from an offline schema snapshot."""
+    """Single MCP tool definition loaded from a schema snapshot or live server."""
 
     server_key: str
     name: str
     description: str
     input_schema: dict[str, Any]
     source: Path | None = None
+    title: str | None = None
+    output_schema: dict[str, Any] | None = None
+    annotations: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class PromptDef:
+    """Single MCP prompt definition returned by ``prompts/list``."""
+
+    server_key: str
+    name: str
+    description: str
+    arguments: tuple[dict[str, Any], ...] = ()
+    source: Path | None = None
+
+
+@dataclass(frozen=True)
+class ResourceDef:
+    """Single MCP resource or resource template returned by ``resources/*list``."""
+
+    server_key: str
+    uri: str
+    name: str
+    description: str
+    mime_type: str | None = None
+    is_template: bool = False
+    source: Path | None = None
+
+
+@dataclass(frozen=True)
+class ServerInspection:
+    """Complete MCP protocol inspection result for a live server session."""
+
+    server_key: str
+    tools: tuple[ToolDef, ...]
+    prompts: tuple[PromptDef, ...] = ()
+    resources: tuple[ResourceDef, ...] = ()
+    instructions: str | None = None
+    server_version: str | None = None
+    protocol_version: str | None = None
+    capabilities: Mapping[str, Any] = field(default_factory=dict)
+    partial_errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,15 +145,28 @@ class Finding:
     evidence: str = ""
     tool: str | None = None
     source: Path | None = None
+    fingerprint: str | None = None
+    confidence: Literal["high", "medium", "low"] | None = None
 
 
 @dataclass(frozen=True)
 class TargetError:
     """Error recorded while reading or parsing a scan target without aborting the scan."""
 
-    target_kind: Literal["config", "schema", "skill"]
+    target_kind: Literal[
+        "config",
+        "schema",
+        "skill",
+        "pin_store",
+        "registry",
+        "live_server",
+        "policy",
+        "sandbox",
+    ]
     path: Path
     message: str
+    failure_code: str | None = None
+    is_failure: bool = True
 
 
 @dataclass(frozen=True)

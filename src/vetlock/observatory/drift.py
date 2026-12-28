@@ -630,10 +630,13 @@ def classify_tool_diff(
     old_version: str | None,
     new_version: str | None,
     reviewer: Tier3Reviewer | None = None,
+    old_instructions: str | None = None,
+    new_instructions: str | None = None,
 ) -> list[DiffFinding]:
-    """Compare old and new tool snapshots using the 3-tier diff-only drift classifier."""
+    """Compare old and new server snapshots using the 3-tier diff-only drift classifier."""
     old_by_name = {tool.name: tool for tool in old_tools}
-    all_new_names = {tool.name for tool in new_tools}
+    new_by_name = {tool.name: tool for tool in new_tools}
+    all_new_names = set(new_by_name)
     is_unversioned = old_version == new_version
 
     findings: list[DiffFinding] = []
@@ -649,5 +652,53 @@ def classify_tool_diff(
         )
         if finding is not None:
             findings.append(finding)
+
+    for old_tool in old_by_name.values():
+        if old_tool.name not in new_by_name:
+            findings.append(
+                DiffFinding(
+                    tool_name=old_tool.name,
+                    tier="suspicious",
+                    severity=Severity.CRITICAL if is_unversioned else Severity.MEDIUM,
+                    unversioned_mutation=is_unversioned,
+                    added_text="",
+                    rule_ids=("VL_DRIFT_REMOVED",),
+                    summary=redact_text(f"Tool '{old_tool.name}' was removed"),
+                )
+            )
+
+    if (old_instructions is not None or new_instructions is not None) and (
+        (old_instructions or "") != (new_instructions or "")
+    ):
+        server_key = (
+            new_tools[0].server_key
+            if new_tools
+            else (old_tools[0].server_key if old_tools else "")
+        )
+        old_inst_tool = (
+            ToolDef(
+                server_key=server_key,
+                name="__server_instructions__",
+                description=old_instructions,
+                input_schema={},
+            )
+            if old_instructions is not None
+            else None
+        )
+        new_inst_tool = ToolDef(
+            server_key=server_key,
+            name="__server_instructions__",
+            description=new_instructions or "",
+            input_schema={},
+        )
+        inst_finding = _classify_single_tool(
+            old_inst_tool,
+            new_inst_tool,
+            set(),
+            is_unversioned=is_unversioned,
+            reviewer=reviewer,
+        )
+        if inst_finding is not None:
+            findings.append(inst_finding)
 
     return findings
