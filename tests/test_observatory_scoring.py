@@ -833,7 +833,7 @@ def test_drifts_truncated_flag_when_exceeding_query_limit(tmp_path: Path) -> Non
                     old_snapshot_id=snap.id,
                     new_snapshot_id=snap.id,
                     tool_name="ping",
-                    tier="benign",
+                    tier="noise",
                     severity=Severity.INFO,
                     unversioned_mutation=False,
                     added_text="",

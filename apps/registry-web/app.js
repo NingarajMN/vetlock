@@ -150,10 +150,10 @@
   }
 
   function isUnratedTarget(grade, rawScore) {
-    if (grade === "U" || rawScore === null || rawScore === undefined) {
+    if (grade === "U" || typeof rawScore !== "number") {
       return true;
     }
-    return !Number.isFinite(Number(rawScore));
+    return !Number.isFinite(rawScore);
   }
 
   function formatPollSuccessRate(rate) {

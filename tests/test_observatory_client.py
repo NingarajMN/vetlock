@@ -877,6 +877,14 @@ class TestLookupAndCheckConfigs:
                     "score": 105,
                     "drift_count": 0,
                 },
+                {
+                    "canonical_id": "npm:unrated-int-score",
+                    "kind": "npm_mcp",
+                    "display_name": "Bad Int Score on Unrated",
+                    "grade": "U",
+                    "score": 100,
+                    "drift_count": 0,
+                },
             ]
         )
         client = TrustRegistryClient.from_dict(payload)

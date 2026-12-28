@@ -416,7 +416,9 @@ def _parse_entry(item: object) -> RegistryEntry | None:
 
     raw_score = item.get("score")
     score: int | None
-    if grade == "U" and raw_score is None:
+    if grade == "U":
+        if raw_score is not None:
+            return None
         score = None
     else:
         if not isinstance(raw_score, int) or isinstance(raw_score, bool):
