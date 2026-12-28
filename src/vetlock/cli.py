@@ -27,6 +27,7 @@ from vetlock.checks.classifier import (
 )
 from vetlock.consent import collect_connect_consent
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
+from vetlock.errors import is_failure_code
 from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
     CoverageStats,
@@ -122,6 +123,9 @@ _STATUS_STYLES: dict[str, str] = {
     "requires_admin_deployment": "cyan",
     "unsupported": "bold red",
 }
+_CONFIG_FAILURE_KINDS: frozenset[str] = frozenset(
+    {"config", "pin_store", "registry", "live_server", "policy", "sandbox"}
+)
 
 
 def _version_callback(value: bool) -> None:
@@ -336,6 +340,8 @@ def _run_evaluation(
                         target_kind="config",
                         path=Path("<--server>"),
                         message="Empty --server filter provided; no MCP server matched.",
+                        failure_code="VL_E009",
+                        is_failure=True,
                     )
                 )
             else:
@@ -351,6 +357,8 @@ def _run_evaluation(
                                 "No discovered MCP server matched --server filter: "
                                 + ", ".join(sorted(allowed))
                             ),
+                            failure_code="VL_E009",
+                            is_failure=True,
                         )
                     )
 
@@ -369,6 +377,8 @@ def _run_evaluation(
                             f"User declined live connection to {redact_text(cfg.key)} "
                             "(pass --yes to approve non-interactively)"
                         ),
+                        failure_code="VL_E009",
+                        is_failure=True,
                     )
                 )
 
@@ -661,9 +671,11 @@ def scan(
         )
         errors.append(
             TargetError(
-                target_kind="config",
+                target_kind="pin_store",
                 path=pin_store.path,
                 message=redact_text(msg),
+                failure_code="VL_E007",
+                is_failure=True,
             )
         )
 
@@ -685,9 +697,11 @@ def scan(
         except (OSError, ValueError) as exc:
             errors.append(
                 TargetError(
-                    target_kind="config",
+                    target_kind="registry",
                     path=Path(redact_text(registry)),
                     message=redact_text(str(exc)),
+                    failure_code="VL_E007",
+                    is_failure=True,
                 )
             )
 
@@ -738,6 +752,12 @@ def scan(
     if ci:
         max_severity = report.max_severity()
         if max_severity is not None and max_severity >= fail_on_severity:
+            if report.coverage.has_failures:
+                typer.echo(
+                    "Warning: scan also encountered target failures (incomplete scan); "
+                    "see errors in report.",
+                    err=True,
+                )
             raise typer.Exit(code=1)
         if report.coverage.has_failures:
             raise typer.Exit(code=3)
@@ -1255,11 +1275,23 @@ def policy_check(
 
     coverage = CoverageStats(
         configs_scanned=len(configs),
-        configs_failed=sum(1 for err in redacted_errors if err.target_kind == "config"),
+        configs_failed=sum(
+            1
+            for err in redacted_errors
+            if err.target_kind in _CONFIG_FAILURE_KINDS
+            and err.is_failure
+            and is_failure_code(err.failure_code)
+        ),
         schemas_scanned=0,
         schemas_failed=0,
         skills_scanned=len(skills),
-        skills_failed=sum(1 for err in redacted_errors if err.target_kind == "skill"),
+        skills_failed=sum(
+            1
+            for err in redacted_errors
+            if err.target_kind == "skill"
+            and err.is_failure
+            and is_failure_code(err.failure_code)
+        ),
     )
     report = ScanReport(
         findings=redacted_findings,
@@ -1283,6 +1315,12 @@ def policy_check(
     if ci:
         max_severity = report.max_severity()
         if max_severity is not None and max_severity >= fail_on_severity:
+            if report.coverage.has_failures:
+                typer.echo(
+                    "Warning: scan also encountered target failures (incomplete scan); "
+                    "see errors in report.",
+                    err=True,
+                )
             raise typer.Exit(code=1)
         if report.coverage.has_failures:
             raise typer.Exit(code=3)
@@ -1459,6 +1497,10 @@ def observatory_poll(
         bool,
         typer.Option("--json", help="Emit machine-readable JSON poll summary to stdout."),
     ] = False,
+    ci: Annotated[
+        bool,
+        typer.Option("--ci", help="Exit with code 3 if any polled remote target fails."),
+    ] = False,
 ) -> None:
     """Poll active remote MCP targets read-only (initialize + tools/list) and detect drift."""
     if not math.isfinite(timeout) or timeout <= 0:
@@ -1510,6 +1552,8 @@ def observatory_poll(
             "drifts_detected": summary.drifts_detected,
         }
         _write_stdout_utf8(redact_text(json.dumps(payload, indent=2, ensure_ascii=False)))
+        if ci and summary.failed > 0:
+            raise typer.Exit(code=3)
         return
 
     Console().print(
@@ -1525,6 +1569,8 @@ def observatory_poll(
         ),
         soft_wrap=True,
     )
+    if ci and summary.failed > 0:
+        raise typer.Exit(code=3)
 
 
 @observatory_app.command("diffs")

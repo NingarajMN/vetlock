@@ -5,15 +5,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from vetlock.checks.classifier import InjectionClassifier, classify_skill, classify_tool
-from vetlock.checks.heuristics import check_tool_heuristics
+from vetlock.checks.heuristics import (
+    check_server_inspection_heuristics,
+    check_tool_heuristics,
+)
 from vetlock.checks.secrets import check_config_secrets
 from vetlock.checks.skills import check_skill
-from vetlock.mcp_client import ServerConnectError, fetch_tools
+from vetlock.errors import is_failure_code
+from vetlock.mcp_client import ServerConnectError, inspect_server
 from vetlock.models import (
     CoverageStats,
     Finding,
     SchemaSnapshot,
     ServerConfig,
+    ServerInspection,
     Severity,
     SkillArtifact,
     TargetError,
@@ -25,6 +30,14 @@ from vetlock.redaction import redact_finding, redact_text
 __all__ = ["ScanReport", "run_live_scan", "run_offline_scan"]
 
 _SEVERITY_KEYS: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+_CONFIG_FAILURE_KINDS: frozenset[str] = frozenset(
+    {"config", "pin_store", "registry", "live_server", "policy", "sandbox"}
+)
+
+
+def _is_effective_failure(err: TargetError) -> bool:
+    """Return True when a TargetError represents an incomplete-scan failure."""
+    return err.is_failure and is_failure_code(err.failure_code)
 
 
 def _finding_sort_key(finding: Finding) -> tuple[int, str, str, str]:
@@ -64,6 +77,7 @@ def _evaluate_targets(
     skipped: int,
     pins: PinStore | None,
     classifier: InjectionClassifier | None,
+    inspections: Mapping[str, ServerInspection] | None = None,
 ) -> ScanReport:
     raw_findings: list[Finding] = []
 
@@ -86,6 +100,17 @@ def _evaluate_targets(
             raw_findings.extend(check_tool_heuristics(tool, other_tool_names))
             if classifier is not None:
                 raw_findings.extend(classify_tool(tool, classifier))
+
+    if inspections:
+        for pin_key, inspection in inspections.items():
+            cfg_source = fetched[pin_key][0].source if pin_key in fetched else None
+            # Tool heuristics already run above with cross-server VL104 scoping;
+            # evaluate instructions, prompts, and resources without duplicating tool findings.
+            surface_inspection = replace(inspection, tools=())
+            for finding in check_server_inspection_heuristics(surface_inspection):
+                if finding.source is None and cfg_source is not None:
+                    finding = replace(finding, source=cfg_source)
+                raw_findings.append(finding)
 
     skill_errors: list[TargetError] = []
     for skill in skills:
@@ -124,11 +149,23 @@ def _evaluate_targets(
 
     coverage = CoverageStats(
         configs_scanned=len(configs),
-        configs_failed=sum(1 for err in redacted_errors if err.target_kind == "config"),
+        configs_failed=sum(
+            1
+            for err in redacted_errors
+            if err.target_kind in _CONFIG_FAILURE_KINDS and _is_effective_failure(err)
+        ),
         schemas_scanned=len(schemas),
-        schemas_failed=sum(1 for err in redacted_errors if err.target_kind == "schema"),
+        schemas_failed=sum(
+            1
+            for err in redacted_errors
+            if err.target_kind == "schema" and _is_effective_failure(err)
+        ),
         skills_scanned=len(skills),
-        skills_failed=sum(1 for err in redacted_errors if err.target_kind == "skill"),
+        skills_failed=sum(
+            1
+            for err in redacted_errors
+            if err.target_kind == "skill" and _is_effective_failure(err)
+        ),
         skipped=skipped,
     )
 
@@ -183,19 +220,21 @@ async def run_live_scan(
 
     async def _fetch_one(
         cfg: ServerConfig,
-    ) -> tuple[str, ServerConfig, tuple[ToolDef, ...]] | TargetError:
+    ) -> tuple[str, ServerConfig, ServerInspection] | TargetError:
         async with sem:
             try:
-                tools = await fetch_tools(cfg, timeout_s=timeout_s)
+                inspection = await inspect_server(cfg, timeout_s=timeout_s)
             except ServerConnectError as exc:
                 detail = str(exc)
                 msg = detail if cfg.key in detail else f"{cfg.key}: {detail}"
                 return TargetError(
-                    target_kind="config",
+                    target_kind="live_server",
                     path=cfg.source,
                     message=redact_text(msg),
+                    failure_code="VL_E001",
+                    is_failure=True,
                 )
-            return (project_pin_key(cfg.key, cfg.source, scope=cfg.scope), cfg, tuple(tools))
+            return (project_pin_key(cfg.key, cfg.source, scope=cfg.scope), cfg, inspection)
 
     tasks = [asyncio.create_task(_fetch_one(cfg)) for cfg in configs]
     try:
@@ -210,18 +249,30 @@ async def run_live_scan(
 
     live_errors: list[TargetError] = []
     fetched: dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]] = {}
+    inspections: dict[str, ServerInspection] = {}
     for item in results:
         if isinstance(item, TargetError):
             live_errors.append(item)
         else:
-            base_pin_key, cfg, tools = item
+            base_pin_key, cfg, inspection = item
             pin_key = base_pin_key
             if pin_key in fetched:
                 suffix = 2
                 while f"{base_pin_key}#{suffix}" in fetched:
                     suffix += 1
                 pin_key = f"{base_pin_key}#{suffix}"
-            fetched[pin_key] = (cfg, tools)
+            fetched[pin_key] = (cfg, inspection.tools)
+            inspections[pin_key] = inspection
+            for partial_msg in inspection.partial_errors:
+                live_errors.append(
+                    TargetError(
+                        target_kind="live_server",
+                        path=cfg.source,
+                        message=redact_text(partial_msg),
+                        failure_code="VL_E008",
+                        is_failure=True,
+                    )
+                )
 
     report = _evaluate_targets(
         configs=configs,
@@ -233,5 +284,6 @@ async def run_live_scan(
         skipped=skipped,
         pins=pins,
         classifier=classifier,
+        inspections=inspections,
     )
     return report, fetched

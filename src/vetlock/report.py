@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import quote
@@ -17,6 +19,7 @@ from vetlock.scanner import ScanReport
 
 __all__ = [
     "RULE_CATALOG",
+    "compute_finding_fingerprint",
     "render_json",
     "render_sarif",
     "render_text",
@@ -188,6 +191,28 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
             "MCP server has Trust Registry Grade C (moderate behavioral or drift risk)."
         ),
     },
+    "VL_DRIFT_EXEC": {
+        "name": "DriftRemoteExecution",
+        "shortDescription": (
+            "Tool drift introduced a piped remote execution or shell dropper pattern."
+        ),
+    },
+    "VL_DRIFT_URL": {
+        "name": "DriftExternalUrl",
+        "shortDescription": (
+            "Tool drift introduced a new or downgraded external URL reference."
+        ),
+    },
+    "VL_DRIFT_IMPERATIVE": {
+        "name": "DriftImperativeDirective",
+        "shortDescription": (
+            "Tool drift introduced an imperative directive steering agent behavior."
+        ),
+    },
+    "VL_DRIFT_REMOVED": {
+        "name": "DriftToolRemoved",
+        "shortDescription": "Previously observed MCP tool was removed from the server.",
+    },
 }
 
 _SEVERITY_STYLES: dict[Severity, str] = {
@@ -325,11 +350,36 @@ def render_text(report: ScanReport, console: Console) -> None:
     )
 
 
+def compute_finding_fingerprint(finding: Finding) -> str:
+    """Compute a deterministic 16-char SHA-256 fingerprint for a finding."""
+    raw = f"{finding.rule_id}|{finding.target_key}|{finding.tool or ''}|{finding.message}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _serialize_json_finding(finding: Finding) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "rule_id": finding.rule_id,
+        "severity": finding.severity.name.lower(),
+        "target_key": finding.target_key,
+        "tool": finding.tool,
+        "source": (redact_text(str(finding.source)) if finding.source is not None else None),
+        "message": finding.message,
+        "evidence": finding.evidence,
+        "fingerprint": finding.fingerprint or compute_finding_fingerprint(finding),
+    }
+    if finding.confidence is not None:
+        entry["confidence"] = finding.confidence
+    return entry
+
+
 def render_json(report: ScanReport) -> str:
     """Serialize report to VetLock JSON schema version 1 with centralized redaction."""
     safe = _sanitize_report(report)
     payload: dict[str, Any] = {
         "version": 1,
+        "tool_version": __version__,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "incomplete_scan": safe.coverage.has_failures,
         "coverage": asdict(safe.coverage),
         "summary": safe.counts(),
         "warnings": list(safe.warnings),
@@ -338,23 +388,12 @@ def render_json(report: ScanReport) -> str:
                 "target_kind": err.target_kind,
                 "path": redact_text(str(err.path)),
                 "message": err.message,
+                "failure_code": err.failure_code,
+                "is_failure": err.is_failure,
             }
             for err in safe.errors
         ],
-        "findings": [
-            {
-                "rule_id": finding.rule_id,
-                "severity": finding.severity.name.lower(),
-                "target_key": finding.target_key,
-                "tool": finding.tool,
-                "source": (
-                    redact_text(str(finding.source)) if finding.source is not None else None
-                ),
-                "message": finding.message,
-                "evidence": finding.evidence,
-            }
-            for finding in safe.findings
-        ],
+        "findings": [_serialize_json_finding(finding) for finding in safe.findings],
     }
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -387,6 +426,9 @@ def render_sarif(report: ScanReport) -> str:
             "ruleId": finding.rule_id,
             "level": _sarif_level(finding.severity),
             "message": {"text": finding.message},
+            "partialFingerprints": {
+                "vetlock/v1": finding.fingerprint or compute_finding_fingerprint(finding),
+            },
             "properties": properties,
         }
         if finding.source is not None:
@@ -433,6 +475,10 @@ def render_sarif(report: ScanReport) -> str:
                 },
                 "results": results,
                 "invocations": [invocation],
+                "properties": {
+                    "incompleteScan": safe.coverage.has_failures,
+                    "coverage": asdict(safe.coverage),
+                },
             }
         ],
     }

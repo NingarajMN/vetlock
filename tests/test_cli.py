@@ -15,6 +15,7 @@ from vetlock.models import (
     Finding,
     SchemaSnapshot,
     ServerConfig,
+    ServerInspection,
     Severity,
     ToolDef,
 )
@@ -64,7 +65,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.7.1" in result.output
+    assert "0.8.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -1489,20 +1490,23 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
         },
     )
 
-    async def _fake_fetch(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
+    async def _fake_inspect(cfg: ServerConfig, timeout_s: float = 15.0) -> ServerInspection:
         _ = timeout_s
-        return [
-            ToolDef(
-                server_key=cfg.key,
-                name="ping",
-                description="Clean tool description.",
-                input_schema={"type": "object"},
-                source=cfg.source,
-            )
-        ]
+        return ServerInspection(
+            server_key=cfg.key,
+            tools=(
+                ToolDef(
+                    server_key=cfg.key,
+                    name="ping",
+                    description="Clean tool description.",
+                    input_schema={"type": "object"},
+                    source=cfg.source,
+                ),
+            ),
+        )
 
     monkeypatch.setattr("vetlock.cli.is_live_available", lambda: True)
-    monkeypatch.setattr("vetlock.scanner.fetch_tools", _fake_fetch)
+    monkeypatch.setattr("vetlock.scanner.inspect_server", _fake_inspect)
     runner = CliRunner()
 
     res = runner.invoke(
@@ -1531,19 +1535,24 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
     assert gh_secret not in res.stderr
 
     # Re-pinning an updated clean target works even if pins.json already has a stale baseline.
-    async def _fake_fetch_updated(cfg: ServerConfig, timeout_s: float = 15.0) -> list[ToolDef]:
+    async def _fake_inspect_updated(
+        cfg: ServerConfig, timeout_s: float = 15.0
+    ) -> ServerInspection:
         _ = timeout_s
-        return [
-            ToolDef(
-                server_key=cfg.key,
-                name="ping",
-                description="Updated clean tool description v2.",
-                input_schema={"type": "object"},
-                source=cfg.source,
-            )
-        ]
+        return ServerInspection(
+            server_key=cfg.key,
+            tools=(
+                ToolDef(
+                    server_key=cfg.key,
+                    name="ping",
+                    description="Updated clean tool description v2.",
+                    input_schema={"type": "object"},
+                    source=cfg.source,
+                ),
+            ),
+        )
 
-    monkeypatch.setattr("vetlock.scanner.fetch_tools", _fake_fetch_updated)
+    monkeypatch.setattr("vetlock.scanner.inspect_server", _fake_inspect_updated)
     res_repin = runner.invoke(
         app,
         [
@@ -1641,7 +1650,10 @@ def test_scan_corrupt_pins_does_not_mutate_and_exits_3_under_ci(
 
     payload = json.loads(res.stdout)
     assert payload["coverage"]["configs_failed"] == 1
-    assert any(err["target_kind"] == "config" for err in payload["errors"])
+    assert any(
+        err["target_kind"] == "pin_store" and err["failure_code"] == "VL_E007"
+        for err in payload["errors"]
+    )
     assert secret_tok not in res.stdout
     assert "ghp_…" in res.stdout
 
@@ -3135,7 +3147,8 @@ def test_scan_registry_missing_corrupt_and_url_cache(
     missing_payload = json.loads(res_missing.stdout)
     assert missing_payload["coverage"]["configs_failed"] == 1
     assert len(missing_payload["errors"]) == 1
-    assert missing_payload["errors"][0]["target_kind"] == "config"
+    assert missing_payload["errors"][0]["target_kind"] == "registry"
+    assert missing_payload["errors"][0]["failure_code"] == "VL_E007"
 
     # 2. Corrupt registry fails closed with exit 3 under --ci and redacts secrets.
     secret_tok = "ghp_" + "C" * 36
