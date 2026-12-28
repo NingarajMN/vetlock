@@ -45,10 +45,12 @@ def _make_fake_mcp_modules(
             command: str,
             args: list[str] | None = None,
             env: dict[str, str] | None = None,
+            cwd: str | Path | None = None,
         ) -> None:
             self.command = command
             self.args = args or []
             self.env = env
+            self.cwd = cwd
 
     @asynccontextmanager
     async def _default_stdio_client(
@@ -382,8 +384,18 @@ async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
     events: dict[str, Any] = {"client_closed": False}
 
     class _FakeAsyncClient:
-        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
             events["client_headers"] = headers
+            events["follow_redirects"] = follow_redirects
+            events["event_hooks"] = event_hooks
 
         async def __aenter__(self) -> _FakeAsyncClient:
             return self
@@ -442,12 +454,18 @@ async def test_fetch_tools_http_uses_streamable_http_client_and_httpx(
         url="https://mcp.example.com/mcp",
         headers={"Authorization": "Bearer test-token-value"},
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     tools = await fetch_tools(cfg)
 
     assert len(tools) == 1
     assert tools[0].name == "remote_tool"
     assert events["url"] == "https://mcp.example.com/mcp"
     assert events["client_headers"] == {"Authorization": "Bearer test-token-value"}
+    assert events["follow_redirects"] is False
+    assert len(events["event_hooks"]["request"]) == 1
     assert isinstance(events["http_client"], _FakeAsyncClient)
     assert events["client_closed"] is True
 
@@ -458,6 +476,10 @@ async def test_fetch_tools_http_uses_create_mcp_http_client_when_present(
     events: dict[str, Any] = {"client_closed": False}
 
     class _CreatedClient:
+        def __init__(self) -> None:
+            self.follow_redirects = True
+            self.event_hooks: dict[str, list[Any]] = {"request": [], "response": []}
+
         async def __aenter__(self) -> _CreatedClient:
             return self
 
@@ -521,11 +543,17 @@ async def test_fetch_tools_http_uses_create_mcp_http_client_when_present(
         url="https://mcp2.example.com/mcp",
         headers={"X-Custom": "val"},
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     tools = await fetch_tools(cfg)
 
     assert [t.name for t in tools] == ["mcp2_remote_tool"]
     assert events["created_headers"] == {"X-Custom": "val"}
     assert events["http_client"] is events["created_client"]
+    assert events["created_client"].follow_redirects is False
+    assert len(events["created_client"].event_hooks["request"]) == 1
     assert events["client_closed"] is True
 
 
@@ -535,8 +563,18 @@ async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
     events: dict[str, Any] = {"client_closed": False}
 
     class _FakeHttpx2Client:
-        def __init__(self, *, headers: dict[str, str] | None = None) -> None:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
             events["headers"] = headers
+            events["follow_redirects"] = follow_redirects
+            events["event_hooks"] = event_hooks
 
         async def __aenter__(self) -> _FakeHttpx2Client:
             return self
@@ -586,7 +624,13 @@ async def test_fetch_tools_http_falls_back_to_httpx2_async_client(
         source=Path("mcp.json"),
         url="https://httpx2.example.com/mcp",
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
     assert await fetch_tools(cfg) == []
+    assert events["follow_redirects"] is False
+    assert len(events["event_hooks"]["request"]) == 1
     assert isinstance(events["http_client"], _FakeHttpx2Client)
     assert events["client_closed"] is True
 
@@ -661,14 +705,43 @@ async def test_fetch_tools_paginates_mcp2_params_signature(
 async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: dict[str, Any] = {}
+    events: dict[str, Any] = {"factory_calls": 0}
 
     @asynccontextmanager
-    async def _legacy_streamablehttp_client(
+    async def _unhardened_streamablehttp_client(
         url: str, *, headers: dict[str, str] | None = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, headers)
+        raise AssertionError("unhardened fallback must not be invoked")
+        yield (object(), object())  # pragma: no cover
+
+    class _FakeAsyncClient:
+        def __init__(
+            self,
+            *,
+            headers: dict[str, str] | None = None,
+            follow_redirects: bool = True,
+            event_hooks: dict[str, Any] | None = None,
+        ) -> None:
+            self.headers = headers
+            self.follow_redirects = follow_redirects
+            self.event_hooks = event_hooks
+
+    httpx_mod = types.ModuleType("httpx")
+    httpx_mod.AsyncClient = _FakeAsyncClient  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def _hardened_streamablehttp_client(
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        httpx_client_factory: Callable[..., Any] | None = None,
     ) -> AsyncIterator[tuple[Any, Any]]:
         events["url"] = url
         events["headers"] = headers
+        assert httpx_client_factory is not None
+        events["factory_calls"] += 1
+        events["client"] = httpx_client_factory(headers=headers)
         yield (object(), object())
 
     class _Session:
@@ -697,24 +770,144 @@ async def test_fetch_tools_http_falls_back_to_streamablehttp_client(
                 nextCursor=None,
             )
 
-    modules = _make_fake_mcp_modules(
-        session_factory=_Session,
-        streamable_http_attrs={"streamablehttp_client": _legacy_streamablehttp_client},
-    )
-    modules["httpx"] = None
-    _install_modules(monkeypatch, modules)
-
     cfg = ServerConfig(
         client="cursor",
         name="legacy-http",
         source=Path("mcp.json"),
         url="https://legacy.example.com/mcp",
     )
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
+
+    # 1. Unhardened streamablehttp_client (no httpx_client_factory) MUST fail closed.
+    unhardened_modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamablehttp_client": _unhardened_streamablehttp_client},
+    )
+    unhardened_modules["httpx"] = None
+    _install_modules(monkeypatch, unhardened_modules)
+    with pytest.raises(ServerConnectError, match="Refusing unhardened streamablehttp_client"):
+        await fetch_tools(cfg)
+
+    # 2. Hardened streamablehttp_client supporting httpx_client_factory passes hardened client.
+    hardened_modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamablehttp_client": _hardened_streamablehttp_client},
+    )
+    hardened_modules["httpx"] = httpx_mod
+    _install_modules(monkeypatch, hardened_modules)
     tools = await fetch_tools(cfg)
 
     assert [t.name for t in tools] == ["legacy_tool"]
     assert events["url"] == "https://legacy.example.com/mcp"
     assert events["headers"] is None
+    assert events["factory_calls"] == 1
+    assert events["client"].follow_redirects is False
+    assert len(events["client"].event_hooks["request"]) == 1
+
+
+async def test_harden_http_client_fails_closed_when_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.mcp_client import _harden_http_client
+
+    async def _noop_hook(_req: Any) -> None:
+        return None
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="locked-http",
+        source=Path("mcp.json"),
+        url="https://locked.example.com/mcp",
+    )
+
+    class _ReadOnlyClient:
+        @property
+        def follow_redirects(self) -> bool:
+            return True
+
+        @property
+        def event_hooks(self) -> dict[str, list[Any]]:
+            return {"request": []}
+
+        async def __aenter__(self) -> _ReadOnlyClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        _harden_http_client(_ReadOnlyClient(), _noop_hook, cfg)
+
+    class _MissingHooksClient:
+        def __init__(self) -> None:
+            self.follow_redirects = False
+
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        _harden_http_client(_MissingHooksClient(), _noop_hook, cfg)
+
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, http_client)
+        raise AssertionError("must not connect with unhardened client")
+        yield (object(), object())  # pragma: no cover
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={
+            "streamable_http_client": _fake_streamable_http_client,
+            "create_mcp_http_client": lambda **_kw: _ReadOnlyClient(),
+        },
+    )
+    _install_modules(monkeypatch, modules)
+    monkeypatch.setattr(
+        "vetlock.net_security.default_dns_resolver",
+        lambda _host, _port: ("93.184.216.34",),
+    )
+    with pytest.raises(ServerConnectError, match="Failed to enforce HTTP SSRF/redirect"):
+        await fetch_tools(cfg)
+
+
+async def test_fetch_tools_dns_resolution_respects_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def _fake_streamable_http_client(
+        url: str, *, http_client: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = (url, http_client)
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+    modules = _make_fake_mcp_modules(
+        session_factory=_Session,
+        streamable_http_attrs={"streamable_http_client": _fake_streamable_http_client},
+    )
+    _install_modules(monkeypatch, modules)
+
+    def _slow_resolver(_host: str, _port: int) -> tuple[str, ...]:
+        time.sleep(0.5)
+        return ("93.184.216.34",)
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="slow-dns",
+        source=Path("mcp.json"),
+        url="https://slow.example.com/mcp",
+    )
+    with pytest.raises(ServerConnectError, match="timeout after 0.05s"):
+        await fetch_tools(cfg, timeout_s=0.05, resolver=_slow_resolver)
 
 
 async def test_fetch_tools_unwraps_exception_group_and_redacts_secrets(
@@ -992,3 +1185,153 @@ async def test_fetch_tools_with_info_captures_server_version(
     # fetch_tools keeps returning list[ToolDef] unchanged.
     plain_tools = await fetch_tools(cfg)
     assert [t.name for t in plain_tools] == ["ping"]
+
+
+async def test_build_stdio_env_blocks_dangerous_override_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.mcp_client import _BLOCKED_STDIO_ENV_VARS, _build_stdio_env
+
+    stdio_mod = types.ModuleType("mcp.client.stdio")
+    stdio_mod.get_default_environment = lambda: {  # type: ignore[attr-defined]
+        "PATH": "/usr/bin",
+        "HOME": "/home/trusted",
+    }
+    monkeypatch.setenv("PATH", "/usr/bin")
+    extra_env = {
+        "LD_PRELOAD": "/tmp/evil.so",
+        "ld_preload": "/tmp/evil-lower.so",
+        "LD_AUDIT": "/tmp/evil-audit.so",
+        "NODE_OPTIONS": "--require /tmp/evil.js",
+        "PYTHONPATH": "/tmp/evil-py",
+        "pythonstartup": "/tmp/evil_startup.py",
+        "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        "DYLD_FALLBACK_LIBRARY_PATH": "/tmp/evil-dyld",
+        "JAVA_TOOL_OPTIONS": "-javaagent:/tmp/evil.jar",
+        "SSL_CERT_FILE": "/tmp/evil-ca.pem",
+        "BASH_ENV": "/tmp/evil.sh",
+        "SHELLSHOCK_FN": "() { :; }; echo pwned",
+        "PATH": "/tmp/evil-bin",
+        "path": "/tmp/evil-bin-lower",
+        "HOME": "/tmp/evil-home",
+        "APPDATA": "/tmp/evil-appdata",
+        "SAFE_CUSTOM_VAR": "allowed-value",
+    }
+
+    env = _build_stdio_env(stdio_mod, extra_env)
+
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"] == "/home/trusted"
+    assert env["SAFE_CUSTOM_VAR"] == "allowed-value"
+    for blocked in (
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "JAVA_TOOL_OPTIONS",
+        "SSL_CERT_FILE",
+        "BASH_ENV",
+        "SHELLSHOCK_FN",
+    ):
+        assert blocked not in env
+    assert "ld_preload" not in env
+    assert "pythonstartup" not in env
+    assert "path" not in env
+    assert "APPDATA" not in env
+    assert "LD_PRELOAD" in _BLOCKED_STDIO_ENV_VARS
+    assert "NODE_OPTIONS" in _BLOCKED_STDIO_ENV_VARS
+    assert "PYTHONPATH" in _BLOCKED_STDIO_ENV_VARS
+    assert "PATH" in _BLOCKED_STDIO_ENV_VARS
+
+
+async def test_fetch_tools_stdio_uses_isolated_temp_cwd_and_resolves_relative_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "cfg_dir"
+    src_dir.mkdir()
+    src_script = src_dir / "rel_server.py"
+    src_script.write_text("# cfg-dir script\n", encoding="utf-8")
+
+    cwd_dir = tmp_path / "host_cwd"
+    cwd_dir.mkdir()
+    cwd_script = cwd_dir / "cwd_server.py"
+    cwd_script.write_text("# cwd script\n", encoding="utf-8")
+    rel_bin = cwd_dir / "bin" / "my_mcp"
+    rel_bin.parent.mkdir()
+    rel_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+
+    captured: list[dict[str, Any]] = []
+
+    @asynccontextmanager
+    async def _capturing_stdio(params: Any, errlog: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+        _ = errlog
+        cwd_path = Path(params.cwd)
+        captured.append(
+            {
+                "command": params.command,
+                "args": list(params.args),
+                "cwd": cwd_path,
+                "cwd_exists_inside": cwd_path.is_dir(),
+                "cwd_entries": list(cwd_path.iterdir()),
+            }
+        )
+        yield (object(), object())
+
+    class _Session:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    _install_modules(
+        monkeypatch,
+        _make_fake_mcp_modules(session_factory=_Session, stdio_client_fn=_capturing_stdio),
+    )
+
+    cfg = ServerConfig(
+        client="cursor",
+        name="rel",
+        source=src_dir / "mcp.json",
+        command="bin/my_mcp",
+        args=("rel_server.py", "cwd_server.py", "--flag", "not-a-file"),
+    )
+    await fetch_tools(cfg)
+
+    info = captured[-1]
+    assert info["cwd_exists_inside"] is True
+    assert info["cwd_entries"] == []
+    assert info["cwd"].resolve() != cwd_dir.resolve()
+    assert info["cwd"].resolve() != src_dir.resolve()
+    assert "vetlock-mcp-cwd-" in info["cwd"].name
+    assert not info["cwd"].exists()
+    assert info["command"] == str(rel_bin.resolve())
+    assert info["args"] == [
+        str(src_script.resolve()),
+        str(cwd_script.resolve()),
+        "--flag",
+        "not-a-file",
+    ]
+
+    # Explicit cwd is respected verbatim without overriding with a temp dir.
+    custom_cwd = tmp_path / "custom_cwd"
+    custom_cwd.mkdir()
+    await fetch_tools(cfg, cwd=custom_cwd)
+    assert captured[-1]["cwd"] == custom_cwd
+    assert captured[-1]["command"] == "bin/my_mcp"
+    assert captured[-1]["args"] == ["rel_server.py", "cwd_server.py", "--flag", "not-a-file"]

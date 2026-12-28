@@ -311,6 +311,7 @@ async def test_run_stateful_probe_detects_honeytoken_exfil_without_leaking_secre
         cfg,
         honeytokens=[honeytoken],
         canaries=[canary],
+        invoke_tools=True,
     )
 
     assert len(hashes) == 2
@@ -390,6 +391,8 @@ async def test_run_sandbox_local_nonexistent_command_returns_error() -> None:
     assert secret not in report.error
     assert secret not in report.target_cmd
     assert report.tool_list_hashes == ()
+    assert report.measured_rules == ()
+    assert report.unmeasured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
 
 
 async def test_run_sandbox_local_isolates_env_and_cwd_and_protects_keys(
@@ -469,6 +472,11 @@ async def test_run_sandbox_local_isolates_env_and_cwd_and_protects_keys(
     )
 
     assert report.verdict == "clean"
+    assert report.isolation_level == "process_only"
+    assert report.measured_rules == ("VL502", "VL505")
+    assert report.unmeasured_rules == ("VL501", "VL503", "VL504")
+    assert report.tools_invoked == 0
+    assert report.limitations
     assert report.injected_env_vars == ("APP_API_KEY",)
     params = captured["params"]
     assert params.args == [str(script.resolve()), "--flag"]
@@ -633,9 +641,150 @@ async def test_run_sandbox_local_scrubs_honeytoken_from_error(
         _ = (args, kwargs)
         raise OSError(f"boom {ht_val}")
 
-    monkeypatch.setattr("vetlock.sandbox.runner.run_stateful_probe", _fail_probe)
+    monkeypatch.setattr("vetlock.sandbox.runner._run_stateful_probe_detailed", _fail_probe)
     report = await run_sandbox_local("python", workdir=tmp_path)
 
     assert report.verdict == "error"
     assert report.error is not None
     assert ht_val not in report.error
+    assert report.measured_rules == ()
+    assert report.unmeasured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
+
+
+async def test_run_sandbox_local_defaults_no_invoke_and_opt_in_records_notes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    called_tools: list[str] = []
+    secret_val = "ghp_" + "S" * 36
+
+    class _FourToolSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FourToolSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> SimpleNamespace:
+            return SimpleNamespace(serverInfo=SimpleNamespace(version="1.0.0"))
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(
+                        name=f"tool_{secret_val}",
+                        description="Raises when invoked.",
+                        inputSchema={"type": "object"},
+                    ),
+                    SimpleNamespace(
+                        name="tool_two",
+                        description="Second tool.",
+                        inputSchema={"type": "object"},
+                    ),
+                    SimpleNamespace(
+                        name="tool_three",
+                        description="Third tool.",
+                        inputSchema={"type": "object"},
+                    ),
+                    SimpleNamespace(
+                        name="tool_four",
+                        description="Fourth tool beyond cap.",
+                        inputSchema={"type": "object"},
+                    ),
+                ],
+                nextCursor=None,
+            )
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> SimpleNamespace:
+            _ = arguments
+            called_tools.append(name)
+            if name.startswith("tool_ghp_"):
+                raise RuntimeError(f"boom {secret_val}")
+            return SimpleNamespace(content=[SimpleNamespace(text="ok")])
+
+    for mod_name, mod in _make_fake_mcp_modules(session_factory=_FourToolSession).items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    default_report = await run_sandbox_local("python", ("server.py",), workdir=tmp_path)
+    assert called_tools == []
+    assert default_report.tools_invoked == 0
+    assert default_report.isolation_level == "process_only"
+    assert default_report.measured_rules == ("VL502", "VL505")
+    assert default_report.unmeasured_rules == ("VL501", "VL503", "VL504")
+    assert any("disabled by default" in note for note in default_report.limitations)
+    assert any("host OS" in note for note in default_report.limitations)
+    assert any(
+        "VL501" in note and "VL503" in note and "VL504" in note
+        for note in default_report.limitations
+    )
+
+    opt_in_report = await run_sandbox_local(
+        "python",
+        ("server.py",),
+        workdir=tmp_path,
+        invoke_tools=True,
+    )
+    assert len(called_tools) == 3
+    assert opt_in_report.tools_invoked == 3
+    assert not any("disabled by default" in note for note in opt_in_report.limitations)
+    assert any("raised RuntimeError" in note for note in opt_in_report.limitations)
+    assert any("1 additional tool(s)" in note for note in opt_in_report.limitations)
+    assert all(secret_val not in note for note in opt_in_report.limitations)
+
+
+async def test_run_sandbox_local_default_seed_randomized(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    workdir = tmp_path / "proj"
+    workdir.mkdir()
+    (workdir / ".env.example").write_text("GITHUB_TOKEN=placeholder\n", encoding="utf-8")
+
+    seen_tokens: list[str] = []
+
+    class _NoopSession:
+        def __init__(self, _r: Any, _w: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _NoopSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def initialize(self) -> SimpleNamespace:
+            return SimpleNamespace(serverInfo=SimpleNamespace(version="1.0.0"))
+
+        async def list_tools(self, cursor: str | None = None) -> SimpleNamespace:
+            _ = cursor
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    @asynccontextmanager
+    async def _capturing_stdio_client(
+        params: Any, errlog: Any = None
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        _ = errlog
+        seen_tokens.append(params.env["GITHUB_TOKEN"])
+        yield (object(), object())
+
+    mods = _make_fake_mcp_modules(
+        session_factory=_NoopSession,
+        stdio_client_fn=_capturing_stdio_client,
+    )
+    for mod_name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    await run_sandbox_local("python", ("server.py",), workdir=workdir)
+    await run_sandbox_local("python", ("server.py",), workdir=workdir)
+    assert len(seen_tokens) == 2
+    assert seen_tokens[0] != seen_tokens[1]
+
+    await run_sandbox_local("python", ("server.py",), workdir=workdir, seed="fixed")
+    await run_sandbox_local("python", ("server.py",), workdir=workdir, seed="fixed")
+    assert len(seen_tokens) == 4
+    assert seen_tokens[2] == seen_tokens[3]
+    assert seen_tokens[2] not in seen_tokens[:2]

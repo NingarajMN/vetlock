@@ -112,4 +112,9 @@ def report_to_dict(report: SandboxReport) -> dict[str, Any]:
         "tool_list_hashes": [redact_text(h) for h in report.tool_list_hashes],
         "duration_ms": report.duration_ms,
         "error": redact_text(report.error) if report.error is not None else None,
+        "isolation_level": report.isolation_level,
+        "measured_rules": list(report.measured_rules),
+        "unmeasured_rules": list(report.unmeasured_rules),
+        "limitations": [redact_text(item) for item in report.limitations],
+        "tools_invoked": report.tools_invoked,
     }

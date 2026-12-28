@@ -2,32 +2,39 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`, `CLAUDE.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.6.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `0.7.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
-## Offline-by-Default & Ethical Polling Guarantees
+## Offline-by-Default & Security Hardening Guarantees
 
 By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check` are **strictly offline**:
 
 - It **never** executes configured MCP server commands, **never** opens network sockets, and **never** downloads or loads ML models unless you explicitly pass `--connect` and/or `--ml`.
 - It **never** silently auto-pins targets (no silent Trust-On-First-Use). `vetlock scan` is strictly read-only on `pins.json` (even if `pins.json` is corrupt or unreadable, it is left untouched on disk and fails closed with exit `3` under `--ci`); baselines are written only when you explicitly run `vetlock pin`.
-- Under `--connect`, VetLock prints a redacted launch notice (`Connecting to N server(s); this launches: ...`) and any ML fallback warnings to **stderr** only, and redirects child stdio server `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure machine-readable output.
+- **Per-target `--connect` consent & safe stdio execution:** Under `--connect`, VetLock prints redacted previews of all targets on **stderr** and prompts `[y/N]` per target (failing closed on empty input, `EOF`, or `Ctrl+C`). Pass `--yes` (or `--dangerously-run-mcp-servers`) for non-interactive CI/automation, and `--server <name-or-key>` to restrict which servers connect. Stdio subprocesses strip dangerous loader/environment injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `BASH_ENV`, `ENV`, `PATH`, `PATHEXT`, `COMSPEC`, `SYSTEMROOT`, `WINDIR`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`) from server `env`, spawn inside an isolated temporary `cwd`, and redirect child `stderr` to `os.devnull` so `--json` and `--sarif` stdout remain pure.
+- **Centralized network destination validation:** `src/vetlock/net_security.py` enforces explicit `NetworkPolicy` modes (`public`, `private`, `local_approved`) with DNS resolution checks, canonical/non-standard IPv4/IPv6/cloud IMDS blocks, and redirect hop/downgrade validation across `observatory harvest`, `observatory poll`, `--registry`, and HTTP `--connect`.
 
 When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP servers:
 
-- **Read-only inspection only:** VetLock only performs MCP `initialize` + `tools/list` — it **never** invokes `tools/call` or mutates remote state.
+- **HTTPS-only `public` policy & read-only inspection:** `vetlock observatory poll` enforces HTTPS-only `public` network validation (blocking plaintext `http://`, `localhost`, and private/link-local/IMDS destinations) and only performs MCP `initialize` + `tools/list` — it **never** invokes `tools/call` or mutates remote state.
 - **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)`.
 - **Opt-out enforcement:** Operators can exclude exact URLs, domains, or `*.domain` wildcards via `--opt-out-file`.
 
 When explicitly running `vetlock sandbox`:
 
-- **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with deterministic, format-valid synthetic `VLHONEY...` honeytokens, and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
-- **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command with placeholder honeytoken markers.
-- **Isolation boundary:** `--runtime local` provides environment, honeypot, and stateful-probe isolation without kernel, network, or filesystem sandboxing; use `--runtime gvisor` for full container isolation.
+- **Safe sandbox defaults (`--runtime local`):** `vetlock sandbox run --runtime local` disables `tools/call` invocation by default (`initialize` + `tools/list` only); pass `--invoke-tools` to opt in to safe stateful tool probing (`--no-invoke` remains accepted for backward compatibility). Reports surface honest capability metadata (`isolation_level` as `process_only` or `gvisor_spec_only`, `measured_rules`, `unmeasured_rules`, `limitations`, and `tools_invoked`).
+- **Air-gapped honeytoken safety guarantee:** `vetlock sandbox extract-env` and `vetlock sandbox run` **never** read, inject, or print real host credentials. Required environment variables are populated exclusively with format-valid synthetic `VLHONEY...` honeytokens (randomized seed by default in `run_sandbox_local`; pass an explicit `seed` for deterministic tests), and local runs execute against a temporary planted honeypot `HOME`/`USERPROFILE` (`.ssh/id_rsa`, `.aws/credentials`, `.env`, `.cursor/mcp.json`, `.npmrc`).
+- **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command spec with placeholder honeytoken markers (it does **not** execute containers).
+- **Isolation boundary:** `--runtime local` provides `process_only` environment, honeypot, and stateful-probe isolation (`VL502`, `VL505` measured; `VL501`, `VL503`, `VL504` unmeasured) without kernel, network, or filesystem sandboxing.
 
-## Scope (v0.6)
+## Scope (v0.7)
 
+- **v0.7.0 Security Hardening (`consent.py`, `net_security.py`, `redaction.py`, `sandbox/`)**:
+  - Per-target `--connect` interactive `[y/N]` consent gate on stderr with `--yes` / `--dangerously-run-mcp-servers` and `--server` filter, plus stdio loader env var stripping and isolated temp `cwd`
+  - Centralized network destination validation (`public`, `private`, `local_approved` policies), DNS SSRF & redirect protection, and HTTPS-only `observatory poll`
+  - Safe `--runtime local` sandbox defaults (`tools/call` disabled unless `--invoke-tools` is passed) and honest `process_only` / `gvisor_spec_only` capability reporting
+  - Expanded secret redaction (PEM private keys, URL query secrets, GitLab/npm/HF/PyPI/SendGrid/Stripe/JWT/Basic auth) and owner-only POSIX file/directory permissions (`0o700`/`0o600`) across SQLite `observatory.db`, `~/.vetlock/registry-cache/*.json` (keyed by `url_sha256`), and `pins.json`
 - **Trust Registry Client & Live Registry Harvesters (`vetlock scan --registry`, `vetlock observatory harvest`, `apps/registry-web/`)**:
-  - Offline/cached Trust Registry client (`vetlock scan --registry <index.json|dir|URL>`) matching configured MCP servers (remote URLs, `npx`/`pnpx`/`bunx`/`npm`/`pnpm`, `uvx`/`pipx`, `python -m`) against VetLock Observatory `index.json` feeds to emit Grade F/D/C findings (`VL601`–`VL603`), with `~/.vetlock/registry-cache.json` TTL caching for HTTP(S) feeds and fail-closed exit `3` under `--ci` on registry load errors
+  - Offline/cached Trust Registry client (`vetlock scan --registry <index.json|dir|URL>`) matching configured MCP servers (remote URLs, `npx`/`pnpx`/`bunx`/`npm`/`pnpm`, `uvx`/`pipx`, `python -m`) against VetLock Observatory `index.json` feeds to emit Grade F/D/C findings (`VL601`–`VL603`), with `~/.vetlock/registry-cache/<sha256>.json` TTL caching for HTTP(S) feeds and fail-closed exit `3` under `--ci` on registry load errors
   - Live public registry harvesters (`vetlock observatory harvest --source {official,smithery,glama}`) with SSRF validation (rejecting localhost, non-global IPs, and unsafe redirects), bounded pagination, response size caps, and npm/PyPI latest version helpers
   - Zero-dependency static Public Trust Registry Web UI ([`apps/registry-web/`](apps/registry-web/README.md)) for browsing exported `index.json` and `targets/<sha256>.json` behavioral trust scores and drift timelines
 
@@ -56,7 +63,7 @@ When explicitly running `vetlock sandbox`:
 - **Project-scoped cryptographic hash baselines (`vetlock pin`)** stored atomically in `~/.vetlock/pins.json` (or `--pins PATH`), keyed by `sha256(resolved_source_posix)[:12]:<target_key>` so identically named servers or rule files across repositories never collide. Detects MCP rug pulls (`VL301`–`VL303`) and skill/companion-script mutations (`VL305`), while refusing to pin targets with unresolved `HIGH`/`CRITICAL` findings unless `--force` is passed
 - **Optional local ML classifier (`[ml]` extra)** via `--ml` using `meta-llama/Llama-Prompt-Guard-2-22M` (`VL201`) across tool schemas, skill prose, and companion scripts
 - **Skill & agent rule scanning** across `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, recursive `.cursor/rules/**` (`*.md`, `*.mdc`), `SKILL.md` (including sibling `scripts/` up to depth 3) under `.claude/skills`, `.agents/skills`, `skills`, `~/.claude/skills`, and `~/.gemini/antigravity/skills`, and explicit `--skills-dir` directories (skipping `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, and `.worktrees`, as well as symlinks)
-- **Centralized secret redaction & console-safe output:** known secret patterns are redacted before emission across text, JSON, SARIF (including redacting paths before URI percent-encoding), pin warnings, live connect errors, and ML evidence; invisible, non-printable, and non-cp1252 characters are escaped as `\uXXXX` / `\UXXXXXXXX`
+- **Centralized secret redaction, persistence protection & console-safe output:** known secret patterns (including PEM keys, URL credentials/query secrets, provider tokens, JWTs, and Bearer/Basic auth) are redacted before emission across text, JSON, SARIF (redacting paths before URI percent-encoding), pin warnings, live connect errors, ML evidence, SQLite `observatory.db`, registry cache envelopes, and `pins.json`, with owner-only POSIX permissions (`0o700`/`0o600`); invisible, non-printable, and non-cp1252 characters are escaped as `\uXXXX` / `\UXXXXXXXX`
 
 ## Installation
 
@@ -97,11 +104,11 @@ vetlock scan --schema-file path/to/schemas --ci
 # Approve and pin clean offline schemas and skills to ~/.vetlock/pins.json
 vetlock pin --schema-file path/to/schemas --skills-dir ./skills
 
-# Opt in to live MCP tools/list inspection and pin clean servers
-vetlock pin --config .mcp.json --connect
+# Opt in to live MCP tools/list inspection and pin clean servers (--yes skips per-target prompt in CI)
+vetlock pin --config .mcp.json --connect --yes
 
 # Detect rug-pull mutations against pinned baselines (live + ML + fail-closed CI)
-vetlock scan --config .mcp.json --skills-dir ./skills --connect --ml --ci --json
+vetlock scan --config .mcp.json --skills-dir ./skills --connect --yes --ml --ci --json
 
 # Generate a SARIF 2.1.0 report
 vetlock scan --sarif > vetlock.sarif
@@ -140,7 +147,7 @@ python -m http.server 8080 --directory apps/registry-web
 # Extract required env vars and inspect synthetic honeytoken metadata (never prints raw values)
 vetlock sandbox extract-env ./my-mcp-server --json
 
-# Run a local isolated honeypot behavioral probe against a stdio MCP server
+# Run a local isolated honeypot behavioral probe against a stdio MCP server (tools/call disabled by default; pass --invoke-tools to opt in)
 vetlock sandbox run --cmd python --arg server.py --workdir ./my-mcp-server --runtime local --json
 
 # Generate a hardened air-gapped gVisor docker run command for full container isolation
@@ -204,11 +211,13 @@ During `vetlock scan`:
 | `--no-configs` | Skip MCP configuration scanning. |
 | `--no-skills` | Skip skill and rule scanning. |
 | `--connect` | Explicitly connect to configured MCP servers and inspect live `tools/list` (requires `[live]` extra). |
+| `--yes` / `--dangerously-run-mcp-servers` | Approve connecting to all discovered MCP servers without interactive `[y/N]` prompts (for CI/automation). |
+| `--server NAME_OR_KEY` | Server name or key to connect to under `--connect` (repeatable). |
 | `--pins PATH` | Path to a `PinStore` JSON baseline file to diff against (read-only). |
 | `--no-pins` | Disable pin baseline diffing even if `~/.vetlock/pins.json` exists. |
 | `--ml` | Run optional local Llama Prompt Guard 2 ML prompt-injection classifier (requires `[ml]` extra). |
 | `--timeout SECONDS` | Per-server timeout in seconds when `--connect` is used (default: `15.0`). |
-| `--registry PATH_OR_URL` | Path to a local Observatory `index.json` (or directory) or HTTP(S) Trust Registry URL (cached at `~/.vetlock/registry-cache.json`) for `VL601`–`VL603` lookups. |
+| `--registry PATH_OR_URL` | Path to a local Observatory `index.json` (or directory) or HTTP(S) Trust Registry URL (cached under `~/.vetlock/registry-cache/`) for `VL601`–`VL603` lookups. |
 | `--json` | Emit VetLock JSON report v1 to stdout (mutually exclusive with `--sarif`). |
 | `--sarif` | Emit SARIF 2.1.0 report to stdout (mutually exclusive with `--json`). |
 | `--ci` | Enable fail-closed CI exit codes. |
@@ -226,6 +235,8 @@ Approve and atomically write project-scoped SHA-256 baselines for offline `--sch
 | `--no-configs` | Skip MCP configuration discovery. |
 | `--no-skills` | Skip skill and rule discovery. |
 | `--connect` | Explicitly connect to configured MCP servers to pin live `tools/list` (requires `[live]` extra). |
+| `--yes` / `--dangerously-run-mcp-servers` | Approve connecting to all discovered MCP servers without interactive `[y/N]` prompts (for CI/automation). |
+| `--server NAME_OR_KEY` | Server name or key to connect to under `--connect` (repeatable). |
 | `--ml` | Run optional local Llama Prompt Guard 2 ML classifier during pin gating. |
 | `--pins PATH` | Path to the `PinStore` JSON baseline file (default: `~/.vetlock/pins.json`). |
 | `--force` | Pin targets even when unresolved `HIGH` or `CRITICAL` findings are present. |
@@ -318,7 +329,7 @@ Honeytoken environment extraction and isolated behavioral MCP server sandboxing 
 
 #### `vetlock sandbox extract-env`
 
-Extracts required environment variables statically from a project directory and displays deterministic synthetic honeytoken metadata (`env_var`, `token_kind`, `canary_id`, `source`) without ever emitting raw honeytoken values or reading real host secrets.
+Extracts required environment variables statically from a project directory and displays synthetic honeytoken metadata (`env_var`, `token_kind`, `canary_id`, `source`; randomized seed by default in `run_sandbox_local`, explicit `seed` in Python API for deterministic tests) without ever emitting raw honeytoken values or reading real host secrets.
 
 | Flag | Description |
 |---|---|
@@ -337,8 +348,8 @@ Runs a local isolated honeypot behavioral probe (`--runtime local`, requires `[l
 | `--runtime {local,gvisor}` | Sandbox runtime mode: `local` (default) or `gvisor`. |
 | `--image IMAGE` | Container image for `--runtime gvisor` (default: `python:3.12-slim`). |
 | `--timeout SECONDS` | Sandbox execution timeout in seconds (default: `20.0`). |
-| `--no-invoke` | Skip active `tools/call` invocation during local stateful probing. |
-| `--json` | Emit machine-readable JSON output (`report_to_dict` for `local`, `{"runtime": "gvisor", "command": [...]}` for `gvisor`) to stdout. |
+| `--invoke-tools` | Explicitly invoke up to 3 tools via `tools/call` during local stateful probing (`tools/call` is disabled by default; deprecated `--no-invoke` remains accepted). |
+| `--json` | Emit machine-readable JSON output (`report_to_dict` for `local`, `{"runtime": "gvisor", "executed": false, "isolation_level": "gvisor_spec_only", "command": [...]}` for `gvisor`) to stdout. |
 
 ### Exit Codes
 
@@ -402,21 +413,24 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.6 adds live registry harvesting (`vetlock observatory harvest`), Trust Registry lookups during scanning (`vetlock scan --registry`, `VL601`–`VL603`), and the static Public Trust Registry Web UI (`apps/registry-web/`) on top of the Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`), Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`):
+VetLock v0.7.0 hardens live `--connect` consent and stdio execution, centralizes network/DNS SSRF validation, expands secret redaction and owner-only storage permissions across SQLite, registry caches, and `pins.json`, and enforces safe sandbox defaults with honest capability reporting on top of the Trust Registry (`vetlock scan --registry`, `VL601`–`VL603`), Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`), Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), opt-in live `tools/list` inspection (`--connect`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
 
+Key remaining boundaries:
+
+- **DNS rebinding TOCTOU window:** Pre-connect DNS validation in `net_security.py` reduces DNS SSRF, but stdlib `urllib` and `httpx` re-resolve hostnames on socket connect; a residual sub-second DNS rebinding TOCTOU window remains until a custom pinned-socket transport is added.
+- **Sandbox runtime & gVisor execution limits:** `vetlock sandbox run --runtime gvisor` generates a hardened `docker run` command spec only and does **not** execute containers; `--runtime local` executes directly on the host OS (`process_only`) without kernel/filesystem/network namespace isolation, leaving `VL501`, `VL503`, and `VL504` unmeasured in local mode.
 - **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
-- **Hash-baseline coverage boundary:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes (or compromised upstream npm/PyPI/remote implementations) that preserve the exact same advertised `tools/list` schema, nor mid-session `tools/list_changed` mutations after the initial scan.
-- **No runtime execution or behavioral proof:** Even with `--connect`, VetLock only calls `initialize` and `tools/list` — it never invokes `tools/call` or runs companion scripts, so it cannot observe runtime syscalls, dynamically fetched payloads, or post-install code execution.
+- **Hash-baseline & metadata inspection boundaries:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool schemas (`name`, `description`, `input_schema`) and local skill/rule files plus companion `scripts/`. They **do not** detect silent server-code changes that preserve the exact same advertised `tools/list` schema, and unpolled/failing observatory trust scores (`UNRATED` Grade `U`) plus full MCP `instructions`/`prompts`/`resources` inspection are tracked for upcoming releases (`v0.7.1` / `v0.8.0`).
 - **Heuristic & classifier evasion limits:** Pattern-based rules (`VL101`–`VL108`) and Llama Prompt Guard 2 (`VL201`) reduce false negatives against known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can still be evaded by novel phrasing, adversarial inputs, or multi-file indirection.
 - **No runtime indirect prompt-injection control:** Pre-execution inspection cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
 
 Planned progression:
 
-- **Phase 2 (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor isolation command generation (v0.5), and live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6).
+- **Phase 2 & v0.7.0 hardening (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor spec generation (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), and security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0; `UNRATED` Grade `U` and full MCP `instructions`/`prompts`/`resources` inspection planned for `v0.7.1`/`v0.8.0`).
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 
-See [docs/threat-model.md](docs/threat-model.md) for the complete roadmap including the Phase 2 behavioral observatory/sandbox and Phase 3 team governance layer.
+See [docs/threat-model.md](docs/threat-model.md) for the complete roadmap, v0.7.0 controls, and remaining limitations.
 
 ## Regression Corpus
 

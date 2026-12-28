@@ -11,6 +11,7 @@ __all__ = [
     "HoneytokenSpec",
     "SandboxEvent",
     "SandboxEventKind",
+    "SandboxIsolationLevel",
     "SandboxReport",
     "SandboxRuntime",
     "SandboxVerdict",
@@ -18,6 +19,7 @@ __all__ = [
 
 SandboxVerdict = Literal["clean", "suspicious", "malicious", "error"]
 SandboxRuntime = Literal["local", "gvisor"]
+SandboxIsolationLevel = Literal["process_only", "gvisor_spec_only"]
 SandboxEventKind = Literal[
     "canary_read",
     "honeytoken_exfil",
@@ -74,3 +76,8 @@ class SandboxReport:
     tool_list_hashes: tuple[str, ...]
     duration_ms: int
     error: str | None = None
+    isolation_level: SandboxIsolationLevel = "process_only"
+    measured_rules: tuple[str, ...] = ("VL502", "VL505")
+    unmeasured_rules: tuple[str, ...] = ("VL501", "VL503", "VL504")
+    limitations: tuple[str, ...] = ()
+    tools_invoked: int = 0

@@ -477,11 +477,17 @@ async def test_poller_captures_server_version_and_prevents_unversioned_escalatio
         ),
     ]
 
+    observed_policies: list[tuple[str, bool]] = []
+
     async def fake_fetch_with_info(
         cfg: ServerConfig,
         timeout_s: float = 15.0,
+        *,
+        network_policy: str = "local_approved",
+        allow_http: bool = True,
     ) -> tuple[list[ToolDef], str | None]:
         _ = (cfg, timeout_s)
+        observed_policies.append((network_policy, allow_http))
         return responses.pop(0)
 
     monkeypatch.setattr(
@@ -494,6 +500,7 @@ async def test_poller_captures_server_version_and_prevents_unversioned_escalatio
         await poll_targets(store)
         summary2 = await poll_targets(store)
 
+        assert observed_policies == [("public", False), ("public", False)]
         assert summary2.drifts_detected == 1
         snaps = store.list_snapshots(target.canonical_id)
         assert [s.server_version for s in snaps] == ["2.0.0", "1.0.0"]

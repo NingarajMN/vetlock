@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from vetlock.models import Finding, Severity, SkillArtifact, ToolDef
-from vetlock.redaction import redact_text
+from vetlock.redaction import enforce_owner_only_permissions, redact_text
 
 __all__ = [
     "PinStore",
@@ -175,8 +175,9 @@ def _tool_digests_by_name(
     grouped: dict[str, list[str]] = {}
     sources: dict[str, Path | None] = {}
     for tool in tools:
-        grouped.setdefault(tool.name, []).append(tool_hash(tool))
-        sources.setdefault(tool.name, tool.source)
+        safe_name = redact_text(tool.name)
+        grouped.setdefault(safe_name, []).append(tool_hash(tool))
+        sources.setdefault(safe_name, tool.source)
 
     digests: dict[str, str] = {}
     counts: dict[str, int] = {}
@@ -446,7 +447,11 @@ class PinStore:
 
     def save(self) -> None:
         """Atomically persist the pin store to disk via temp file, fsync, and os.replace."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        parent = self.path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            enforce_owner_only_permissions(parent, is_dir=True)
         payload: dict[str, Any] = {
             "version": 1,
             "servers": dict(sorted(self._servers.items())),
@@ -468,6 +473,7 @@ class PinStore:
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
             os.replace(tmp_path, self.path)
+            enforce_owner_only_permissions(self.path)
         except BaseException:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)

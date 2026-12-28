@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import ipaddress
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 
 from vetlock.mcp_client import LiveDependencyError, fetch_tools_with_info
 from vetlock.models import ServerConfig, ToolDef
+from vetlock.net_security import DestinationBlockedError, validate_destination_url
 from vetlock.observatory.drift import Tier3Reviewer, classify_tool_diff
 from vetlock.observatory.models import DriftEvent, TargetRecord
 from vetlock.observatory.store import ObservatoryStore
@@ -234,30 +234,17 @@ def _deserialize_tools(tools_json: str, server_key: str) -> list[ToolDef]:
 
 
 def _validate_poll_url(url: str) -> str | None:
-    """Reject non-HTTP(S) schemes and non-global IP literals before polling."""
-    cleaned = url.strip()
+    """Reject non-HTTPS schemes, localhost, shorthands, zones, userinfo, and non-global IPs."""
     try:
-        parsed = urlsplit(cleaned)
-    except ValueError as exc:
-        return f"Invalid remote URL: {exc}"
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        return f"Unsupported remote URL scheme: {scheme or '<missing>'}"
-    host = parsed.hostname
-    if not host:
-        return "Remote URL missing hostname"
-    cleaned_host = host.lower().rstrip(".").strip("[]")
-    try:
-        ip = ipaddress.ip_address(cleaned_host)
-    except ValueError:
-        return None
-    is_global = (
-        ip.ipv4_mapped.is_global
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
-        else ip.is_global
-    )
-    if not is_global:
-        return f"Refusing to poll non-global IP address: {cleaned_host}"
+        validate_destination_url(
+            url,
+            policy="public",
+            allow_http=False,
+            allow_userinfo=False,
+            resolve_dns=False,
+        )
+    except DestinationBlockedError as exc:
+        return str(exc)
     return None
 
 
@@ -322,7 +309,12 @@ async def poll_targets(
             new_version: str | None = None
             try:
                 if fetcher is None:
-                    fetched_tools, new_version = await fetch_tools_with_info(cfg, timeout_s)
+                    fetched_tools, new_version = await fetch_tools_with_info(
+                        cfg,
+                        timeout_s,
+                        network_policy="public",
+                        allow_http=False,
+                    )
                 else:
                     fetched_tools = await fetcher(cfg, timeout_s)
             except LiveDependencyError:

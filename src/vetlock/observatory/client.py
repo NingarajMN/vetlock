@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -15,17 +16,22 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from vetlock.models import Finding, ServerConfig, Severity
+from vetlock.net_security import validate_timeout
 from vetlock.observatory.harvesters import (
     MAX_RESPONSE_BYTES,
     HttpFetcher,
-    _validate_timeout,
     default_http_fetch,
     validate_http_url,
 )
 from vetlock.observatory.poller import RESEARCH_USER_AGENT
 from vetlock.observatory.registry import canonical_target_id
 from vetlock.observatory.scoring import Grade
-from vetlock.redaction import redact_text
+from vetlock.redaction import (
+    enforce_owner_only_permissions,
+    redact_json_value,
+    redact_text,
+    sanitize_url_for_display,
+)
 
 __all__ = [
     "HttpFetcher",
@@ -355,7 +361,11 @@ def infer_candidate_ids(cfg: ServerConfig) -> tuple[str, ...]:
 
 
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent
+    parent_existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        enforce_owner_only_permissions(parent, is_dir=True)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -370,6 +380,7 @@ def _write_bytes_atomic(path: Path, payload: bytes) -> None:
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.replace(tmp_path, path)
+        enforce_owner_only_permissions(path)
     except BaseException:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -526,7 +537,8 @@ class TrustRegistryClient:
 
         if not isinstance(envelope, Mapping):
             return None
-        if envelope.get("url") != expected_url:
+        expected_url_sha256 = hashlib.sha256(expected_url.encode("utf-8")).hexdigest()
+        if envelope.get("url_sha256") != expected_url_sha256:
             return None
 
         fetched_at = envelope.get("fetched_at")
@@ -560,7 +572,7 @@ class TrustRegistryClient:
     ) -> TrustRegistryClient:
         """Fetch a registry index over HTTP(S) with SSRF validation and optional disk cache."""
         validated_url = validate_http_url(url)
-        validated_timeout = _validate_timeout(timeout_s)
+        validated_timeout = validate_timeout(timeout_s)
         if (
             isinstance(cache_ttl_s, bool)
             or not isinstance(cache_ttl_s, (int, float))
@@ -617,10 +629,12 @@ class TrustRegistryClient:
 
         client = cls.from_dict(payload)
         if cache_path is not None and not cache_path.is_symlink():
+            url_sha256 = hashlib.sha256(validated_url.encode("utf-8")).hexdigest()
             envelope = {
-                "url": validated_url,
+                "url": sanitize_url_for_display(validated_url),
+                "url_sha256": url_sha256,
                 "fetched_at": time.time(),
-                "payload": payload,
+                "payload": redact_json_value(payload),
             }
             with contextlib.suppress(OSError):
                 _write_bytes_atomic(cache_path, json.dumps(envelope).encode("utf-8"))

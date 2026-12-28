@@ -25,6 +25,7 @@ from vetlock.checks.classifier import (
     get_load_error,
     load_default_classifier,
 )
+from vetlock.consent import collect_connect_consent
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
 from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
@@ -307,23 +308,6 @@ def _resolve_classifier(ml: bool) -> InjectionClassifier | None:
     return classifier
 
 
-def _format_connect_notice(configs: Sequence[ServerConfig]) -> str:
-    """Build a redacted stderr notice listing up to 5 server commands or URLs."""
-    descriptions: list[str] = []
-    for cfg in configs[:5]:
-        if cfg.transport == "http" and cfg.url:
-            descriptions.append(cfg.url)
-        elif cfg.command:
-            cmd = f"{cfg.command} {' '.join(cfg.args)}".strip()
-            descriptions.append(cmd)
-        else:
-            descriptions.append("<unconfigured>")
-    preview = ", ".join(descriptions)
-    if len(configs) > 5:
-        preview = f"{preview}, ... (+{len(configs) - 5} more)"
-    return redact_text(f"Connecting to {len(configs)} server(s); this launches: {preview}")
-
-
 def _run_evaluation(
     *,
     configs: Sequence[ServerConfig],
@@ -335,23 +319,102 @@ def _run_evaluation(
     classifier: InjectionClassifier | None,
     connect: bool,
     timeout: float,
+    yes: bool = False,
+    servers: Sequence[str] | None = None,
 ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
     """Execute offline or live scan evaluation."""
     if connect:
-        if configs:
-            typer.echo(_format_connect_notice(configs), err=True)
-        return asyncio.run(
-            run_live_scan(
-                configs=configs,
-                schemas=schemas,
-                skills=skills,
-                errors=errors,
-                warnings=warnings,
-                pins=pins,
-                classifier=classifier,
-                timeout_s=timeout,
+        all_errors = list(errors)
+        all_warnings = list(warnings)
+        target_configs = list(configs)
+        if servers is not None:
+            allowed = {name.strip() for name in servers if name.strip()}
+            if not allowed:
+                target_configs = []
+                all_errors.append(
+                    TargetError(
+                        target_kind="config",
+                        path=Path("<--server>"),
+                        message="Empty --server filter provided; no MCP server matched.",
+                    )
+                )
+            else:
+                target_configs = [
+                    cfg for cfg in target_configs if cfg.name in allowed or cfg.key in allowed
+                ]
+                if not target_configs:
+                    all_errors.append(
+                        TargetError(
+                            target_kind="config",
+                            path=Path("<--server>"),
+                            message=redact_text(
+                                "No discovered MCP server matched --server filter: "
+                                + ", ".join(sorted(allowed))
+                            ),
+                        )
+                    )
+
+        approved: list[ServerConfig] = []
+        if target_configs:
+            approved, declined = collect_connect_consent(
+                target_configs,
+                auto_approve=yes,
             )
+            for cfg in declined:
+                all_errors.append(
+                    TargetError(
+                        target_kind="config",
+                        path=cfg.source,
+                        message=redact_text(
+                            f"User declined live connection to {redact_text(cfg.key)} "
+                            "(pass --yes to approve non-interactively)"
+                        ),
+                    )
+                )
+
+        approved_ids = {id(cfg) for cfg in approved}
+        non_approved = [cfg for cfg in configs if id(cfg) not in approved_ids]
+
+        if approved:
+            live_report, fetched = asyncio.run(
+                run_live_scan(
+                    configs=approved,
+                    schemas=schemas,
+                    skills=skills,
+                    errors=all_errors,
+                    warnings=all_warnings,
+                    pins=pins,
+                    classifier=classifier,
+                    timeout_s=timeout,
+                )
+            )
+            if non_approved:
+                offline_report = run_offline_scan(configs=non_approved)
+                if offline_report.findings:
+                    merged_findings = tuple(
+                        sorted(
+                            (*live_report.findings, *offline_report.findings),
+                            key=lambda f: (
+                                -int(f.severity),
+                                f.rule_id,
+                                f.target_key,
+                                f.tool or "",
+                            ),
+                        )
+                    )
+                    live_report = replace(live_report, findings=merged_findings)
+            return live_report, fetched
+
+        report = run_offline_scan(
+            configs=non_approved,
+            schemas=schemas,
+            skills=skills,
+            errors=all_errors,
+            warnings=all_warnings,
+            pins=pins,
+            classifier=classifier,
         )
+        return report, {}
     report = run_offline_scan(
         configs=configs,
         schemas=schemas,
@@ -514,6 +577,24 @@ def scan(
             help="Explicitly connect to configured MCP servers and inspect live tools/list.",
         ),
     ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "--dangerously-run-mcp-servers",
+            help=(
+                "Approve connecting to all discovered MCP servers without interactive "
+                "prompts (for CI/automation)."
+            ),
+        ),
+    ] = False,
+    server: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--server",
+            help="Server name or key to connect to under --connect (repeatable).",
+        ),
+    ] = None,
     pins: Annotated[
         Path | None,
         typer.Option("--pins", help="Path to a PinStore JSON baseline file to diff against."),
@@ -620,6 +701,8 @@ def scan(
         classifier=classifier,
         connect=connect,
         timeout=timeout,
+        yes=yes,
+        servers=server,
     )
 
     if registry_client is not None and configs:
@@ -692,6 +775,24 @@ def pin(
             help="Explicitly connect to configured MCP servers to pin live tools/list.",
         ),
     ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "--dangerously-run-mcp-servers",
+            help=(
+                "Approve connecting to all discovered MCP servers without interactive "
+                "prompts (for CI/automation)."
+            ),
+        ),
+    ] = False,
+    server: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--server",
+            help="Server name or key to connect to under --connect (repeatable).",
+        ),
+    ] = None,
     ml: Annotated[
         bool,
         typer.Option(
@@ -741,6 +842,8 @@ def pin(
         classifier=classifier,
         connect=connect,
         timeout=timeout,
+        yes=yes,
+        servers=server,
     )
 
     total_scanned = (
@@ -1562,11 +1665,29 @@ def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None
         soft_wrap=True,
     )
     console.print(
+        Text(_console_safe(redact_text(f"Isolation: {report.isolation_level}"))),
+        soft_wrap=True,
+    )
+    console.print(
         Text(_console_safe(redact_text(f"Target: {report.target_cmd}"))),
         soft_wrap=True,
     )
     console.print(
         Text(_console_safe(f"Duration: {report.duration_ms} ms")),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Tools invoked: {report.tools_invoked}")),
+        soft_wrap=True,
+    )
+    measured_csv = ", ".join(report.measured_rules) if report.measured_rules else "none"
+    unmeasured_csv = ", ".join(report.unmeasured_rules) if report.unmeasured_rules else "none"
+    console.print(
+        Text(_console_safe(redact_text(f"Measured rules: {measured_csv}"))),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(redact_text(f"Unmeasured rules: {unmeasured_csv}"))),
         soft_wrap=True,
     )
     if report.injected_env_vars:
@@ -1575,6 +1696,13 @@ def _render_sandbox_report_text(report: SandboxReport, console: Console) -> None
             Text(_console_safe(redact_text(f"Injected honeytoken env vars: {env_csv}"))),
             soft_wrap=True,
         )
+    if report.limitations:
+        console.print(Text(_console_safe("Limitations:")), soft_wrap=True)
+        for limitation in report.limitations:
+            console.print(
+                Text(_console_safe(redact_text(f"  - {limitation}"))),
+                soft_wrap=True,
+            )
     if report.error:
         console.print(
             Text(_console_safe(redact_text(f"Error: {report.error}"))),
@@ -1705,11 +1833,22 @@ def sandbox_run(
         float,
         typer.Option("--timeout", help="Sandbox execution timeout in seconds."),
     ] = 20.0,
+    invoke_tools: Annotated[
+        bool,
+        typer.Option(
+            "--invoke-tools",
+            help=(
+                "Explicitly invoke up to 3 tools via tools/call during local "
+                "stateful probing."
+            ),
+        ),
+    ] = False,
     no_invoke: Annotated[
         bool,
         typer.Option(
             "--no-invoke",
-            help="Skip active tools/call invocation during local stateful probing.",
+            help="Deprecated backward-compatible flag (tools/call is disabled by default).",
+            hidden=True,
         ),
     ] = False,
     json_output: Annotated[
@@ -1768,19 +1907,36 @@ def sandbox_run(
             raise typer.Exit(code=2) from None
 
         safe_cmd = [redact_text(part) for part in gvisor_cmd]
+        gvisor_note = (
+            "Hardened gVisor command spec generated only; container was NOT executed."
+        )
         if json_output:
             _write_stdout_utf8(
                 json.dumps(
-                    {"runtime": "gvisor", "command": safe_cmd},
+                    {
+                        "runtime": "gvisor",
+                        "executed": False,
+                        "isolation_level": "gvisor_spec_only",
+                        "measured_rules": [],
+                        "unmeasured_rules": ["VL501", "VL502", "VL503", "VL504", "VL505"],
+                        "note": gvisor_note,
+                        "command": safe_cmd,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 )
             )
             return
 
-        Console().print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
+        console = Console()
+        console.print(
+            Text(_console_safe("Command spec generated only; container was NOT executed.")),
+            soft_wrap=True,
+        )
+        console.print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
         return
 
+    effective_invoke = invoke_tools and not no_invoke
     try:
         report = asyncio.run(
             run_sandbox_local(
@@ -1788,7 +1944,7 @@ def sandbox_run(
                 args,
                 workdir=workdir,
                 timeout_s=timeout,
-                invoke_tools=not no_invoke,
+                invoke_tools=effective_invoke,
             )
         )
     except LiveDependencyError as exc:

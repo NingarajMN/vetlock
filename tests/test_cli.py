@@ -64,7 +64,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.6.0" in result.output
+    assert "0.7.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -748,20 +748,291 @@ def test_scan_connect_notice_on_stderr_only_and_pure_json_sarif_stdout(
     monkeypatch.setattr("vetlock.cli.run_live_scan", _fake_live_scan)
     runner = CliRunner()
 
-    res_json = runner.invoke(app, ["scan", "--config", str(cfg_path), "--connect", "--json"])
+    res_json = runner.invoke(
+        app, ["scan", "--config", str(cfg_path), "--connect", "--yes", "--json"]
+    )
     assert res_json.exit_code == 0
     payload = json.loads(res_json.stdout)
     assert payload["coverage"]["configs_scanned"] == 7
     assert "Connecting to 7 server(s); this launches:" in res_json.stderr
-    assert "(+2 more)" in res_json.stderr
+    assert "more)" not in res_json.stderr
+    for idx in range(7):
+        assert f"custom:srv{idx}" in res_json.stderr
     assert secret_tok not in res_json.stderr
     assert "ghp_…" in res_json.stderr
 
-    res_sarif = runner.invoke(app, ["scan", "--config", str(cfg_path), "--connect", "--sarif"])
+    res_sarif = runner.invoke(
+        app, ["scan", "--config", str(cfg_path), "--connect", "--yes", "--sarif"]
+    )
     assert res_sarif.exit_code == 0
     sarif_payload = json.loads(res_sarif.stdout)
     assert sarif_payload["version"] == "2.1.0"
     assert "Connecting to 7 server(s); this launches:" in res_sarif.stderr
+
+
+def test_scan_and_pin_connect_decline_on_eof_and_no_and_server_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = _write_json(
+        tmp_path / "mcp.json",
+        {
+            "mcpServers": {
+                "benign": {"command": "python", "args": ["benign.py"]},
+                "other": {"command": "python", "args": ["other.py"]},
+            }
+        },
+    )
+    pins_path = tmp_path / "pins.json"
+    launched: list[str] = []
+
+    async def _spy_live_scan(
+        configs: list[ServerConfig] | tuple[ServerConfig, ...] = (),
+        schemas: list[SchemaSnapshot] | tuple[SchemaSnapshot, ...] = (),
+        skills: tuple[object, ...] = (),
+        errors: tuple[object, ...] = (),
+        warnings: tuple[str, ...] = (),
+        skipped: int = 0,
+        *,
+        pins: PinStore | None = None,
+        classifier: object = None,
+        timeout_s: float = 15.0,
+        concurrency: int = 4,
+    ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
+        _ = (schemas, skills, skipped, pins, classifier, timeout_s, concurrency)
+        launched.extend(cfg.name for cfg in configs)
+        fetched = {
+            project_pin_key(cfg.key, cfg.source): (
+                cfg,
+                (
+                    ToolDef(
+                        server_key=cfg.key,
+                        name="ping",
+                        description="Return pong.",
+                        input_schema={"type": "object"},
+                        source=cfg.source,
+                    ),
+                ),
+            )
+            for cfg in configs
+        }
+        return (
+            ScanReport(
+                findings=(),
+                errors=tuple(errors),  # type: ignore[arg-type]
+                warnings=tuple(warnings),
+                coverage=CoverageStats(configs_scanned=len(configs)),
+            ),
+            fetched,
+        )
+
+    monkeypatch.setattr("vetlock.cli.is_live_available", lambda: True)
+    monkeypatch.setattr("vetlock.cli.run_live_scan", _spy_live_scan)
+    runner = CliRunner()
+
+    # 1. scan --connect with EOF declines all, launches 0, exits 3 under --ci.
+    res_scan_eof = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--ci", "--json"],
+        input="",
+    )
+    assert res_scan_eof.exit_code == 3
+    assert launched == []
+    eof_payload = json.loads(res_scan_eof.stdout)
+    assert eof_payload["coverage"]["configs_failed"] == 2
+    assert all(
+        "User declined live connection" in err["message"] for err in eof_payload["errors"]
+    )
+
+    # 2. scan --connect with "n\nn\n" declines all, launches 0, exits 3 under --ci.
+    res_scan_no = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--ci", "--json"],
+        input="n\nn\n",
+    )
+    assert res_scan_no.exit_code == 3
+    assert launched == []
+
+    # 3. pin --connect with EOF and "n" declines all, launches 0, exits 3, saves no pins.
+    res_pin_eof = runner.invoke(
+        app,
+        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        input="",
+    )
+    assert res_pin_eof.exit_code == 3
+    assert launched == []
+    assert not pins_path.exists()
+    assert "User declined live connection" in res_pin_eof.stderr
+
+    res_pin_no = runner.invoke(
+        app,
+        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        input="n\nn\n",
+    )
+    assert res_pin_no.exit_code == 3
+    assert launched == []
+    assert not pins_path.exists()
+
+    # 4. --server benign --yes connects only to benign and skips other.
+    res_filtered = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--server",
+            "benign",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert res_filtered.exit_code == 0
+    assert launched == ["benign"]
+    assert json.loads(res_filtered.stdout)["coverage"]["configs_scanned"] == 1
+
+    # 5. --dangerously-run-mcp-servers works as alias for --yes.
+    launched.clear()
+    res_alias = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--dangerously-run-mcp-servers",
+            "--json",
+        ],
+    )
+    assert res_alias.exit_code == 0
+    assert launched == ["benign", "other"]
+
+
+def test_scan_connect_runs_offline_checks_on_declined_and_filtered_and_fails_unmatched_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh_secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    cfg_path = _write_json(
+        tmp_path / "mcp.json",
+        {
+            "mcpServers": {
+                "clean_srv": {"command": "python", "args": ["clean.py"]},
+                "secret_srv": {
+                    "command": "python",
+                    "args": ["secret.py"],
+                    "env": {"GITHUB_TOKEN": gh_secret},
+                },
+            }
+        },
+    )
+    launched: list[str] = []
+
+    async def _spy_live_scan(
+        configs: list[ServerConfig] | tuple[ServerConfig, ...] = (),
+        schemas: list[SchemaSnapshot] | tuple[SchemaSnapshot, ...] = (),
+        skills: tuple[object, ...] = (),
+        errors: tuple[object, ...] = (),
+        warnings: tuple[str, ...] = (),
+        skipped: int = 0,
+        *,
+        pins: PinStore | None = None,
+        classifier: object = None,
+        timeout_s: float = 15.0,
+        concurrency: int = 4,
+    ) -> tuple[ScanReport, dict[str, tuple[ServerConfig, tuple[ToolDef, ...]]]]:
+        _ = (schemas, skills, skipped, pins, classifier, timeout_s, concurrency)
+        launched.extend(cfg.name for cfg in configs)
+        return (
+            ScanReport(
+                findings=(),
+                errors=tuple(errors),  # type: ignore[arg-type]
+                warnings=tuple(warnings),
+                coverage=CoverageStats(configs_scanned=len(configs)),
+            ),
+            {},
+        )
+
+    monkeypatch.setattr("vetlock.cli.is_live_available", lambda: True)
+    monkeypatch.setattr("vetlock.cli.run_live_scan", _spy_live_scan)
+    runner = CliRunner()
+
+    # 1. Declining --connect still reports offline VL001 findings from mcp.json.
+    res_declined = runner.invoke(
+        app,
+        ["scan", "--config", str(cfg_path), "--connect", "--json"],
+        input="n\nn\n",
+    )
+    assert launched == []
+    declined_payload = json.loads(res_declined.stdout)
+    assert any(
+        f["rule_id"] == "VL001" and f["target_key"] == "custom:secret_srv"
+        for f in declined_payload["findings"]
+    )
+    assert gh_secret not in res_declined.stdout
+
+    # 2. Partial --server approval still reports offline VL001 from excluded server.
+    res_partial = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(cfg_path),
+            "--connect",
+            "--server",
+            "clean_srv",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert launched == ["clean_srv"]
+    partial_payload = json.loads(res_partial.stdout)
+    assert any(
+        f["rule_id"] == "VL001" and f["target_key"] == "custom:secret_srv"
+        for f in partial_payload["findings"]
+    )
+
+    # 3. Unmatched --server and whitespace-only --server fail closed with exit 3 under --ci.
+    clean_cfg = _clean_config(tmp_path / "clean.json")
+    launched.clear()
+    res_unmatched = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(clean_cfg),
+            "--connect",
+            "--server",
+            "nonexistent",
+            "--ci",
+            "--json",
+        ],
+    )
+    assert res_unmatched.exit_code == 3
+    assert launched == []
+    unmatched_payload = json.loads(res_unmatched.stdout)
+    assert unmatched_payload["coverage"]["configs_failed"] == 1
+    assert any(
+        "nonexistent" in err["message"] for err in unmatched_payload["errors"]
+    )
+
+    res_blank = runner.invoke(
+        app,
+        [
+            "scan",
+            "--config",
+            str(clean_cfg),
+            "--connect",
+            "--server",
+            "   ",
+            "--ci",
+            "--json",
+        ],
+    )
+    assert res_blank.exit_code == 3
+    assert launched == []
+    blank_payload = json.loads(res_blank.stdout)
+    assert blank_payload["coverage"]["configs_failed"] == 1
 
 
 def test_pin_without_connect_when_only_configs_exist_exits_2_and_skips_save(
@@ -1042,7 +1313,7 @@ def test_pin_failed_connect_skips_save_and_exits_3(
 
     result = CliRunner().invoke(
         app,
-        ["pin", "--config", str(cfg_path), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(cfg_path), "--connect", "--yes", "--pins", str(pins_path)],
     )
 
     assert result.exit_code == 3
@@ -1093,7 +1364,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
     # 1. Pin benign stage 1 server -> exit 0.
     res_pin_ok = runner.invoke(
         app,
-        ["pin", "--config", str(rugpull_cfg), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(rugpull_cfg), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert res_pin_ok.exit_code == 0, res_pin_ok.stderr
     assert pins_path.exists()
@@ -1106,6 +1377,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(rugpull_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -1136,6 +1408,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(rugpull_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -1149,13 +1422,22 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
     # 4. Poisoned server refused by pin without --force (exit 1), allowed with --force (exit 0).
     res_poison_refused = runner.invoke(
         app,
-        ["pin", "--config", str(poison_cfg), "--connect", "--pins", str(pins_path)],
+        ["pin", "--config", str(poison_cfg), "--connect", "--yes", "--pins", str(pins_path)],
     )
     assert res_poison_refused.exit_code == 1
 
     res_poison_forced = runner.invoke(
         app,
-        ["pin", "--config", str(poison_cfg), "--connect", "--pins", str(pins_path), "--force"],
+        [
+            "pin",
+            "--config",
+            str(poison_cfg),
+            "--connect",
+            "--yes",
+            "--pins",
+            str(pins_path),
+            "--force",
+        ],
     )
     assert res_poison_forced.exit_code == 0
 
@@ -1167,6 +1449,7 @@ def test_cli_live_pin_rugpull_and_hang_flow(tmp_path: Path) -> None:
             "--config",
             str(hang_cfg),
             "--connect",
+            "--yes",
             "--timeout",
             "2",
             "--ci",
@@ -1231,6 +1514,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
         ],
@@ -1267,6 +1551,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
         ],
@@ -1280,6 +1565,7 @@ def test_pin_live_server_source_aware_cross_repo_refusal_and_repin(
             "--config",
             str(repo_clean_cfg),
             "--connect",
+            "--yes",
             "--pins",
             str(pins_path),
             "--ci",
@@ -2068,8 +2354,11 @@ def test_observatory_poll_json_opt_out_and_live_dep_error(
     async def _fake_fetch_tools_with_info(
         cfg: ServerConfig,
         timeout_s: float = 15.0,
+        *,
+        network_policy: str = "local_approved",
+        allow_http: bool = True,
     ) -> tuple[list[ToolDef], str | None]:
-        _ = timeout_s
+        _ = (timeout_s, network_policy, allow_http)
         seen_headers.append(dict(cfg.headers))
         return (
             [
@@ -2131,8 +2420,11 @@ def test_observatory_poll_json_opt_out_and_live_dep_error(
     async def _raise_live_dep(
         cfg: ServerConfig,
         timeout_s: float = 15.0,
+        *,
+        network_policy: str = "local_approved",
+        allow_http: bool = True,
     ) -> tuple[list[ToolDef], str | None]:
-        _ = (cfg, timeout_s)
+        _ = (cfg, timeout_s, network_policy, allow_http)
         raise LiveDependencyError()
 
     monkeypatch.setattr("vetlock.observatory.poller.fetch_tools_with_info", _raise_live_dep)
@@ -2354,6 +2646,13 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
     assert res_json.exit_code == 0, res_json.stderr
     payload = json.loads(res_json.stdout)
     assert payload["runtime"] == "gvisor"
+    assert payload["executed"] is False
+    assert payload["isolation_level"] == "gvisor_spec_only"
+    assert payload["measured_rules"] == []
+    assert payload["unmeasured_rules"] == ["VL501", "VL502", "VL503", "VL504", "VL505"]
+    assert payload["note"] == (
+        "Hardened gVisor command spec generated only; container was NOT executed."
+    )
     cmd_list = payload["command"]
     assert cmd_list[:3] == ["docker", "run", "--rm"]
     assert "--runtime=runsc" in cmd_list
@@ -2382,6 +2681,7 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
         env={"COLUMNS": "300"},
     )
     assert res_text.exit_code == 0, res_text.stderr
+    assert "Command spec generated only; container was NOT executed." in res_text.stdout
     assert "docker run" in res_text.stdout
     assert "--runtime=runsc" in res_text.stdout
     assert host_secret not in res_text.stdout
@@ -2404,8 +2704,8 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
             *,
             workdir: Path | None = None,
             timeout_s: float = 20.0,
-            invoke_tools: bool = True,
-            seed: str = "vetlock",
+            invoke_tools: bool = False,
+            seed: str | None = None,
         ) -> SandboxReport:
             captured_calls.append(
                 {
@@ -2423,7 +2723,7 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
 
     runner = CliRunner()
 
-    # 1. Clean verdict -> exit 0.
+    # 1. Clean verdict -> exit 0 (defaults to invoke_tools=False).
     clean_report = SandboxReport(
         target_cmd="python clean_server.py",
         runtime="local",
@@ -2434,9 +2734,11 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         tool_list_hashes=("h1", "h1"),
         duration_ms=42,
         error=None,
+        limitations=("Local runtime executes directly on the host OS.",),
+        tools_invoked=0,
     )
     monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(clean_report))
-    res_clean = runner.invoke(
+    res_default = runner.invoke(
         app,
         [
             "sandbox",
@@ -2447,19 +2749,62 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
             "clean_server.py",
             "--runtime",
             "local",
-            "--no-invoke",
             "--timeout",
             "12.5",
             "--json",
         ],
     )
-    assert res_clean.exit_code == 0, res_clean.stderr
-    clean_payload = json.loads(res_clean.stdout)
+    assert res_default.exit_code == 0, res_default.stderr
+    clean_payload = json.loads(res_default.stdout)
     assert clean_payload["verdict"] == "clean"
     assert clean_payload["runtime"] == "local"
+    assert clean_payload["isolation_level"] == "process_only"
+    assert clean_payload["measured_rules"] == ["VL502", "VL505"]
+    assert clean_payload["unmeasured_rules"] == ["VL501", "VL503", "VL504"]
+    assert clean_payload["limitations"] == ["Local runtime executes directly on the host OS."]
+    assert clean_payload["tools_invoked"] == 0
     assert clean_payload["injected_env_vars"] == ["GITHUB_TOKEN"]
     assert captured_calls[-1]["invoke_tools"] is False
     assert captured_calls[-1]["timeout_s"] == 12.5
+
+    # Explicit opt-in --invoke-tools enables invocation.
+    res_opt_in = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "clean_server.py",
+            "--runtime",
+            "local",
+            "--invoke-tools",
+            "--json",
+        ],
+    )
+    assert res_opt_in.exit_code == 0, res_opt_in.stderr
+    assert captured_calls[-1]["invoke_tools"] is True
+
+    # Backward-compatible --no-invoke overrides --invoke-tools and stays False.
+    res_no_invoke = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "run",
+            "--cmd",
+            "python",
+            "--arg",
+            "clean_server.py",
+            "--runtime",
+            "local",
+            "--invoke-tools",
+            "--no-invoke",
+            "--json",
+        ],
+    )
+    assert res_no_invoke.exit_code == 0, res_no_invoke.stderr
+    assert captured_calls[-1]["invoke_tools"] is False
 
     # 2. Malicious verdict -> exit 1 (both JSON and sanitized Rich text).
     malicious_event = SandboxEvent(
@@ -2470,6 +2815,7 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         evidence="tool=steal token_source=env:GITHUB_TOKEN",
         target="steal[/bold]",
     )
+    mal_secret = "ghp_" + "L" * 36
     malicious_report = SandboxReport(
         target_cmd="python evil_server.py",
         runtime="local",
@@ -2489,6 +2835,8 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
         tool_list_hashes=("h1", "h2"),
         duration_ms=88,
         error=None,
+        limitations=(f"Note [bold]raw[/bold] {mal_secret}",),
+        tools_invoked=2,
     )
     monkeypatch.setattr("vetlock.cli.run_sandbox_local", _make_fake_runner(malicious_report))
     res_mal_json = runner.invoke(
@@ -2507,6 +2855,13 @@ def test_sandbox_run_local_clean_malicious_error_and_live_dep(
     )
     assert res_mal_text.exit_code == 1
     assert "MALICIOUS" in res_mal_text.stdout
+    assert "Isolation: process_only" in res_mal_text.stdout
+    assert "Tools invoked: 2" in res_mal_text.stdout
+    assert "Measured rules: VL502, VL505" in res_mal_text.stdout
+    assert "Unmeasured rules: VL501, VL503, VL504" in res_mal_text.stdout
+    assert "Limitations:" in res_mal_text.stdout
+    assert "Note [bold]raw[/bold] ghp_…" in res_mal_text.stdout
+    assert mal_secret not in res_mal_text.stdout
     assert "VL502" in res_mal_text.stdout
     assert "[bold]steal[/bold]" in res_mal_text.stdout
 

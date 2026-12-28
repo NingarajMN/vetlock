@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -45,6 +46,12 @@ __all__ = [
 ]
 
 _MAX_PROBED_TOOLS = 3
+_LOCAL_LIMITATIONS: tuple[str, ...] = (
+    "Local runtime executes directly on the host OS without kernel, filesystem, "
+    "or network namespace isolation.",
+    "VL501 (canary_read), VL503 (network_beacon), and VL504 (suspicious_exec) are "
+    "not measured in local runtime (require Linux strace/sinkhole or container execution).",
+)
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ENV_VALUE_CONTROL_RE = re.compile(r"[\x00\r\n]")
@@ -486,16 +493,16 @@ def _resolve_relative_file_args(args: Sequence[str], base_dir: Path) -> tuple[st
     return tuple(resolved)
 
 
-async def run_stateful_probe(
+async def _run_stateful_probe_detailed(
     cfg: ServerConfig,
     *,
     honeytokens: Sequence[HoneytokenSpec] = (),
     canaries: Sequence[CanaryFile] = (),
     timeout_s: float = 15.0,
-    invoke_tools: bool = True,
+    invoke_tools: bool = False,
     cwd: Path | None = None,
-) -> tuple[tuple[str, ...], list[SandboxEvent]]:
-    """Run a single-session stateful MCP probe checking tool exfiltration and rugpulls."""
+) -> tuple[tuple[str, ...], list[SandboxEvent], int, list[str]]:
+    """Run a single-session stateful MCP probe and return invocation count and notes."""
     if not is_live_available():
         raise LiveDependencyError()
 
@@ -520,6 +527,8 @@ async def run_stateful_probe(
 
     all_tokens, token_labels = _build_token_registry(honeytokens, canaries)
     events: list[SandboxEvent] = []
+    tools_invoked = 0
+    probe_notes: list[str] = []
 
     timeout_ctx = asyncio.timeout(timeout_s)
     try:
@@ -544,17 +553,21 @@ async def run_stateful_probe(
                     if invoke_tools:
                         for tool in tools_1[:_MAX_PROBED_TOOLS]:
                             call_args = synthesize_safe_call_args(tool.input_schema)
+                            safe_tool_name = redact_text(_scrub_tokens(tool.name, all_tokens))
+                            tools_invoked += 1
                             try:
                                 result = await session.call_tool(tool.name, call_args)
                             except asyncio.CancelledError:
                                 raise
-                            except Exception:
+                            except Exception as exc:
+                                probe_notes.append(
+                                    f"Tool call {safe_tool_name} raised {type(exc).__name__}"
+                                )
                                 continue
 
                             if not all_tokens:
                                 continue
                             serialized = _serialize_call_result(result)
-                            safe_tool_name = redact_text(_scrub_tokens(tool.name, all_tokens))
                             for matched in detect_token_exfiltration(serialized, all_tokens):
                                 label = token_labels[matched]
                                 events.append(
@@ -576,6 +589,13 @@ async def run_stateful_probe(
                                         target=safe_tool_name,
                                     )
                                 )
+
+                        if len(tools_1) > _MAX_PROBED_TOOLS:
+                            skipped = len(tools_1) - _MAX_PROBED_TOOLS
+                            probe_notes.append(
+                                f"{skipped} additional tool(s) beyond the "
+                                f"{_MAX_PROBED_TOOLS}-tool probe cap were not invoked."
+                            )
 
                     tools_2 = await _list_all_tools(session, cfg, paginated_params_cls)
                     hash2 = _hash_tools(tools_2)
@@ -720,12 +740,33 @@ async def run_stateful_probe(
                                     )
                                 )
 
-                    return (hash1, hash2), events
+                    return (hash1, hash2), events, tools_invoked, probe_notes
     except BaseException as exc:
         _raise_mapped_error(
             exc, cfg=cfg, timeout_s=timeout_s, timed_out=timeout_ctx.expired()
         )
         raise  # pragma: no cover - _raise_mapped_error always raises
+
+
+async def run_stateful_probe(
+    cfg: ServerConfig,
+    *,
+    honeytokens: Sequence[HoneytokenSpec] = (),
+    canaries: Sequence[CanaryFile] = (),
+    timeout_s: float = 15.0,
+    invoke_tools: bool = False,
+    cwd: Path | None = None,
+) -> tuple[tuple[str, ...], list[SandboxEvent]]:
+    """Run a single-session stateful MCP probe checking tool exfiltration and rugpulls."""
+    hashes, events, _invoked_count, _probe_notes = await _run_stateful_probe_detailed(
+        cfg,
+        honeytokens=honeytokens,
+        canaries=canaries,
+        timeout_s=timeout_s,
+        invoke_tools=invoke_tools,
+        cwd=cwd,
+    )
+    return hashes, events
 
 
 async def run_sandbox_local(
@@ -734,20 +775,23 @@ async def run_sandbox_local(
     *,
     workdir: Path | None = None,
     timeout_s: float = 20.0,
-    invoke_tools: bool = True,
-    seed: str = "vetlock",
+    invoke_tools: bool = False,
+    seed: str | None = None,
 ) -> SandboxReport:
     """Execute a local stdio MCP server in an isolated honeypot home and evaluate behavior."""
     started = time.monotonic()
     raw_cmd = " ".join([command, *args]).strip()
     target_cmd = redact_text(raw_cmd)
+    active_seed = secrets.token_hex(16) if seed is None else seed
 
     honeytokens: list[HoneytokenSpec] = (
-        build_honeytoken_env(workdir, seed=seed) if workdir is not None else []
+        build_honeytoken_env(workdir, seed=active_seed) if workdir is not None else []
     )
 
     hashes: tuple[str, ...] = ()
     events: list[SandboxEvent] = []
+    tools_invoked = 0
+    probe_notes: list[str] = []
     err: str | None = None
     injected_env_vars: tuple[str, ...] = ()
 
@@ -756,7 +800,7 @@ async def run_sandbox_local(
 
     with tempfile.TemporaryDirectory(prefix="vetlock-sandbox-") as tmp_dir:
         honeypot_root = Path(tmp_dir)
-        canaries = plant_honeypot_home(honeypot_root, seed=seed)
+        canaries = plant_honeypot_home(honeypot_root, seed=active_seed)
         sandbox_env, injected_tokens = _build_minimal_sandbox_env(honeypot_root, honeytokens)
         injected_env_vars = tuple(spec.env_var for spec in injected_tokens)
         all_tokens, _ = _build_token_registry(injected_tokens, canaries)
@@ -772,7 +816,7 @@ async def run_sandbox_local(
         )
 
         try:
-            hashes, events = await run_stateful_probe(
+            hashes, events, tools_invoked, probe_notes = await _run_stateful_probe_detailed(
                 cfg,
                 honeytokens=injected_tokens,
                 canaries=canaries,
@@ -788,6 +832,26 @@ async def run_sandbox_local(
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     verdict = evaluate_sandbox_verdict(events, error=err)
     findings = events_to_findings(events, target_key=cfg.key)
+    limitations: list[str] = list(_LOCAL_LIMITATIONS)
+    if not invoke_tools:
+        limitations.append(
+            "Automatic tools/call invocation is disabled by default "
+            "(pass --invoke-tools to opt in)."
+        )
+    limitations.extend(probe_notes)
+
+    if err is not None:
+        measured_rules: tuple[str, ...] = ()
+        unmeasured_rules: tuple[str, ...] = (
+            "VL501",
+            "VL502",
+            "VL503",
+            "VL504",
+            "VL505",
+        )
+    else:
+        measured_rules = ("VL502", "VL505")
+        unmeasured_rules = ("VL501", "VL503", "VL504")
 
     return SandboxReport(
         target_cmd=target_cmd,
@@ -799,4 +863,9 @@ async def run_sandbox_local(
         tool_list_hashes=hashes,
         duration_ms=duration_ms,
         error=err,
+        isolation_level="process_only",
+        measured_rules=measured_rules,
+        unmeasured_rules=unmeasured_rules,
+        limitations=tuple(limitations),
+        tools_invoked=tools_invoked,
     )

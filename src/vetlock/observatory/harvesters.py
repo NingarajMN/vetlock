@@ -1,16 +1,19 @@
 from __future__ import annotations
 
-import ipaddress
 import json
-import math
 import re
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
-from http.client import HTTPMessage
-from typing import IO, Any, Literal
+from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
+from vetlock.net_security import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_MAX_TIMEOUT_S,
+    SafeRedirectHandler,
+    safe_http_fetch,
+    validate_destination_url,
+    validate_timeout,
+)
 from vetlock.observatory.poller import RESEARCH_USER_AGENT
 from vetlock.observatory.registry import parse_catalog_entries
 from vetlock.observatory.store import ObservatoryStore
@@ -32,8 +35,8 @@ __all__ = [
 HttpFetcher = Callable[[str, Mapping[str, str], float], bytes]
 HarvestSource = Literal["official", "smithery", "glama"]
 
-MAX_RESPONSE_BYTES = 10 * 1024 * 1024
-_MAX_TIMEOUT_S = 30.0
+MAX_RESPONSE_BYTES = DEFAULT_MAX_RESPONSE_BYTES
+_MAX_TIMEOUT_S = DEFAULT_MAX_TIMEOUT_S
 
 DEFAULT_REGISTRY_ENDPOINTS: dict[HarvestSource, str] = {
     "official": "https://registry.modelcontextprotocol.io/v0/servers",
@@ -45,24 +48,10 @@ _WRAPPER_KEYS: tuple[str, ...] = ("servers", "items", "entries", "data")
 _NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
 _PYPI_PKG_RE = re.compile(r"^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
 _PEP503_SEP_RE = re.compile(r"[-_.]+")
-_NUMERIC_IPV4_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]*|[0-9]+)$")
 
 
 def _validate_timeout(timeout_s: float) -> float:
-    if (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-        or timeout_s <= 0
-        or timeout_s > _MAX_TIMEOUT_S
-    ):
-        raise ValueError(
-            redact_text(
-                f"timeout_s must be a positive finite number <= {_MAX_TIMEOUT_S:g}, "
-                f"got {timeout_s!r}"
-            )
-        )
-    return float(timeout_s)
+    return validate_timeout(timeout_s, max_s=_MAX_TIMEOUT_S)
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -75,98 +64,37 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
 
 def validate_http_url(url: str) -> str:
     """Validate that a URL is an HTTP(S) URL targeting a public hostname or global IP."""
-    if not isinstance(url, str):
-        raise ValueError("URL must be a string")
-    cleaned = url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
-        raise ValueError(redact_text(f"Invalid HTTP URL: {url!r}"))
-
-    try:
-        parsed = urlsplit(cleaned)
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(redact_text(f"Malformed HTTP URL {url!r}: {exc}")) from exc
-
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(redact_text(f"Unsupported URL scheme in {url!r}"))
-
-    hostname = parsed.hostname
-    if not hostname:
-        raise ValueError(redact_text(f"URL missing hostname: {url!r}"))
-
-    if port == 0:
-        raise ValueError(redact_text(f"Invalid port 0 in URL: {url!r}"))
-
-    host = hostname.lower().rstrip(".").strip("[]")
-    if not host or host == "localhost" or host.endswith(".localhost"):
-        raise ValueError(redact_text(f"Refusing localhost URL: {url!r}"))
-
-    if "%" in host:
-        raise ValueError(redact_text(f"Refusing URL with percent/zone identifier in host: {url!r}"))
-
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        labels = host.split(".")
-        if labels and _NUMERIC_IPV4_LABEL_RE.match(labels[-1]):
-            raise ValueError(
-                redact_text(f"Refusing non-canonical numeric IPv4 URL: {url!r}")
-            ) from None
-        return cleaned
-
-    effective_ip = (
-        ip.ipv4_mapped
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
-        else ip
-    )
-    if not effective_ip.is_global:
-        raise ValueError(redact_text(f"Refusing non-global IP URL: {url!r}"))
-
-    return cleaned
+    return validate_destination_url(
+        url,
+        policy="public",
+        allow_http=True,
+        allow_userinfo=False,
+        resolve_dns=False,
+    ).url
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that re-validates every redirect target via validate_http_url."""
+class _SafeRedirectHandler(SafeRedirectHandler):
+    """Redirect handler that re-validates every redirect target via public URL policy."""
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved = urljoin(req.full_url, newurl)
-        validated = validate_http_url(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, validated)
+    def __init__(self) -> None:
+        super().__init__(
+            policy="public",
+            allow_http=True,
+            allow_userinfo=False,
+            resolve_dns=False,
+        )
 
 
 def default_http_fetch(url: str, headers: Mapping[str, str], timeout_s: float) -> bytes:
-    """Fetch an HTTP(S) URL with SSRF validation, safe redirects, and a response size cap."""
-    validated_url = validate_http_url(url)
-    validated_timeout = _validate_timeout(timeout_s)
-
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    request = urllib.request.Request(validated_url, headers=dict(headers), method="GET")
-    try:
-        with opener.open(request, timeout=validated_timeout) as response:
-            data = bytes(response.read(MAX_RESPONSE_BYTES + 1))
-    except ValueError:
-        raise
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise OSError(
-            redact_text(f"HTTP fetch failed for {validated_url}: {exc}")
-        ) from exc
-
-    if len(data) > MAX_RESPONSE_BYTES:
-        raise ValueError(
-            redact_text(
-                f"Response from {validated_url} exceeded maximum size of {MAX_RESPONSE_BYTES} bytes"
-            )
-        )
-    return data
+    """Fetch an HTTP(S) URL with SSRF/DNS validation, safe redirects, and a response size cap."""
+    return safe_http_fetch(
+        url,
+        headers,
+        timeout_s,
+        policy="public",
+        allow_http=True,
+        max_bytes=MAX_RESPONSE_BYTES,
+    )
 
 
 def _with_query_param(url: str, key: str, value: str) -> str:
