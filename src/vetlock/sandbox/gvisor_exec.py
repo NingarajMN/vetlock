@@ -631,7 +631,7 @@ def run_in_gvisor(
     container_started = False
     timed_out = False
     container_cleaned = False
-    cleanup_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None
+    cleanup_runner: Callable[..., Any] | None = None
     cleanup_docker: str | None = None
     limitations: list[str] = [
         "Executed inside rootless Docker + gVisor (runsc) container with --network=none, "
