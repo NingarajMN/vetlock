@@ -65,7 +65,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.8.0" in result.output
+    assert "0.8.1" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:

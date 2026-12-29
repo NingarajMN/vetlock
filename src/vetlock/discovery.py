@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import stat
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -151,6 +153,25 @@ def _parse_args(raw: object, server_name: str) -> tuple[str, ...]:
     return tuple(args)
 
 
+def _assert_safe_regular_file(path: Path, kind_label: str) -> None:
+    """Ensure path is a non-symlink regular file within MAX_CONFIG_FILE_BYTES."""
+    from vetlock.agents.base import MAX_CONFIG_FILE_BYTES, is_safe_regular_file
+
+    if is_safe_regular_file(path, max_bytes=MAX_CONFIG_FILE_BYTES):
+        return
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {kind_label} file: {path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular {kind_label} file: {path.name}")
+    if st.st_size > MAX_CONFIG_FILE_BYTES:
+        raise ValueError(
+            f"{kind_label.capitalize()} file {path.name} exceeds "
+            f"{MAX_CONFIG_FILE_BYTES} byte limit"
+        )
+    raise ValueError(f"Unsafe {kind_label} file: {path.name}")
+
+
 def _parse_server_entry(
     client: str,
     name: object,
@@ -166,23 +187,39 @@ def _parse_server_entry(
         raise ValueError(f"Server {safe_name!r} entry must be a JSON object")
 
     command: str | None = None
+    args: tuple[str, ...] = ()
     if "command" in entry and entry["command"] is not None:
         raw_command = entry["command"]
-        if not isinstance(raw_command, str):
+        if isinstance(raw_command, list) and client in ("opencode", "custom"):
+            parsed_cmd = _parse_args(raw_command, name)
+            if not parsed_cmd:
+                raise ValueError(f"Server {safe_name!r} field 'command' list must not be empty")
+            command = parsed_cmd[0]
+            args = parsed_cmd[1:]
+        elif isinstance(raw_command, str):
+            command = raw_command
+        else:
             raise ValueError(f"Server {safe_name!r} field 'command' must be a string")
-        command = raw_command
 
-    args: tuple[str, ...] = ()
     if "args" in entry and entry["args"] is not None:
-        args = _parse_args(entry["args"], name)
+        parsed_args = _parse_args(entry["args"], name)
+        args = (*args, *parsed_args) if args else parsed_args
 
     env: dict[str, str] = {}
     if "env" in entry and entry["env"] is not None:
         env = _parse_str_map(entry["env"], "env", name)
+    elif (
+        client in ("opencode", "custom")
+        and "environment" in entry
+        and entry["environment"] is not None
+    ):
+        env = _parse_str_map(entry["environment"], "environment", name)
 
     headers: dict[str, str] = {}
+    if "http_headers" in entry and entry["http_headers"] is not None:
+        headers.update(_parse_str_map(entry["http_headers"], "http_headers", name))
     if "headers" in entry and entry["headers"] is not None:
-        headers = _parse_str_map(entry["headers"], "headers", name)
+        headers.update(_parse_str_map(entry["headers"], "headers", name))
 
     url: str | None = None
     for field_name in _HTTP_URL_FIELDS:
@@ -224,15 +261,36 @@ def _parse_server_mapping(
 
 def load_config_file(path: Path, client: str) -> list[ServerConfig]:
     """Load and normalize MCP server definitions from a client configuration file."""
+    _assert_safe_regular_file(path, "config")
     raw = path.read_text(encoding="utf-8-sig")
-    data: Any = parse_jsonc(raw)
+
+    if path.suffix.lower() == ".toml":
+        data: Any = tomllib.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected TOML table in {path.name}, got {type(data).__name__}")
+        configs: list[ServerConfig] = []
+        if "mcp_servers" in data:
+            configs.extend(_parse_server_mapping(client, data["mcp_servers"], path, "mcp_servers"))
+        if client == "custom":
+            if "mcpServers" in data:
+                configs.extend(
+                    _parse_server_mapping(client, data["mcpServers"], path, "mcpServers")
+                )
+            if "servers" in data:
+                configs.extend(_parse_server_mapping(client, data["servers"], path, "servers"))
+        return configs
+
+    data = parse_jsonc(raw)
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path.name}, got {type(data).__name__}")
 
-    configs: list[ServerConfig] = []
+    configs = []
     server_key = _CLIENT_SERVER_KEYS.get(client, "mcpServers")
     if server_key in data:
         configs.extend(_parse_server_mapping(client, data[server_key], path, server_key))
+
+    if client in ("opencode", "custom") and "mcp" in data:
+        configs.extend(_parse_server_mapping(client, data["mcp"], path, "mcp"))
 
     if client == "custom" and "servers" in data:
         configs.extend(_parse_server_mapping(client, data["servers"], path, "servers"))
@@ -306,7 +364,7 @@ def discover_mcp_configs(
             if resolved in seen:
                 continue
             seen.add(resolved)
-            if not path.exists():
+            if not path.exists() and not path.is_symlink():
                 continue
             configs.extend(load_config_file(path, client=client))
         except (OSError, ValueError) as exc:
@@ -323,6 +381,7 @@ def discover_mcp_configs(
 
 def load_schema_file(path: Path) -> SchemaSnapshot:
     """Load an offline MCP tool schema snapshot JSON file."""
+    _assert_safe_regular_file(path, "schema")
     raw = path.read_text(encoding="utf-8-sig")
     try:
         data: Any = json.loads(raw)

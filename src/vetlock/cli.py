@@ -164,9 +164,15 @@ def _infer_client(path: Path) -> str:
     if name == "claude_desktop_config.json":
         return "claude-desktop"
     if name == "mcp_config.json":
+        if parent == "antigravity":
+            return "antigravity"
         return "windsurf"
     if name == "settings.json" and parent == ".gemini":
         return "gemini-cli"
+    if name == "config.toml" and parent == ".codex":
+        return "codex"
+    if name in ("opencode.json", "opencode.jsonc"):
+        return "opencode"
     return "custom"
 
 
@@ -262,6 +268,8 @@ def _discover_targets(
         home = Path.home()
         cwd = Path.cwd()
         if not no_configs:
+            from vetlock.agents import discover_all_agents
+
             appdata_env = os.environ.get("APPDATA")
             appdata = Path(appdata_env) if appdata_env else None
             discovered_configs, config_errors = discover_mcp_configs(
@@ -271,6 +279,22 @@ def _discover_targets(
             )
             configs.extend(discovered_configs)
             errors.extend(config_errors)
+            seen_cfg = {(c.client, c.name, c.source) for c in configs}
+            seen_err = {(e.target_kind, e.path, e.message) for e in errors}
+            extra_configs, _extra_skill_dirs, extra_errors = discover_all_agents(
+                home=home,
+                cwd=cwd,
+            )
+            for cfg in extra_configs:
+                key = (cfg.client, cfg.name, cfg.source)
+                if key not in seen_cfg:
+                    seen_cfg.add(key)
+                    configs.append(cfg)
+            for err in extra_errors:
+                err_key = (err.target_kind, err.path, err.message)
+                if err_key not in seen_err:
+                    seen_err.add(err_key)
+                    errors.append(err)
         if not no_skills:
             discovered_skills, skill_errors = discover_skills(home=home, cwd=cwd)
             skills.extend(discovered_skills)
@@ -508,29 +532,32 @@ def _skill_has_unreadable_error(
     artifact: SkillArtifact,
     skill_errors: Sequence[TargetError],
 ) -> bool:
-    """Return True when any skill TargetError affects artifact or its scripts/ tree."""
+    """Return True when any blocking skill TargetError affects artifact or companion dirs."""
     if not skill_errors:
         return False
 
     exact_paths = {artifact.path, *artifact.companion_scripts}
     exact_resolved = {_safe_resolve(p) for p in exact_paths}
-    scripts_dir = artifact.path.parent / "scripts" if artifact.path.name == "SKILL.md" else None
-    scripts_resolved = _safe_resolve(scripts_dir) if scripts_dir is not None else None
+    companion_dirs = (
+        tuple(
+            artifact.path.parent / dirname
+            for dirname in ("scripts", "bin", "hooks", "lib", "tools")
+        )
+        if artifact.path.name == "SKILL.md"
+        else ()
+    )
+    companion_resolved = tuple(_safe_resolve(d) for d in companion_dirs)
 
     for err in skill_errors:
-        if err.target_kind != "skill":
+        if err.target_kind != "skill" or not err.is_failure:
             continue
         err_path = err.path
         err_resolved = _safe_resolve(err_path)
         if err_path in exact_paths or err_resolved in exact_resolved:
             return True
-        if scripts_dir is not None and (
-            err_path == scripts_dir or err_path.is_relative_to(scripts_dir)
-        ):
+        if any(err_path == d or err_path.is_relative_to(d) for d in companion_dirs):
             return True
-        if scripts_resolved is not None and (
-            err_resolved == scripts_resolved or err_resolved.is_relative_to(scripts_resolved)
-        ):
+        if any(err_resolved == d or err_resolved.is_relative_to(d) for d in companion_resolved):
             return True
     return False
 

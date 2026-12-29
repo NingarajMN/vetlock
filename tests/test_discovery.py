@@ -577,3 +577,93 @@ def test_parse_jsonc_and_load_schema_wrap_recursion_error(
     assert len(errors) == 1
     assert errors[0].target_kind == "schema"
     assert "JSON nesting depth exceeded" in errors[0].message
+
+
+def test_load_config_file_supports_toml(tmp_path: Path) -> None:
+    toml_path = tmp_path / "config.toml"
+    toml_path.write_text(
+        """
+[mcp_servers.docs]
+command = "npx"
+args = ["-y", "docs-mcp"]
+env = { TOKEN = "t" }
+
+[mcp_servers.remote]
+url = "https://remote.example.com/mcp"
+http_headers = { X-Auth = "abc" }
+""",
+        encoding="utf-8",
+    )
+
+    configs = load_config_file(toml_path, client="codex")
+    by_name = {c.name: c for c in configs}
+    assert set(by_name) == {"docs", "remote"}
+    assert by_name["docs"].command == "npx"
+    assert by_name["docs"].args == ("-y", "docs-mcp")
+    assert by_name["docs"].env == {"TOKEN": "t"}
+    assert by_name["remote"].url == "https://remote.example.com/mcp"
+    assert by_name["remote"].headers == {"X-Auth": "abc"}
+
+
+def test_load_config_and_schema_reject_symlinks_and_oversize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import stat as stat_mod
+
+    from vetlock.agents.base import MAX_CONFIG_FILE_BYTES
+
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+    huge_cfg = cwd / ".cursor" / "mcp.json"
+    huge_cfg.parent.mkdir(parents=True)
+    with huge_cfg.open("wb") as handle:
+        handle.seek(MAX_CONFIG_FILE_BYTES)
+        handle.write(b"}")
+
+    huge_schema = tmp_path / "huge_schema.json"
+    with huge_schema.open("wb") as handle:
+        handle.seek(MAX_CONFIG_FILE_BYTES)
+        handle.write(b"}")
+
+    with pytest.raises(ValueError, match="byte limit"):
+        load_config_file(huge_cfg, client="cursor")
+    with pytest.raises(ValueError, match="byte limit"):
+        load_schema_file(huge_schema)
+
+    configs, cfg_errors = discover_mcp_configs(home=home, cwd=cwd)
+    assert configs == []
+    assert len(cfg_errors) == 1
+    assert cfg_errors[0].path == huge_cfg
+    assert "byte limit" in cfg_errors[0].message
+
+    snapshots, sch_errors = discover_schema_paths([huge_schema])
+    assert snapshots == []
+    assert len(sch_errors) == 1
+    assert sch_errors[0].path == huge_schema
+    assert "byte limit" in sch_errors[0].message
+
+    sym_cfg = cwd / ".gemini" / "settings.json"
+    _write_json(sym_cfg, {"mcpServers": {"ok": {"command": "npx"}}})
+    sym_schema = tmp_path / "sym_schema.json"
+    _write_json(sym_schema, {"server": "s", "tools": []})
+
+    real_lstat = Path.lstat
+
+    def _mock_lstat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if self in (sym_cfg, sym_schema):
+            return os.stat_result((stat_mod.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 64, 0, 0, 0))
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", _mock_lstat)
+    with pytest.raises(ValueError, match="symlink"):
+        load_config_file(sym_cfg, client="gemini-cli")
+    with pytest.raises(ValueError, match="symlink"):
+        load_schema_file(sym_schema)
+
+    snapshots2, sch_errors2 = discover_schema_paths([sym_schema])
+    assert snapshots2 == []
+    assert len(sch_errors2) == 1
+    assert "symlink" in sch_errors2[0].message
+

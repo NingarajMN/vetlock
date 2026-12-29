@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import re
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from vetlock.checks.heuristics import (
 )
 from vetlock.models import Finding, Severity, SkillArtifact, TargetError
 from vetlock.redaction import redact_text
+from vetlock.skill_discovery import MAX_SKILL_FILE_BYTES
 
 __all__ = ["check_skill"]
 
@@ -29,6 +31,7 @@ _REMOTE_EXEC_RE = re.compile(
     r"|\bnc\s+(?:[^\n]*\s)?-e\b"
     r"|Invoke-Expression\s*\(\s*\(?New-Object"
     r"|\biex\s*\(\s*irm\b"
+    r"|(?:curl|wget|irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\s+[^|\n]*\|\s*(?:iex|Invoke-Expression)\b"
     r"|(?:powershell|pwsh)(?:\.exe)?\s+[^\n]*-enc(?:odedcommand)?\b"
     r")",
     re.IGNORECASE,
@@ -123,12 +126,35 @@ _SCRIPT_DATA_SOURCE_RE = re.compile(
 )
 
 
-def _read_script_text(path: Path) -> str | None:
-    """Read a companion script as UTF-8 (replacing invalid bytes); None for NUL binaries."""
+def _read_script_content(path: Path) -> tuple[str | None, str | None]:
+    """Read a UTF-8 or UTF-16 BOM script within size limits; return binary SHA-256 on NULs."""
+    size: int | None = None
+    try:
+        size = path.lstat().st_size
+    except OSError:
+        size = None
+    if size is not None and size > MAX_SKILL_FILE_BYTES:
+        raise ValueError(
+            f"Companion script {path.name} exceeds {MAX_SKILL_FILE_BYTES} byte limit "
+            f"({size} bytes)"
+        )
     raw = path.read_bytes()
+    if len(raw) > MAX_SKILL_FILE_BYTES:
+        raise ValueError(
+            f"Companion script {path.name} exceeds {MAX_SKILL_FILE_BYTES} byte limit "
+            f"({len(raw)} bytes)"
+        )
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) and not raw.startswith(b"\xff\xfe\x00\x00"):
+        return raw.decode("utf-16", errors="replace"), None
     if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
+        return None, hashlib.sha256(raw).hexdigest()
+    return raw.decode("utf-8", errors="replace"), None
+
+
+def _read_script_text(path: Path) -> str | None:
+    """Read a companion script as UTF-8 or UTF-16 (with BOM); None for NUL binaries."""
+    text, _ = _read_script_content(path)
+    return text
 
 
 def _evidence_for_match(
@@ -424,18 +450,29 @@ def check_skill(
 
     for script_path in artifact.companion_scripts:
         try:
-            script_text = _read_script_text(script_path)
-        except OSError as exc:
+            script_text, binary_digest = _read_script_content(script_path)
+        except (OSError, ValueError) as exc:
             if errors is not None:
                 errors.append(
                     TargetError(
                         target_kind="skill",
                         path=script_path,
                         message=redact_text(str(exc)),
+                        failure_code="VL_E002",
                     )
                 )
             continue
         if script_text is None:
+            if errors is not None and binary_digest is not None:
+                errors.append(
+                    TargetError(
+                        target_kind="skill",
+                        path=script_path,
+                        message=f"Skipped binary companion file (sha256={binary_digest[:16]}...)",
+                        failure_code="VL_E002",
+                        is_failure=False,
+                    )
+                )
             continue
         findings.extend(
             _scan_text(
