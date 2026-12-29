@@ -8,12 +8,13 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from vetlock.mcp_client import (
     LiveDependencyError,
@@ -28,18 +29,29 @@ from vetlock.models import ServerConfig, Severity, ToolDef
 from vetlock.observatory.drift import classify_tool_diff
 from vetlock.redaction import redact_text
 from vetlock.sandbox.env_extractor import build_honeytoken_env
+from vetlock.sandbox.gvisor_exec import (
+    GVisorRuntimeUnavailableError,
+    RuntimeAvailability,
+    run_in_gvisor,
+)
 from vetlock.sandbox.honeypot import (
     _extract_canary_tokens,
     _scrub_tokens,
     detect_token_exfiltration,
     plant_honeypot_home,
 )
-from vetlock.sandbox.models import CanaryFile, HoneytokenSpec, SandboxEvent, SandboxReport
+from vetlock.sandbox.models import (
+    CanaryFile,
+    HoneytokenSpec,
+    SandboxEvent,
+    SandboxReport,
+)
 from vetlock.sandbox.verdict import evaluate_sandbox_verdict, events_to_findings
 
 __all__ = [
     "GVisorConfig",
     "build_gvisor_command",
+    "run_sandbox",
     "run_sandbox_local",
     "run_stateful_probe",
     "synthesize_safe_call_args",
@@ -869,3 +881,87 @@ async def run_sandbox_local(
         limitations=tuple(limitations),
         tools_invoked=tools_invoked,
     )
+
+
+async def run_sandbox(
+    command: str,
+    args: Sequence[str] = (),
+    *,
+    workdir: Path | None = None,
+    timeout_s: float = 20.0,
+    invoke_tools: bool = False,
+    seed: str | None = None,
+    runtime: Literal["local", "gvisor"] = "local",
+    gvisor_image: str = "python:3.12-slim",
+    docker_bin: str = "docker",
+    runtime_check: Callable[[], RuntimeAvailability] | None = None,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    raise_on_unavailable: bool = False,
+) -> SandboxReport:
+    """Execute a stdio MCP server in the requested sandbox runtime (``local`` or ``gvisor``).
+
+    Defaults to ``runtime="local"`` for full backward compatibility. When ``runtime="gvisor"``,
+    delegates to :func:`vetlock.sandbox.gvisor_exec.run_in_gvisor`. If Docker or ``runsc`` is
+    unavailable, either propagates :class:`GVisorRuntimeUnavailableError` (when
+    ``raise_on_unavailable=True``) or returns an explicit ``verdict="error"`` report with
+    ``error="runtime_unavailable: ..."`` (never ``"clean"``).
+    """
+    if runtime == "local":
+        return await run_sandbox_local(
+            command,
+            args,
+            workdir=workdir,
+            timeout_s=timeout_s,
+            invoke_tools=invoke_tools,
+            seed=seed,
+        )
+
+    if runtime != "gvisor":
+        raise ValueError(f"Unsupported sandbox runtime: {runtime!r}")
+
+    started = time.monotonic()
+    server_name = Path(command).name if command else "target"
+    server_cfg = ServerConfig(
+        client="sandbox",
+        name=server_name or "target",
+        source=workdir if workdir is not None else Path("<sandbox>"),
+        command=command,
+        args=tuple(args),
+    )
+
+    try:
+        return await asyncio.to_thread(
+            run_in_gvisor,
+            server_cfg,
+            image=gvisor_image,
+            timeout_s=timeout_s,
+            docker_bin=docker_bin,
+            runtime_check=runtime_check,
+            subprocess_runner=subprocess_runner,
+            seed=seed,
+        )
+    except GVisorRuntimeUnavailableError as exc:
+        if raise_on_unavailable:
+            raise
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        safe_reason = redact_text(exc.reason)
+        raw_cmd = " ".join([command, *args]).strip()
+        return SandboxReport(
+            target_cmd=redact_text(raw_cmd),
+            runtime="gvisor",
+            verdict="error",
+            events=(),
+            findings=(),
+            injected_env_vars=(),
+            tool_list_hashes=(),
+            duration_ms=duration_ms,
+            error=f"runtime_unavailable: {safe_reason}",
+            isolation_level="gvisor_container",
+            measured_rules=(),
+            unmeasured_rules=("VL501", "VL502", "VL503", "VL504", "VL505"),
+            limitations=(
+                safe_reason,
+                "Install rootless Docker and gVisor (runsc) to execute with runtime='gvisor'.",
+            ),
+            tools_invoked=0,
+        )

@@ -19,7 +19,7 @@ __all__ = [
 
 SandboxVerdict = Literal["clean", "suspicious", "malicious", "error"]
 SandboxRuntime = Literal["local", "gvisor"]
-SandboxIsolationLevel = Literal["process_only", "gvisor_spec_only"]
+SandboxIsolationLevel = Literal["process_only", "gvisor_spec_only", "gvisor_container"]
 SandboxEventKind = Literal[
     "canary_read",
     "honeytoken_exfil",
