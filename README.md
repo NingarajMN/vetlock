@@ -2,7 +2,7 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`/`bin/`/`hooks/`/`lib/`/`tools/`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `0.8.1` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `0.9.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
 
 ## Offline-by-Default & Security Hardening Guarantees
 
@@ -26,8 +26,13 @@ When explicitly running `vetlock sandbox`:
 - **No raw secret emission:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values; `--runtime gvisor` generates a hardened air-gapped `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534` command spec with placeholder honeytoken markers (it does **not** execute containers).
 - **Isolation boundary:** `--runtime local` provides `process_only` environment, honeypot, and stateful-probe isolation (`VL502`, `VL505` measured; `VL501`, `VL503`, `VL504` unmeasured) without kernel, network, or filesystem sandboxing.
 
-## Scope (v0.8)
+## Scope (v0.9)
 
+- **v0.9.0 Offline-First Managed Agent Hooks (`vetlock guard`, `guard/installer.py`, `guard/toml_editor.py`, `guard/evaluator.py`)**:
+  - Cross-IDE hook lifecycle management (`vetlock guard install`, `uninstall`, `status`, `eval`) across **Claude Code** (`~/.claude/settings.json` / OS-managed `managed-settings.json`), **Cursor** (`~/.cursor/hooks.json` / managed `hooks.json`), **OpenAI Codex** (`~/.codex/hooks.json` JSON + managed `requirements.toml`), and **GitHub Copilot** (`~/.copilot/hooks/vetlock-guard.json` / managed `vetlock-guard.json`)
+  - **100% offline local evaluation** (`<20 ms` target per hook invocation): reads bounded stdin JSON (`5.0s` timeout, `1 MiB` cap) and evaluates `vetlock.yaml` policies, `pins.json` baselines (`VL300`/`VL301`/`VL302`), and fast lexical heuristics (`VL1xx`) with configurable `--fail-mode closed|open` (default `closed`) and zero network calls
+  - **Byte-preserving Codex `requirements.toml` editing**: marker-bounded (`# vetlock-guard:begin` / `# vetlock-guard:end`) line editor validated via stdlib `tomllib.loads()` before atomic write; preserves unrelated admin TOML verbatim and aborts untouched on malformed or unsupported inline-table layouts
+  - **Hardened file operations & clean round-trip uninstall**: symlink refusal on target files and parent directories, atomic UTF-8 BOM-preserving writes, secret-redacted `0o600` `.vetlock.bak` backups and JSONL `--audit-log` files (`O_NOFOLLOW`), POSIX `0644` (`mode & ~0o022`) Copilot policy permission tightening, and idempotent install/clean uninstall leaving unrelated user/admin hooks untouched
 - **v0.8.1 Pluggable Agent Discovery, Skill Bundle Hardening & Policy Tightening (`agents/`, `skill_discovery.py`, `checks/skills.py`, `policy/evaluator.py`)**:
   - Pluggable `AgentDiscoverer` registry (`DEFAULT_DISCOVERERS`, `discover_all_agents`) expanding static MCP and skill discovery to **Codex** (`.codex/config.toml` via `tomllib`), **OpenCode** (`opencode.json`/`opencode.jsonc`), **Antigravity** (`~/.gemini/antigravity/mcp_config.json`), **global VS Code** user `mcp.json` across Windows/macOS/Linux, `.claude-plugin/plugin.json` & `.cursor-plugin/plugin.json` plugin manifests (with root-escape checks), and a bounded static VS Code/Cursor/Windsurf extension MCP extractor (`extract_extension_mcp_servers` scanning `mcpServerDefinitionProviders` JS for `McpStdioServerDefinition`/`McpHttpServerDefinition` literals without execution)
   - Expanded skill & rule discovery covering `AGENTS.md` and `GEMINI.md` alongside `CLAUDE.md`, `.cursorrules`, and `.github/copilot-instructions.md`, plus `SKILL.md` sibling companion bundles (`scripts/`, `bin/`, `hooks/`, `lib/`, `tools/` up to depth 3)
@@ -168,6 +173,22 @@ vetlock sandbox run --cmd python --arg server.py --workdir ./my-mcp-server --run
 
 # Generate a hardened air-gapped gVisor docker run command for full container isolation
 vetlock sandbox run --cmd python --arg server.py --workdir ./my-mcp-server --runtime gvisor --json
+
+# Install offline-first guard hooks for Claude Code, Cursor, Codex, and GitHub Copilot (user scope)
+vetlock guard install --policy ./vetlock.yaml --pins ~/.vetlock/pins.json --fail-mode closed
+
+# Install OS-level managed hooks (including Codex managed requirements.toml) for selected clients
+vetlock guard install --managed --client claude_code --client codex --policy /etc/vetlock/vetlock.yaml --fail-mode closed
+
+# Inspect installed guard hook status across all clients (JSON output)
+vetlock guard status --json
+
+# Evaluate a single hook payload offline via stdin with a redacted 0o600 JSONL audit log
+echo '{"hook_event_name":"PreToolUse","tool_name":"mcp__github__create_issue","tool_input":{"title":"hi"}}' \
+  | vetlock guard eval --client claude_code --policy ./vetlock.yaml --pins ~/.vetlock/pins.json --fail-mode open --audit-log ~/.vetlock/guard-audit.jsonl
+
+# Cleanly remove only VetLock-managed hooks (preserving all unrelated user/admin hooks)
+vetlock guard uninstall
 ```
 
 Passing any explicit target flag (`--config`, `--schema-file`, or `--skills-dir`) disables automatic home/cwd discovery.
@@ -372,6 +393,62 @@ Runs a local isolated honeypot behavioral probe (`--runtime local`, requires `[l
 | `--invoke-tools` | Explicitly invoke up to 3 tools via `tools/call` during local stateful probing (`tools/call` is disabled by default; deprecated `--no-invoke` remains accepted). |
 | `--json` | Emit machine-readable JSON output (`report_to_dict` for `local`, `{"runtime": "gvisor", "executed": false, "isolation_level": "gvisor_spec_only", "command": [...]}` for `gvisor`) to stdout. |
 
+### `vetlock guard`
+
+Offline-first managed agent hooks for **Claude Code**, **Cursor**, **OpenAI Codex** (user `hooks.json` + managed `requirements.toml`), and **GitHub Copilot**. Hook evaluation runs 100% locally (`<20 ms` target) with atomic BOM-preserving writes, secret-redacted `0o600` backups and audit logs, POSIX `0644` Copilot policy hardening, and clean round-trip uninstall.
+
+#### `vetlock guard install`
+
+Installs or updates VetLock-managed hooks for selected clients (idempotent; preserves unrelated hooks and comments).
+
+| Flag | Description |
+|---|---|
+| `--client {claude_code,cursor,codex,copilot,all}` | Target client(s) to install hooks for (repeatable; defaults to all four). |
+| `--managed` | Install into OS-level managed policy paths (including Codex `requirements.toml`) instead of user home paths. |
+| `--policy PATH` | Path to a `vetlock.yaml` policy embedded into the generated hook command. |
+| `--pins PATH` | Path to a `pins.json` baseline file embedded into the generated hook command. |
+| `--fail-mode {closed,open}` | Decision behavior on malformed input, stdin timeout, or invalid policy/pins (default: `closed`). |
+| `--no-backup` | Skip creating a secret-redacted `0o600` `.vetlock.bak` backup of existing hook files. |
+| `--json` | Emit machine-readable JSON install results to stdout. |
+
+#### `vetlock guard uninstall`
+
+Removes only VetLock-managed hook entries (preserving all unrelated hooks/settings, and deleting VetLock-only scaffolding files when empty).
+
+| Flag | Description |
+|---|---|
+| `--client {claude_code,cursor,codex,copilot,all}` | Target client(s) to uninstall hooks from (repeatable; defaults to all four). |
+| `--managed` | Uninstall from OS-level managed policy paths instead of user home paths. |
+| `--no-backup` | Skip creating a secret-redacted `0o600` `.vetlock.bak` backup before modification. |
+| `--json` | Emit machine-readable JSON uninstall results to stdout. |
+
+#### `vetlock guard status`
+
+Inspects whether VetLock guard hooks are installed for each target client and which hook events are registered.
+
+| Flag | Description |
+|---|---|
+| `--client {claude_code,cursor,codex,copilot,all}` | Target client(s) to inspect (repeatable; defaults to all four). |
+| `--managed` | Inspect OS-level managed policy paths instead of user home paths. |
+| `--json` | Emit machine-readable JSON status report to stdout. |
+
+#### `vetlock guard eval`
+
+Reads a bounded JSON hook event from `stdin` and prints a client-formatted allow/deny JSON response to `stdout` (100% offline; no network calls).
+
+| Flag | Description |
+|---|---|
+| `--client NAME` | Client protocol for payload parsing and output formatting (`claude_code`, `cursor`, `codex`, `copilot`, or `generic`; default: `generic`). |
+| `--event NAME` | Optional hook event name fallback when omitted from the stdin payload. |
+| `--policy PATH` | Explicit `vetlock.yaml` policy path (otherwise auto-discovers `<cwd>/vetlock.yaml` if present). |
+| `--pins PATH` | Explicit `pins.json` baseline path (otherwise auto-discovers `<cwd>/.vetlock/pins.json` if present). |
+| `--fail-mode {closed,open}` | Degraded-mode decision on malformed JSON, oversize payload, stdin timeout, or unreadable policy/pins/audit log (default: `closed`). |
+| `--require-pin` | Block MCP tool calls whose server is not present in `pins.json` (`VL300`). |
+| `--audit-log PATH` | Append a secret-redacted JSONL decision record (refuses symlinks via `O_NOFOLLOW` and enforces `0o600` on POSIX). |
+| `--timeout SECONDS` | Hard stdin read timeout in seconds (default: `5.0`). |
+| `--max-bytes N` | Maximum stdin payload size in bytes (default: `1048576` / `1 MiB`). |
+| `--exit-code-on-deny N` | Process exit code when decision is `deny` (default: `0` so IDE hook runners parse structured JSON on stdout cleanly; set `2` for hard blocking exit-code enforcement). |
+
 ### Exit Codes
 
 | Code | Meaning (`vetlock scan` / `vetlock policy check`) | Meaning (`vetlock pin`) | Meaning (`vetlock policy compile`) | Meaning (`vetlock observatory`) | Meaning (`vetlock sandbox`) |
@@ -434,20 +511,24 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v0.8.1 builds on v0.8.0's full MCP protocol inspection (`instructions`, `prompts/list`, `resources/list`, `resources/templates/list`, `outputSchema`, `title`, and `annotations`), removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), versioned JSON/SARIF evidence envelopes, and `vetlock observatory poll --ci` exit code `3` by adding pluggable `AgentDiscoverer` discovery (Codex TOML, OpenCode, Antigravity, global VS Code, plugin manifests, and static VS Code extension MCP extraction) alongside hardened skill/rule discovery (`AGENTS.md`, `GEMINI.md`, `bin/`/`hooks/`/`lib/`/`tools/` bundles, `lstat()` symlink root rejection, 10 MiB caps, UTF-16 script decoding, and binary SHA-256 skip records) and tightened policy evaluation (strict `*.domain` wildcard boundaries, path-scoped `allowed_sha256`, and `rule.tools` checks). It builds on v0.7.1 honest `UNRATED` Grade `U` trust scores and v0.7.0 security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults on top of the Trust Registry (`vetlock scan --registry`, `VL601`–`VL603`), Honeytoken Behavioral Sandbox (`vetlock sandbox`, `VL501`–`VL505`), Longitudinal MCP Drift Observatory (`vetlock observatory`), Cross-IDE Managed Policy Compiler (`vetlock policy compile`), local policy compliance checker (`vetlock policy check`, `VL401`–`VL404`), approved hash pinning (`pins.json`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
+VetLock v0.9.0 adds **Phase E: Offline-First Managed Agent Hooks** (`vetlock guard install/uninstall/status/eval`) across Claude Code, Cursor, OpenAI Codex (user JSON + byte-preserving managed `requirements.toml`), and GitHub Copilot with `<20 ms` offline policy/pin/heuristic evaluation, atomic BOM-preserving writes, secret-redacted `0o600` backups and audit logs, POSIX `0644` Copilot policy hardening, and clean round-trip uninstall. It builds on v0.8.1's pluggable `AgentDiscoverer` registry, hardened skill bundles, and tightened policy evaluation; v0.8.0's full MCP protocol inspection, removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), and versioned JSON/SARIF evidence envelopes; v0.7.1 honest `UNRATED` Grade `U` trust scores; v0.7.0 security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults; and the Trust Registry (`VL601`–`VL603`), Honeytoken Behavioral Sandbox (`VL501`–`VL505`), Longitudinal MCP Drift Observatory, Cross-IDE Managed Policy Compiler (`VL401`–`VL404`), approved hash pinning (`pins.json`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
 
 Key remaining boundaries:
 
+- **User-scope hook bypass & MDM deployment boundary:** User-scope hooks (`vetlock guard install` without `--managed`) can be bypassed by a local user with write access to their home directory unless deployed via OS-level `--managed` paths or MDM. Similarly, `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires MDM/admin rollout (MDM deployment templates are planned for Phase F `v1.0.0`; see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
+- **Hook evaluation vs. OS-level containment:** `vetlock guard eval` relies on fast offline policy, pin, and lexical heuristic checks (`<20 ms` target); it does **not** provide OS-level syscall or network containment. Real rootless gVisor sandbox execution is planned for Phase F `v1.0.0`.
+- **Codex `requirements.toml` conservative layout safety:** The byte-preserving Codex `requirements.toml` editor intentionally aborts untouched on unsupported inline-table or malformed TOML layouts rather than risking admin config corruption.
+- **IDE hook schema drift:** IDE hook payload schemas evolve across client versions; live integration against proprietary IDE binaries is not automated in CI (unit and CLI tests validate fixture payloads).
 - **DNS rebinding TOCTOU window:** Pre-connect DNS validation in `net_security.py` reduces DNS SSRF, but stdlib `urllib` and `httpx` re-resolve hostnames on socket connect; a residual sub-second DNS rebinding TOCTOU window remains until a custom pinned-socket transport is added.
 - **Sandbox runtime & gVisor execution limits:** `vetlock sandbox run --runtime gvisor` generates a hardened `docker run` command spec only and does **not** execute containers; `--runtime local` executes directly on the host OS (`process_only`) without kernel/filesystem/network namespace isolation, leaving `VL501`, `VL503`, and `VL504` unmeasured in local mode.
-- **MDM deployment boundary:** `vetlock policy compile` generates validated native configs (`claude-code/managed-settings.json`, `copilot/managed-settings.json`, `cursor/permissions.json`), but organization-wide enforcement requires rolling those files out via MDM or enterprise admin consoles (see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
 - **Hash-baseline & metadata inspection boundaries:** `vetlock pin` and `VL301`–`VL303`/`VL305` detect drift in advertised MCP tool definitions (including `title`, `output_schema`, and `annotations`) and local skill/rule files plus companion `scripts/`/`bin/`/`hooks/`/`lib/`/`tools/`. They **do not** detect silent server-code changes that preserve the exact same advertised schema. Live `--connect` scans now inspect `instructions`, `prompts/list`, `resources/list`, and `resources/templates/list` as well (completed in `v0.8.0`).
 - **Heuristic & classifier evasion limits:** Pattern-based rules (`VL101`–`VL108`) and Llama Prompt Guard 2 (`VL201`) reduce false negatives against known poisoning idioms, invisible Unicode, sensitive paths, and shell droppers, but can still be evaded by novel phrasing, adversarial inputs, or multi-file indirection.
 - **No runtime indirect prompt-injection control:** Pre-execution inspection cannot prevent an already-approved tool from returning tainted external data that steers subsequent tool calls.
 
 Planned progression:
 
-- **Phase 2 & v0.7.x–v0.8.1 (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor spec generation (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0), honest `UNRATED` Grade `U` trust scores with freshness decay and confidence reporting (v0.7.1), full MCP protocol inspection (`instructions`, `prompts`, `resources`, `outputSchema`, `annotations`), removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), versioned JSON/SARIF evidence envelopes, and `observatory poll --ci` (v0.8.0), and pluggable `AgentDiscoverer` registry, Codex TOML/OpenCode/Antigravity/global VS Code/plugin/static VS Code extension discovery, hardened skill bundles, UTF-16 script decoding, and strict policy evaluation (v0.8.1).
+- **Phase 2 & v0.7.x–v0.9.0 (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox with gVisor spec generation (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0), honest `UNRATED` Grade `U` trust scores with freshness decay and confidence reporting (v0.7.1), full MCP protocol inspection (`instructions`, `prompts`, `resources`, `outputSchema`, `annotations`), removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), versioned JSON/SARIF evidence envelopes, and `observatory poll --ci` (v0.8.0), pluggable `AgentDiscoverer` registry, Codex TOML/OpenCode/Antigravity/global VS Code/plugin/static VS Code extension discovery, hardened skill bundles, UTF-16 script decoding, and strict policy evaluation (v0.8.1), and Phase E offline-first managed agent hooks (`vetlock guard`) across Claude Code, Cursor, Codex, and GitHub Copilot (v0.9.0).
+- **Phase F (`v1.0.0`):** Enterprise MDM deployment templates for OS-level managed hooks/policies and real rootless gVisor sandbox execution.
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, Shadow MCP fleet inventory, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 

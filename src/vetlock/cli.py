@@ -28,6 +28,17 @@ from vetlock.checks.classifier import (
 from vetlock.consent import collect_connect_consent
 from vetlock.discovery import discover_mcp_configs, discover_schema_paths, load_config_file
 from vetlock.errors import is_failure_code
+from vetlock.guard import (
+    SUPPORTED_CLIENTS,
+    ClientName,
+    FailMode,
+    GuardClientStatus,
+    HookInstallResult,
+    evaluate_hook_stream,
+    guard_status,
+    install_hooks,
+    uninstall_hooks,
+)
 from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
     CoverageStats,
@@ -61,7 +72,7 @@ from vetlock.policy import (
     evaluate_policy,
     load_policy,
 )
-from vetlock.redaction import redact_finding, redact_text
+from vetlock.redaction import redact_finding, redact_json_value, redact_text
 from vetlock.report import _console_safe, render_json, render_sarif, render_text
 from vetlock.sandbox import (
     GVisorConfig,
@@ -97,6 +108,12 @@ sandbox_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(sandbox_app, name="sandbox")
+guard_app = typer.Typer(
+    name="guard",
+    help="Install and run offline-first managed agent hooks.",
+    no_args_is_help=True,
+)
+app.add_typer(guard_app, name="guard")
 
 _FAIL_ON_SEVERITIES: dict[str, Severity] = {
     "low": Severity.LOW,
@@ -2035,3 +2052,436 @@ def sandbox_run(
         raise typer.Exit(code=1)
     if report.verdict == "error":
         raise typer.Exit(code=2)
+
+
+_VALID_GUARD_CLIENTS: dict[str, ClientName] = {client: client for client in SUPPORTED_CLIENTS}
+_VALID_GUARD_FAIL_MODES: dict[str, FailMode] = {
+    "closed": "closed",
+    "open": "open",
+}
+
+
+def _parse_guard_clients(clients: list[str] | None) -> tuple[ClientName, ...]:
+    """Validate repeatable --client values (supporting 'all' and default all 4 clients)."""
+    if not clients:
+        return SUPPORTED_CLIENTS
+
+    selected: list[ClientName] = []
+    seen: set[ClientName] = set()
+    for raw in clients:
+        normalized = raw.strip().lower().replace("-", "_")
+        if normalized == "all":
+            for client in SUPPORTED_CLIENTS:
+                if client not in seen:
+                    seen.add(client)
+                    selected.append(client)
+            continue
+        matched = _VALID_GUARD_CLIENTS.get(normalized)
+        if matched is None:
+            supported = ", ".join((*SUPPORTED_CLIENTS, "all"))
+            typer.echo(
+                redact_text(
+                    f"Error: invalid --client {raw!r}; expected one of: {supported}."
+                ),
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if matched not in seen:
+            seen.add(matched)
+            selected.append(matched)
+    return tuple(selected)
+
+
+def _parse_guard_fail_mode(fail_mode: str) -> FailMode:
+    """Validate --fail-mode ('closed' or 'open')."""
+    matched = _VALID_GUARD_FAIL_MODES.get(fail_mode.strip().lower())
+    if matched is None:
+        typer.echo(
+            redact_text(
+                f"Error: invalid --fail-mode {fail_mode!r}; expected one of: closed, open."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    return matched
+
+
+def _render_guard_results_text(
+    results: Sequence[HookInstallResult],
+    *,
+    title: str,
+    console: Console,
+) -> None:
+    """Render sanitized Rich output for guard install/uninstall results."""
+    table = Table(title=title)
+    table.add_column("Client", no_wrap=True)
+    table.add_column("Scope", no_wrap=True)
+    table.add_column("Action", no_wrap=True)
+    table.add_column("Events", overflow="fold")
+    table.add_column("Target Path", overflow="fold")
+    table.add_column("Details", overflow="fold")
+
+    for res in results:
+        events_str = ", ".join(res.events) if res.events else "-"
+        details_parts: list[str] = []
+        if res.backup_path is not None:
+            details_parts.append(f"backup={res.backup_path}")
+        if res.error is not None:
+            details_parts.append(f"error={res.error}")
+        details_str = "; ".join(details_parts) if details_parts else "-"
+
+        table.add_row(
+            Text(_console_safe(redact_text(res.client))),
+            Text(_console_safe(redact_text(res.scope))),
+            Text(_console_safe(redact_text(res.action))),
+            Text(_console_safe(redact_text(events_str))),
+            Text(_console_safe(redact_text(str(res.target_path)))),
+            Text(_console_safe(redact_text(details_str))),
+        )
+    console.print(table, soft_wrap=True)
+
+
+def _render_guard_status_text(
+    statuses: Sequence[GuardClientStatus],
+    *,
+    console: Console,
+) -> None:
+    """Render sanitized Rich output for guard status results."""
+    table = Table(title="VetLock Guard Hook Status")
+    table.add_column("Client", no_wrap=True)
+    table.add_column("Scope", no_wrap=True)
+    table.add_column("Installed", no_wrap=True)
+    table.add_column("Events", overflow="fold")
+    table.add_column("Target Path", overflow="fold")
+    table.add_column("Error", overflow="fold")
+
+    for st in statuses:
+        events_str = ", ".join(st.events) if st.events else "-"
+        installed_label = "yes" if st.installed else "no"
+        table.add_row(
+            Text(_console_safe(redact_text(st.client))),
+            Text(_console_safe(redact_text(st.scope))),
+            Text(_console_safe(installed_label)),
+            Text(_console_safe(redact_text(events_str))),
+            Text(_console_safe(redact_text(str(st.target_path)))),
+            Text(_console_safe(redact_text(st.error or "-"))),
+        )
+    console.print(table, soft_wrap=True)
+
+
+@guard_app.command("install")
+def guard_install(
+    client: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--client",
+            help="Target client (claude_code, cursor, codex, copilot, or 'all'; repeatable).",
+        ),
+    ] = None,
+    managed: Annotated[
+        bool,
+        typer.Option(
+            "--managed",
+            help="Install into OS-level managed hook paths instead of user scope.",
+        ),
+    ] = False,
+    policy: Annotated[
+        Path | None,
+        typer.Option(
+            "--policy",
+            help="Optional vetlock.yaml policy path embedded into installed hook commands.",
+        ),
+    ] = None,
+    pins: Annotated[
+        Path | None,
+        typer.Option(
+            "--pins",
+            help="Optional pins.json baseline path embedded into installed hook commands.",
+        ),
+    ] = None,
+    fail_mode: Annotated[
+        str,
+        typer.Option(
+            "--fail-mode",
+            metavar="{closed,open}",
+            help="Failure mode embedded into installed hook commands ('closed' or 'open').",
+        ),
+    ] = "closed",
+    no_backup: Annotated[
+        bool,
+        typer.Option(
+            "--no-backup",
+            help="Skip writing redacted .vetlock.bak backups before modifying existing files.",
+        ),
+    ] = False,
+    home: Annotated[
+        Path | None,
+        typer.Option(
+            "--home",
+            help="Override user home directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    managed_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--managed-root",
+            help="Override OS managed root directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
+    ] = False,
+) -> None:
+    """Install offline-first VetLock guard hooks for one or more AI coding clients."""
+    selected_clients = _parse_guard_clients(client)
+    resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+
+    results = install_hooks(
+        selected_clients,
+        managed=managed,
+        home=home,
+        managed_root=managed_root,
+        policy_path=policy,
+        pins_path=pins,
+        fail_mode=resolved_fail_mode,
+        create_backup=not no_backup,
+    )
+
+    if json_output:
+        payload = redact_json_value({"results": [res.to_dict() for res in results]})
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        _render_guard_results_text(
+            results,
+            title="VetLock Guard Hook Install",
+            console=Console(),
+        )
+
+    if any(res.action == "error" for res in results):
+        raise typer.Exit(code=1)
+
+
+@guard_app.command("uninstall")
+def guard_uninstall(
+    client: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--client",
+            help="Target client (claude_code, cursor, codex, copilot, or 'all'; repeatable).",
+        ),
+    ] = None,
+    managed: Annotated[
+        bool,
+        typer.Option(
+            "--managed",
+            help="Uninstall from OS-level managed hook paths instead of user scope.",
+        ),
+    ] = False,
+    no_backup: Annotated[
+        bool,
+        typer.Option(
+            "--no-backup",
+            help="Skip writing redacted .vetlock.bak backups before modifying existing files.",
+        ),
+    ] = False,
+    home: Annotated[
+        Path | None,
+        typer.Option(
+            "--home",
+            help="Override user home directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    managed_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--managed-root",
+            help="Override OS managed root directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
+    ] = False,
+) -> None:
+    """Remove VetLock-managed guard hooks while preserving unrelated user/admin hooks."""
+    selected_clients = _parse_guard_clients(client)
+
+    results = uninstall_hooks(
+        selected_clients,
+        managed=managed,
+        home=home,
+        managed_root=managed_root,
+        create_backup=not no_backup,
+    )
+
+    if json_output:
+        payload = redact_json_value({"results": [res.to_dict() for res in results]})
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        _render_guard_results_text(
+            results,
+            title="VetLock Guard Hook Uninstall",
+            console=Console(),
+        )
+
+    if any(res.action == "error" for res in results):
+        raise typer.Exit(code=1)
+
+
+@guard_app.command("status")
+def guard_status_cmd(
+    client: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--client",
+            help="Target client (claude_code, cursor, codex, copilot, or 'all'; repeatable).",
+        ),
+    ] = None,
+    managed: Annotated[
+        bool,
+        typer.Option(
+            "--managed",
+            help="Inspect OS-level managed hook paths instead of user scope.",
+        ),
+    ] = False,
+    home: Annotated[
+        Path | None,
+        typer.Option(
+            "--home",
+            help="Override user home directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    managed_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--managed-root",
+            help="Override OS managed root directory for hook path resolution.",
+            hidden=True,
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
+    ] = False,
+) -> None:
+    """Show VetLock guard hook installation status for AI coding clients."""
+    selected_clients = _parse_guard_clients(client)
+
+    statuses = guard_status(
+        selected_clients,
+        managed=managed,
+        home=home,
+        managed_root=managed_root,
+    )
+
+    if json_output:
+        payload = redact_json_value({"statuses": [st.to_dict() for st in statuses]})
+        _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        _render_guard_status_text(statuses, console=Console())
+
+    if any(st.error is not None for st in statuses):
+        raise typer.Exit(code=1)
+
+
+@guard_app.command("eval")
+def guard_eval(
+    client: Annotated[
+        str,
+        typer.Option(
+            "--client",
+            help="Hook protocol client (claude_code, cursor, codex, copilot, or generic).",
+        ),
+    ] = "generic",
+    event: Annotated[
+        str | None,
+        typer.Option(
+            "--event",
+            help="Optional hook event name fallback when omitted from the stdin payload.",
+        ),
+    ] = None,
+    policy: Annotated[
+        Path | None,
+        typer.Option("--policy", help="Path to vetlock.yaml policy file."),
+    ] = None,
+    pins: Annotated[
+        Path | None,
+        typer.Option("--pins", help="Path to pins.json baseline file."),
+    ] = None,
+    fail_mode: Annotated[
+        str,
+        typer.Option(
+            "--fail-mode",
+            metavar="{closed,open}",
+            help="Behavior when input/policy/pins cannot be evaluated ('closed' or 'open').",
+        ),
+    ] = "closed",
+    require_pin: Annotated[
+        bool,
+        typer.Option(
+            "--require-pin",
+            help="Deny MCP servers that are not present in pins.json.",
+        ),
+    ] = False,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional JSONL audit log file path."),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Maximum seconds to wait for stdin hook JSON."),
+    ] = 5.0,
+    max_bytes: Annotated[
+        int,
+        typer.Option("--max-bytes", help="Maximum UTF-8 bytes to read from stdin."),
+    ] = 1_048_576,
+    exit_code_on_deny: Annotated[
+        int,
+        typer.Option(
+            "--exit-code-on-deny",
+            help=(
+                "Process exit code when decision is 'deny'. Defaults to 0 so IDE hook "
+                "runners parse the structured JSON decision on stdout cleanly; set 2 for "
+                "hard blocking exit-code enforcement."
+            ),
+        ),
+    ] = 0,
+) -> None:
+    """Evaluate a hook JSON event from stdin offline and emit a client-formatted JSON decision."""
+    resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo(
+            "Error: --timeout must be a positive finite number of seconds.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if max_bytes <= 0:
+        typer.echo("Error: --max-bytes must be a positive integer.", err=True)
+        raise typer.Exit(code=2)
+    if exit_code_on_deny < 0:
+        typer.echo("Error: --exit-code-on-deny must be a non-negative integer.", err=True)
+        raise typer.Exit(code=2)
+
+    decision = evaluate_hook_stream(
+        sys.stdin,
+        client=client,
+        default_event=event,
+        policy_path=policy,
+        pins_path=pins,
+        fail_mode=resolved_fail_mode,
+        audit_log_path=audit_log,
+        require_pin=require_pin,
+        timeout_seconds=timeout,
+        max_bytes=max_bytes,
+    )
+
+    print(json.dumps(decision.to_hook_output(client)))
+
+    if decision.decision == "deny" and exit_code_on_deny != 0:
+        raise typer.Exit(code=exit_code_on_deny)
