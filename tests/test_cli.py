@@ -65,7 +65,7 @@ def _clean_config(path: Path) -> Path:
 def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "0.9.0" in result.output
+    assert "1.0.0" in result.output
 
 
 def test_scan_ci_default_fail_on_medium(tmp_path: Path) -> None:
@@ -2627,14 +2627,59 @@ def test_sandbox_extract_env_json_text_and_never_leaks_value(tmp_path: Path) -> 
     assert "not a directory" in res_file.stderr
 
 
-def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
-    from vetlock.sandbox import build_honeytoken_env
+def test_sandbox_run_gvisor_json_and_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.sandbox import SandboxReport
 
     workdir = tmp_path / "mcp_srv"
     workdir.mkdir()
     (workdir / ".env.example").write_text("GITHUB_TOKEN=placeholder\n", encoding="utf-8")
-    specs = build_honeytoken_env(workdir)
-    assert len(specs) == 1
+
+    captured: list[dict[str, object]] = []
+
+    async def _fake_run_sandbox(
+        command: str,
+        args: tuple[str, ...] | list[str] = (),
+        *,
+        workdir: Path | None = None,
+        timeout_s: float = 20.0,
+        invoke_tools: bool = False,
+        seed: str | None = None,
+        runtime: str = "local",
+        gvisor_image: str = "python:3.12-slim",
+        **kwargs: object,
+    ) -> SandboxReport:
+        captured.append(
+            {
+                "command": command,
+                "args": tuple(args),
+                "workdir": workdir,
+                "timeout_s": timeout_s,
+                "invoke_tools": invoke_tools,
+                "runtime": runtime,
+                "gvisor_image": gvisor_image,
+            }
+        )
+        return SandboxReport(
+            target_cmd=" ".join([command, *args]),
+            runtime="gvisor",
+            verdict="clean",
+            events=(),
+            findings=(),
+            injected_env_vars=("GITHUB_TOKEN",),
+            tool_list_hashes=(),
+            duration_ms=25,
+            error=None,
+            isolation_level="gvisor_container",
+            measured_rules=("VL501", "VL502", "VL503", "VL504", "VL505"),
+            unmeasured_rules=(),
+            limitations=("Executed inside rootless Docker + gVisor (runsc) container.",),
+            tools_invoked=0,
+        )
+
+    monkeypatch.setattr("vetlock.cli.run_sandbox", _fake_run_sandbox)
 
     runner = CliRunner()
     res_json = runner.invoke(
@@ -2658,23 +2703,12 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
     assert res_json.exit_code == 0, res_json.stderr
     payload = json.loads(res_json.stdout)
     assert payload["runtime"] == "gvisor"
-    assert payload["executed"] is False
-    assert payload["isolation_level"] == "gvisor_spec_only"
-    assert payload["measured_rules"] == []
-    assert payload["unmeasured_rules"] == ["VL501", "VL502", "VL503", "VL504", "VL505"]
-    assert payload["note"] == (
-        "Hardened gVisor command spec generated only; container was NOT executed."
-    )
-    cmd_list = payload["command"]
-    assert cmd_list[:3] == ["docker", "run", "--rm"]
-    assert "--runtime=runsc" in cmd_list
-    assert "--network=none" in cmd_list
-    assert "--read-only" in cmd_list
-    assert "--cap-drop=ALL" in cmd_list
-    assert "python:3.12-slim" in cmd_list
-    assert cmd_list[-2:] == ["python", "server.py"]
-    assert any(part.startswith("GITHUB_TOKEN=<HONEYTOKEN:") for part in cmd_list)
-    assert specs[0].value not in res_json.stdout
+    assert payload["verdict"] == "clean"
+    assert payload["isolation_level"] == "gvisor_container"
+    assert payload["measured_rules"] == ["VL501", "VL502", "VL503", "VL504", "VL505"]
+    assert payload["unmeasured_rules"] == []
+    assert captured[-1]["runtime"] == "gvisor"
+    assert captured[-1]["gvisor_image"] == "python:3.12-slim"
 
     # Text mode escapes markup and redacts any host secret passed in --arg.
     host_secret = "ghp_" + "Z" * 36
@@ -2693,9 +2727,8 @@ def test_sandbox_run_gvisor_json_and_text(tmp_path: Path) -> None:
         env={"COLUMNS": "300"},
     )
     assert res_text.exit_code == 0, res_text.stderr
-    assert "Command spec generated only; container was NOT executed." in res_text.stdout
-    assert "docker run" in res_text.stdout
-    assert "--runtime=runsc" in res_text.stdout
+    assert "Runtime: gvisor" in res_text.stdout
+    assert "Isolation: gvisor_container" in res_text.stdout
     assert host_secret not in res_text.stdout
     assert "[bold]" in res_text.stdout
 
@@ -2959,7 +2992,12 @@ def test_sandbox_run_invalid_flags_exit_2(tmp_path: Path) -> None:
     assert "--cmd" in res_blank_cmd.stderr
 
 
-def test_cli_soft_wrap_and_gvisor_invalid_image(tmp_path: Path) -> None:
+def test_cli_soft_wrap_and_gvisor_invalid_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.sandbox.gvisor_exec import RuntimeAvailability
+
     deep_out = tmp_path / ("segment_" * 6) / "out[green]"
     db_path = tmp_path / "obs.db"
     catalog_path = tmp_path / "catalog.json"
@@ -2983,13 +3021,21 @@ def test_cli_soft_wrap_and_gvisor_invalid_image(tmp_path: Path) -> None:
     assert "index.json" in res_export.stdout
     assert "out[green]" in res_export.stdout
 
+    monkeypatch.setattr(
+        "vetlock.sandbox.gvisor_exec.check_gvisor_runtime",
+        lambda **_kwargs: RuntimeAvailability(
+            docker_available=False,
+            runsc_available=False,
+            reason="Docker binary 'docker' not found on PATH",
+        ),
+    )
     res_gvisor = runner.invoke(
         app,
         ["sandbox", "run", "--cmd", "python", "--arg", "server.py", "--runtime", "gvisor"],
         env={"COLUMNS": "40"},
     )
-    assert res_gvisor.exit_code == 0, res_gvisor.stderr
-    assert "/tmp/vetlock-honeypot:/home/sandbox:ro" in res_gvisor.stdout
+    assert res_gvisor.exit_code == 2
+    assert "runtime_unavailable" in res_gvisor.stdout
 
     host_secret = "ghp_" + "W" * 36
     res_bad_img = runner.invoke(

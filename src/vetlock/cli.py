@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
 import os
-import shlex
+import secrets
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
@@ -37,7 +39,19 @@ from vetlock.guard import (
     evaluate_hook_stream,
     guard_status,
     install_hooks,
+    resolve_hook_path,
     uninstall_hooks,
+)
+from vetlock.inventory import (
+    FleetInventoryReport,
+    MdmPermFinding,
+    build_inventory_bundle,
+    collect_fleet_inventory,
+    render_intune_oma_uri,
+    render_macos_mobileconfig,
+    render_windows_gpo_reg,
+    verify_mdm_permissions,
+    write_inventory_bundle,
 )
 from vetlock.mcp_client import LiveDependencyError, is_live_available
 from vetlock.models import (
@@ -75,11 +89,10 @@ from vetlock.policy import (
 from vetlock.redaction import redact_finding, redact_json_value, redact_text
 from vetlock.report import _console_safe, render_json, render_sarif, render_text
 from vetlock.sandbox import (
-    GVisorConfig,
     SandboxReport,
-    build_gvisor_command,
     build_honeytoken_env,
     report_to_dict,
+    run_sandbox,
     run_sandbox_local,
 )
 from vetlock.scanner import ScanReport, run_live_scan, run_offline_scan
@@ -114,6 +127,12 @@ guard_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(guard_app, name="guard")
+inventory_app = typer.Typer(
+    name="inventory",
+    help="Collect enterprise fleet inventory bundles and MDM templates.",
+    no_args_is_help=True,
+)
+app.add_typer(inventory_app, name="inventory")
 
 _FAIL_ON_SEVERITIES: dict[str, Severity] = {
     "low": Severity.LOW,
@@ -1238,6 +1257,41 @@ def policy_compile(
         raise typer.Exit(code=1)
 
 
+def _render_mdm_perms_text(
+    checked_paths: Sequence[Path],
+    findings: Sequence[MdmPermFinding],
+    console: Console,
+) -> None:
+    """Render sanitized Rich output for MDM managed-path permission checks."""
+    if not findings:
+        console.print(
+            Text(
+                _console_safe(
+                    f"MDM permission check passed ({len(checked_paths)} path(s) verified)."
+                )
+            ),
+            soft_wrap=True,
+        )
+        return
+
+    table = Table(title="MDM Permission Findings")
+    table.add_column("Severity", no_wrap=True)
+    table.add_column("Code", no_wrap=True)
+    table.add_column("Path", overflow="fold")
+    table.add_column("Mode", no_wrap=True)
+    table.add_column("Message", overflow="fold")
+
+    for finding in findings:
+        table.add_row(
+            Text(_console_safe(redact_text(finding.severity))),
+            Text(_console_safe(redact_text(finding.code))),
+            Text(_console_safe(redact_text(finding.path))),
+            Text(_console_safe(redact_text(finding.mode or "-"))),
+            Text(_console_safe(redact_text(finding.message))),
+        )
+    console.print(table, soft_wrap=True)
+
+
 @policy_app.command("check")
 def policy_check(
     policy_yaml: Annotated[
@@ -1260,6 +1314,23 @@ def policy_check(
         bool,
         typer.Option("--no-skills", help="Skip skill and rule checking."),
     ] = False,
+    verify_mdm_perms: Annotated[
+        bool,
+        typer.Option(
+            "--verify-mdm-perms",
+            help="Verify managed MDM hook/policy files and ancestor directory permissions.",
+        ),
+    ] = False,
+    mdm_path: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--mdm-path",
+            help=(
+                "Managed file path to inspect when --verify-mdm-perms is set (repeatable; "
+                "defaults to OS managed guard hook paths)."
+            ),
+        ),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit VetLock JSON report v1 to stdout."),
@@ -1344,17 +1415,41 @@ def policy_check(
         coverage=coverage,
     )
 
+    mdm_paths: list[Path] = []
+    mdm_findings: list[MdmPermFinding] = []
+    if verify_mdm_perms:
+        mdm_paths = (
+            list(mdm_path)
+            if mdm_path
+            else [resolve_hook_path(client_name, managed=True) for client_name in SUPPORTED_CLIENTS]
+        )
+        mdm_findings = verify_mdm_permissions(mdm_paths)
+
     total_scanned = report.coverage.configs_scanned + report.coverage.skills_scanned
-    if total_scanned == 0 and not report.coverage.has_failures:
+    if total_scanned == 0 and not report.coverage.has_failures and not verify_mdm_perms:
         typer.echo("Error: no MCP configs or skills found to check.", err=True)
         raise typer.Exit(code=2)
 
     if json_output:
-        _write_stdout_utf8(render_json(report))
+        if verify_mdm_perms:
+            payload = json.loads(render_json(report))
+            payload["mdm_permissions"] = redact_json_value(
+                {
+                    "checked_paths": [redact_text(str(p)) for p in mdm_paths],
+                    "findings": [finding.to_dict() for finding in mdm_findings],
+                }
+            )
+            _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            _write_stdout_utf8(render_json(report))
     elif sarif_output:
         _write_stdout_utf8(render_sarif(report))
     else:
-        render_text(report, Console())
+        console = Console()
+        if total_scanned > 0 or report.coverage.has_failures or not verify_mdm_perms:
+            render_text(report, console)
+        if verify_mdm_perms:
+            _render_mdm_perms_text(mdm_paths, mdm_findings, console)
 
     if ci:
         max_severity = report.max_severity()
@@ -1366,8 +1461,12 @@ def policy_check(
                     err=True,
                 )
             raise typer.Exit(code=1)
+        if verify_mdm_perms and mdm_findings:
+            raise typer.Exit(code=1)
         if report.coverage.has_failures:
             raise typer.Exit(code=3)
+    elif verify_mdm_perms and mdm_findings:
+        raise typer.Exit(code=1)
 
 
 def _default_observatory_db_path() -> Path:
@@ -1912,12 +2011,19 @@ def sandbox_run(
         typer.Option(
             "--runtime",
             metavar="{local,gvisor}",
-            help="Sandbox runtime: 'local' (isolated honeypot probe) or 'gvisor' (docker command).",
+            help=(
+                "Sandbox runtime: 'local' (isolated honeypot probe) or 'gvisor' "
+                "(rootless Docker + runsc container)."
+            ),
         ),
     ] = "local",
-    image: Annotated[
+    gvisor_image: Annotated[
         str,
-        typer.Option("--image", help="Container image for --runtime gvisor."),
+        typer.Option(
+            "--gvisor-image",
+            "--image",
+            help="Container image for --runtime gvisor.",
+        ),
     ] = "python:3.12-slim",
     timeout: Annotated[
         float,
@@ -1946,7 +2052,7 @@ def sandbox_run(
         typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
     ] = False,
 ) -> None:
-    """Run an MCP server in a local honeypot sandbox or generate a hardened gVisor command."""
+    """Run an MCP server in a local honeypot sandbox or a hardened gVisor container."""
     if not cmd.strip():
         typer.echo("Error: --cmd must be a non-empty command.", err=True)
         raise typer.Exit(code=2)
@@ -1976,70 +2082,54 @@ def sandbox_run(
         raise typer.Exit(code=2)
 
     args = tuple(arg or ())
+    effective_invoke = invoke_tools and not no_invoke
 
     if runtime_norm == "gvisor":
-        gvisor_env: dict[str, str] = {}
-        if workdir is not None:
-            for spec in build_honeytoken_env(workdir):
-                gvisor_env[spec.env_var] = f"<HONEYTOKEN:{spec.canary_id}>"
+        if (
+            not gvisor_image
+            or not gvisor_image.strip()
+            or gvisor_image.startswith("-")
+            or any(ch.isspace() for ch in gvisor_image)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in gvisor_image)
+        ):
+            typer.echo(
+                redact_text(
+                    "Error: invalid --gvisor-image value: must be non-empty and must not "
+                    "start with '-' or contain whitespace or control characters."
+                ),
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
         try:
-            gvisor_cmd = build_gvisor_command(
-                GVisorConfig(
-                    image=image,
-                    command=(cmd, *args),
-                    honeypot_dir=PurePosixPath("/tmp/vetlock-honeypot"),
-                    env=gvisor_env,
+            report = asyncio.run(
+                run_sandbox(
+                    cmd,
+                    args,
+                    workdir=workdir,
                     timeout_s=timeout,
+                    invoke_tools=effective_invoke,
+                    runtime="gvisor",
+                    gvisor_image=gvisor_image,
                 )
             )
         except ValueError as exc:
             typer.echo(f"Error: {redact_text(str(exc))}", err=True)
             raise typer.Exit(code=2) from None
-
-        safe_cmd = [redact_text(part) for part in gvisor_cmd]
-        gvisor_note = (
-            "Hardened gVisor command spec generated only; container was NOT executed."
-        )
-        if json_output:
-            _write_stdout_utf8(
-                json.dumps(
-                    {
-                        "runtime": "gvisor",
-                        "executed": False,
-                        "isolation_level": "gvisor_spec_only",
-                        "measured_rules": [],
-                        "unmeasured_rules": ["VL501", "VL502", "VL503", "VL504", "VL505"],
-                        "note": gvisor_note,
-                        "command": safe_cmd,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
+    else:
+        try:
+            report = asyncio.run(
+                run_sandbox_local(
+                    cmd,
+                    args,
+                    workdir=workdir,
+                    timeout_s=timeout,
+                    invoke_tools=effective_invoke,
                 )
             )
-            return
-
-        console = Console()
-        console.print(
-            Text(_console_safe("Command spec generated only; container was NOT executed.")),
-            soft_wrap=True,
-        )
-        console.print(Text(_console_safe(shlex.join(safe_cmd))), soft_wrap=True)
-        return
-
-    effective_invoke = invoke_tools and not no_invoke
-    try:
-        report = asyncio.run(
-            run_sandbox_local(
-                cmd,
-                args,
-                workdir=workdir,
-                timeout_s=timeout,
-                invoke_tools=effective_invoke,
-            )
-        )
-    except LiveDependencyError as exc:
-        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
-        raise typer.Exit(code=2) from None
+        except LiveDependencyError as exc:
+            typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+            raise typer.Exit(code=2) from None
 
     if json_output:
         _write_stdout_utf8(
@@ -2485,3 +2575,349 @@ def guard_eval(
 
     if decision.decision == "deny" and exit_code_on_deny != 0:
         raise typer.Exit(code=exit_code_on_deny)
+
+
+_VALID_MDM_FORMATS: frozenset[str] = frozenset({"macos", "intune", "gpo"})
+
+
+def _assert_safe_text_output_path(out_path: Path) -> None:
+    """Refuse symlink parents, symlink targets, and non-regular existing files."""
+    parent = out_path.parent
+    if parent.is_symlink():
+        raise ValueError(f"Refusing to write output inside symlink directory: {parent}")
+    try:
+        parent_st = parent.lstat()
+    except FileNotFoundError:
+        parent_st = None
+    if parent_st is not None:
+        if stat.S_ISLNK(parent_st.st_mode):
+            raise ValueError(f"Refusing to write output inside symlink directory: {parent}")
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise ValueError(f"Output parent path is not a directory: {parent}")
+
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write output to symlink target: {out_path}")
+    try:
+        target_st = out_path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(target_st.st_mode):
+        raise ValueError(f"Refusing to write output to symlink target: {out_path}")
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"Refusing to write output to non-regular file: {out_path}")
+
+
+def _write_text_atomic_safe(out_path: Path, text: str) -> Path:
+    """Atomically write UTF-8 text to out_path while refusing symlinks."""
+    _assert_safe_text_output_path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_safe_text_output_path(out_path)
+
+    payload = text.encode("utf-8")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_BINARY", 0))
+    )
+
+    tmp_path: Path | None = None
+    fd: int | None = None
+    try:
+        for _ in range(32):
+            candidate = out_path.parent / f".{out_path.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(os.fspath(candidate), flags, 0o644)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError(f"Unable to allocate unique temporary file in {out_path.parent}")
+
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while saving template to {out_path}")
+            written += n
+
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+
+        _assert_safe_text_output_path(out_path)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+    return out_path
+
+
+def _render_inventory_summary_text(
+    report: FleetInventoryReport,
+    *,
+    signed: bool,
+    out_path: Path | None,
+    console: Console,
+) -> None:
+    """Render a sanitized Rich summary of a FleetInventoryReport."""
+    total_servers = sum(len(user.servers) for user in report.users)
+    total_skills = sum(len(user.skills) for user in report.users)
+    total_errors = len(report.errors) + sum(len(user.errors) for user in report.users)
+
+    console.print(
+        Text(_console_safe(redact_text(f"Host: {report.hostname} ({report.platform})"))),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(
+            _console_safe(
+                f"Users: {len(report.users)} | Servers: {total_servers} | "
+                f"Skills: {total_skills} | Errors: {total_errors} | "
+                f"Signed: {'yes' if signed else 'no'}"
+            )
+        ),
+        soft_wrap=True,
+    )
+    if out_path is not None:
+        console.print(
+            Text(_console_safe(redact_text(f"Bundle written to: {out_path}"))),
+            soft_wrap=True,
+        )
+
+    user_table = Table(title="Fleet Inventory Users")
+    user_table.add_column("User", no_wrap=True)
+    user_table.add_column("Home", overflow="fold")
+    user_table.add_column("Servers", no_wrap=True)
+    user_table.add_column("Skills", no_wrap=True)
+    user_table.add_column("Errors", no_wrap=True)
+
+    for user in report.users:
+        user_table.add_row(
+            Text(_console_safe(redact_text(user.username))),
+            Text(_console_safe(redact_text(user.home_dir))),
+            Text(_console_safe(str(len(user.servers)))),
+            Text(_console_safe(str(len(user.skills)))),
+            Text(_console_safe(str(len(user.errors)))),
+        )
+    console.print(user_table, soft_wrap=True)
+
+    if total_servers > 0:
+        server_table = Table(title="Discovered MCP Servers")
+        server_table.add_column("User", no_wrap=True)
+        server_table.add_column("Client", no_wrap=True)
+        server_table.add_column("Name", overflow="fold")
+        server_table.add_column("Transport", no_wrap=True)
+        server_table.add_column("Binary Sig", no_wrap=True)
+        server_table.add_column("Source", overflow="fold")
+
+        for user in report.users:
+            for srv in user.servers:
+                sig_status = (
+                    srv.binary_signature.status if srv.binary_signature is not None else "-"
+                )
+                server_table.add_row(
+                    Text(_console_safe(redact_text(user.username))),
+                    Text(_console_safe(redact_text(srv.client))),
+                    Text(_console_safe(redact_text(srv.name))),
+                    Text(_console_safe(redact_text(srv.transport))),
+                    Text(_console_safe(redact_text(sig_status))),
+                    Text(_console_safe(redact_text(srv.source_path))),
+                )
+        console.print(server_table, soft_wrap=True)
+
+
+@inventory_app.command("collect")
+def inventory_collect(
+    all_users: Annotated[
+        bool,
+        typer.Option(
+            "--all-users",
+            help="Enumerate and inspect all local user profiles (env-isolated per user).",
+        ),
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Optional output path for atomic 0o600 JSON inventory bundle.",
+        ),
+    ] = None,
+    verify_signatures: Annotated[
+        bool,
+        typer.Option(
+            "--verify-signatures",
+            help="Enable OS code-signature checks (codesign/Authenticode) on stdio binaries.",
+        ),
+    ] = False,
+    sign_env: Annotated[
+        str | None,
+        typer.Option(
+            "--sign-env",
+            help=(
+                "Environment variable name holding the HMAC-SHA256 signing key "
+                "(never pass raw signing keys on the command line)."
+            ),
+        ),
+    ] = None,
+    key_id: Annotated[
+        str | None,
+        typer.Option(
+            "--key-id",
+            help="Optional key identifier recorded in the HMAC signature metadata.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON inventory bundle to stdout."),
+    ] = False,
+) -> None:
+    """Collect an offline, redacted fleet inventory bundle across one or more local users."""
+    hmac_key: bytes | None = None
+    if sign_env is not None:
+        env_name = sign_env.strip()
+        if not env_name:
+            typer.echo("Error: --sign-env must be a non-empty environment variable name.", err=True)
+            raise typer.Exit(code=2)
+        raw_key = os.environ.get(env_name)
+        if raw_key is None or not raw_key:
+            typer.echo(
+                redact_text(
+                    f"Error: signing key environment variable {env_name!r} is unset or empty."
+                ),
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        hmac_key = raw_key.encode("utf-8")
+
+    report = collect_fleet_inventory(
+        all_users=all_users,
+        verify_signatures=verify_signatures,
+    )
+    bundle = build_inventory_bundle(report, hmac_key=hmac_key, key_id=key_id)
+
+    if out is not None:
+        try:
+            write_inventory_bundle(bundle, out)
+        except (OSError, ValueError) as exc:
+            typer.echo(
+                f"Error: failed to write inventory bundle: {redact_text(str(exc))}",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+
+    if json_output:
+        _write_stdout_utf8(json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False))
+        return
+
+    _render_inventory_summary_text(
+        report,
+        signed=hmac_key is not None,
+        out_path=out,
+        console=Console(),
+    )
+
+
+@inventory_app.command("mdm-template")
+def inventory_mdm_template(
+    fmt: Annotated[
+        str,
+        typer.Option(
+            "--format",
+            metavar="{macos,intune,gpo}",
+            help=(
+                "MDM template format: 'macos' (.mobileconfig), "
+                "'intune' (OMA-URI JSON), or 'gpo' (.reg)."
+            ),
+        ),
+    ],
+    policy_path: Annotated[
+        str,
+        typer.Option(
+            "--policy-path",
+            help="Managed vetlock.yaml policy path embedded into the MDM template.",
+        ),
+    ] = "/etc/vetlock/vetlock.yaml",
+    fail_mode: Annotated[
+        str,
+        typer.Option(
+            "--fail-mode",
+            metavar="{closed,open}",
+            help="Managed guard fail mode ('closed' or 'open').",
+        ),
+    ] = "closed",
+    org_id: Annotated[
+        str,
+        typer.Option(
+            "--org-id",
+            help="Reverse-DNS organization identifier (used for macOS .mobileconfig).",
+        ),
+    ] = "dev.vetlock.managed",
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Optional output path for symlink-safe atomic write (defaults to stdout).",
+        ),
+    ] = None,
+) -> None:
+    """Render an enterprise MDM deployment template for macOS, Intune, or Windows GPO."""
+    normalized_fmt = fmt.strip().lower()
+    if normalized_fmt not in _VALID_MDM_FORMATS:
+        typer.echo(
+            redact_text(
+                f"Error: invalid --format {fmt!r}; expected one of: macos, intune, gpo."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+
+    try:
+        if normalized_fmt == "macos":
+            rendered = render_macos_mobileconfig(
+                policy_path=policy_path,
+                fail_mode=resolved_fail_mode,
+                org_identifier=org_id,
+            )
+        elif normalized_fmt == "intune":
+            payload = render_intune_oma_uri(
+                policy_path=policy_path,
+                fail_mode=resolved_fail_mode,
+            )
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        else:
+            rendered = render_windows_gpo_reg(
+                policy_path=policy_path,
+                fail_mode=resolved_fail_mode,
+            )
+    except ValueError as exc:
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if out is not None:
+        try:
+            _write_text_atomic_safe(out, rendered)
+        except (OSError, ValueError) as exc:
+            typer.echo(
+                f"Error: failed to write MDM template: {redact_text(str(exc))}",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+        Console().print(
+            Text(_console_safe(redact_text(f"Wrote {normalized_fmt} MDM template to {out}"))),
+            soft_wrap=True,
+        )
+        return
+
+    _write_stdout_utf8(rendered.rstrip("\n"))
