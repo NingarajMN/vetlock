@@ -270,6 +270,39 @@ def test_build_gvisor_docker_cmd_hardened_flags_and_validation(tmp_path: Path) -
                 audit_dir=audit_dir,
             )
 
+    # Leading-dash host paths are rejected to prevent flag injection.
+    for bad_mount in (Path("-evil"), Path("--privileged")):
+        with pytest.raises(ValueError, match="must not start with '-'"):
+            build_gvisor_docker_cmd(
+                image="python:3.12-slim",
+                command=("python",),
+                env_file=bad_mount,
+                honeypot_dir=honeypot_dir,
+                audit_dir=audit_dir,
+            )
+
+    # Optional container_name emits --name <name> and validates flag tokens.
+    named_argv = build_gvisor_docker_cmd(
+        image="python:3.12-slim",
+        command=("python",),
+        env_file=env_file,
+        honeypot_dir=honeypot_dir,
+        audit_dir=audit_dir,
+        container_name="vetlock-sandbox-deadbeef",
+    )
+    name_idx = named_argv.index("--name")
+    assert named_argv[name_idx + 1] == "vetlock-sandbox-deadbeef"
+
+    with pytest.raises(ValueError, match="container_name"):
+        build_gvisor_docker_cmd(
+            image="python:3.12-slim",
+            command=("python",),
+            env_file=env_file,
+            honeypot_dir=honeypot_dir,
+            audit_dir=audit_dir,
+            container_name="-bad-name",
+        )
+
 
 def test_write_honeytoken_env_file_permissions_and_validation(tmp_path: Path) -> None:
     env_path = write_honeytoken_env_file(
@@ -338,9 +371,13 @@ def test_run_in_gvisor_env_file_isolation_no_argv_secret_and_cleanup_on_success(
     assert report.runtime == "gvisor"
     assert report.verdict == "clean"
     assert report.isolation_level == "gvisor_container"
-    assert report.measured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
-    assert report.unmeasured_rules == ()
+    # Without /vetlock-audit artifacts, only VL502 (stdout/stderr) is measured.
+    assert report.measured_rules == ("VL502",)
+    assert report.unmeasured_rules == ("VL501", "VL503", "VL504", "VL505")
+    assert any("Missing /vetlock-audit artifacts" in lim for lim in report.limitations)
     assert "GITHUB_TOKEN" in report.injected_env_vars
+    name_idx = observed["cmd"].index("--name")
+    assert observed["cmd"][name_idx + 1].startswith("vetlock-sandbox-")
 
     # Extract actual honeytoken value written to --env-file.
     env_lines = dict(
@@ -367,9 +404,16 @@ def test_run_in_gvisor_env_file_isolation_no_argv_secret_and_cleanup_on_success(
 
 def test_run_in_gvisor_cleanup_on_timeout_and_failure(tmp_path: Path) -> None:
     captured_paths: list[Path] = []
+    rm_commands: list[list[str]] = []
+    started_container_name: list[str] = []
 
     def _timeout_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         _ = kwargs
+        if len(cmd) >= 2 and cmd[1] == "rm":
+            rm_commands.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        name_idx = cmd.index("--name")
+        started_container_name.append(cmd[name_idx + 1])
         captured_paths.append(Path(cmd[cmd.index("--env-file") + 1]))
         captured_paths.append(_extract_mount_host_dir(cmd, "/honeypot:ro"))
         captured_paths.append(_extract_mount_host_dir(cmd, "/vetlock-audit:rw"))
@@ -392,9 +436,110 @@ def test_run_in_gvisor_cleanup_on_timeout_and_failure(tmp_path: Path) -> None:
 
     assert report.verdict == "error"
     assert report.error is not None and "timed out" in report.error
+    assert len(started_container_name) == 1
+    assert started_container_name[0].startswith("vetlock-sandbox-")
+    assert rm_commands == [["/usr/bin/docker", "rm", "-f", started_container_name[0]]]
     assert len(captured_paths) == 3
     for path in captured_paths:
         assert not path.exists()
+
+
+def test_run_in_gvisor_partial_audit_files_honest_measured_rules(tmp_path: Path) -> None:
+    def _strace_only_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        audit_dir = _extract_mount_host_dir(cmd, "/vetlock-audit:rw")
+        # Write a valid empty strace.log (no findings), omit sinkhole.log and mcp_probe.json.
+        (audit_dir / "strace.log").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    server = ServerConfig(
+        client="sandbox",
+        name="partial-audit",
+        source=tmp_path,
+        command="python",
+        args=("server.py",),
+    )
+    report = run_in_gvisor(
+        server,
+        runtime_check=_available_runtime,
+        subprocess_runner=_strace_only_runner,
+    )
+    assert report.verdict == "clean"
+    assert report.measured_rules == ("VL501", "VL502", "VL504")
+    assert report.unmeasured_rules == ("VL503", "VL505")
+    assert any("sinkhole.log" in lim and "mcp_probe.json" in lim for lim in report.limitations)
+    assert not any("strace.log" in lim for lim in report.limitations)
+
+    def _sinkhole_only_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        audit_dir = _extract_mount_host_dir(cmd, "/vetlock-audit:rw")
+        (audit_dir / "sinkhole.log").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    report2 = run_in_gvisor(
+        server,
+        runtime_check=_available_runtime,
+        subprocess_runner=_sinkhole_only_runner,
+    )
+    assert report2.verdict == "clean"
+    assert report2.measured_rules == ("VL502", "VL503")
+    assert report2.unmeasured_rules == ("VL501", "VL504", "VL505")
+
+
+def test_run_in_gvisor_symlink_in_audit_dir_sets_error_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside_secret = tmp_path / "outside.txt"
+    outside_secret.write_text("sensitive", encoding="utf-8")
+
+    def _tampering_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        audit_dir = _extract_mount_host_dir(cmd, "/vetlock-audit:rw")
+        strace_path = audit_dir / "strace.log"
+        try:
+            os.symlink(outside_secret, strace_path)
+        except (OSError, NotImplementedError):
+            # Unprivileged Windows fallback: plant a directory (non-regular).
+            strace_path.mkdir()
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    server = ServerConfig(
+        client="sandbox",
+        name="tampering-container",
+        source=tmp_path,
+        command="python",
+        args=("evil.py",),
+    )
+    report = run_in_gvisor(
+        server,
+        runtime_check=_available_runtime,
+        subprocess_runner=_tampering_runner,
+    )
+    assert report.verdict == "error"
+    assert report.verdict != "clean"
+    assert report.error is not None and "strace.log" in report.error
+    assert "VL501" in report.unmeasured_rules
+    assert "VL504" in report.unmeasured_rules
+
+    # Also test symlink explicitly via mocked os.lstat so symlink branch is always exercised.
+    orig_lstat = os.lstat
+
+    def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(path).name == "strace.log":
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+        return orig_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr("vetlock.sandbox.gvisor_exec.os.lstat", _fake_lstat)
+    report_sym = run_in_gvisor(
+        server,
+        runtime_check=_available_runtime,
+        subprocess_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="", stderr=""
+        ),
+    )
+    assert report_sym.verdict == "error"
+    assert report_sym.error is not None and "symlink" in report_sym.error.lower()
 
 
 def test_run_in_gvisor_fires_vl501_through_vl505_from_audit_logs(tmp_path: Path) -> None:
@@ -580,7 +725,8 @@ async def test_run_sandbox_gvisor_dispatches_to_run_in_gvisor(tmp_path: Path) ->
     assert report.runtime == "gvisor"
     assert report.verdict == "clean"
     assert report.isolation_level == "gvisor_container"
-    assert report.measured_rules == ("VL501", "VL502", "VL503", "VL504", "VL505")
+    assert report.measured_rules == ("VL502",)
+    assert report.unmeasured_rules == ("VL501", "VL503", "VL504", "VL505")
 
 
 # ---------------------------------------------------------------------------

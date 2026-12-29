@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from vetlock.mcp_client import (
     LiveDependencyError,
@@ -44,7 +44,6 @@ from vetlock.sandbox.models import (
     CanaryFile,
     HoneytokenSpec,
     SandboxEvent,
-    SandboxIsolationLevel,
     SandboxReport,
 )
 from vetlock.sandbox.verdict import evaluate_sandbox_verdict, events_to_findings
@@ -957,7 +956,7 @@ async def run_sandbox(
             tool_list_hashes=(),
             duration_ms=duration_ms,
             error=f"runtime_unavailable: {safe_reason}",
-            isolation_level=cast(SandboxIsolationLevel, "gvisor_container"),
+            isolation_level="gvisor_container",
             measured_rules=(),
             unmeasured_rules=("VL501", "VL502", "VL503", "VL504", "VL505"),
             limitations=(

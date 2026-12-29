@@ -251,7 +251,18 @@ def test_inventory_mdm_template_formats_stdout_and_out(tmp_path: Path) -> None:
     assert "--format" in res_bad_fmt.stderr
 
 
-def test_policy_check_verify_mdm_perms_clean_and_unsafe(tmp_path: Path) -> None:
+def test_policy_check_verify_mdm_perms_clean_and_unsafe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vetlock.inventory import verify_mdm_permissions as real_verify_mdm_permissions
+
+    # Scope ancestor walk to tmp_path so Linux /tmp (0o1777) does not fail the clean-file case.
+    monkeypatch.setattr(
+        "vetlock.cli.verify_mdm_permissions",
+        lambda paths: real_verify_mdm_permissions(paths, trusted_root=tmp_path),
+    )
+
     policy_path = _write_minimal_policy(tmp_path / "vetlock.yaml")
     managed_dir = tmp_path / "managed"
     managed_dir.mkdir(mode=0o755)

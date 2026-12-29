@@ -299,17 +299,63 @@ class TestBinaryResolutionAndSignature:
         fake_bin.write_bytes(b"binary-bytes")
 
         monkeypatch.setattr("vetlock.inventory.collector.sys.platform", "darwin")
-        fake_proc = subprocess.CompletedProcess(
-            args=["/usr/bin/codesign"],
-            returncode=0,
-            stdout="",
-            stderr="Authority=Developer ID Application: VetLock Inc.\n",
-        )
-        with patch("vetlock.inventory.collector.subprocess.run", return_value=fake_proc):
+        macos_calls: list[list[str]] = []
+
+        def _fake_codesign_ok(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            macos_calls.append(list(cmd))
+            if "--verify" in cmd:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="",
+                stderr="Authority=Developer ID Application: VetLock Inc.\n",
+            )
+
+        with patch("vetlock.inventory.collector.subprocess.run", side_effect=_fake_codesign_ok):
             info = inspect_binary_signature(fake_bin, allow_os_tools=True)
         assert info.status == "verified"
         assert info.signed is True
         assert info.signer == "Developer ID Application: VetLock Inc."
+        assert len(macos_calls) == 2
+        assert macos_calls[0][:4] == ["/usr/bin/codesign", "--verify", "--strict", "--"]
+        assert macos_calls[1][:4] == ["/usr/bin/codesign", "-dv", "--verbose=2", "--"]
+
+        # macOS --verify --strict failure (tampered / invalid) MUST NOT report verified or run -dv.
+        tampered_calls: list[list[str]] = []
+
+        def _fake_codesign_invalid(
+            cmd: list[str], **_kw: Any
+        ) -> subprocess.CompletedProcess[str]:
+            tampered_calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout="",
+                stderr="a sealed resource is missing or invalid\n",
+            )
+
+        with patch(
+            "vetlock.inventory.collector.subprocess.run", side_effect=_fake_codesign_invalid
+        ):
+            invalid_info = inspect_binary_signature(fake_bin, allow_os_tools=True)
+        assert invalid_info.status == "error"
+        assert invalid_info.signed is False
+        assert invalid_info.signer is None
+        assert len(tampered_calls) == 1
+        assert "--verify" in tampered_calls[0]
+
+        # macOS --verify --strict failure (unsigned) -> unsigned, never verified.
+        unsigned_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/codesign"],
+            returncode=1,
+            stdout="",
+            stderr="code object is not signed at all\n",
+        )
+        with patch("vetlock.inventory.collector.subprocess.run", return_value=unsigned_proc):
+            unsigned_info = inspect_binary_signature(fake_bin, allow_os_tools=True)
+        assert unsigned_info.status == "unsigned"
+        assert unsigned_info.signed is False
 
         monkeypatch.setattr("vetlock.inventory.collector.sys.platform", "win32")
         fake_win_proc = subprocess.CompletedProcess(
@@ -322,6 +368,57 @@ class TestBinaryResolutionAndSignature:
             win_info = inspect_binary_signature(fake_bin, allow_os_tools=True)
         assert win_info.status == "unsigned"
         assert win_info.signed is False
+
+        # Windows Authenticode non-dict JSON payload is handled safely without crashing.
+        for non_dict_json in ("[]", "null", '"Valid"', "123"):
+            bad_win_proc = subprocess.CompletedProcess(
+                args=["powershell"],
+                returncode=0,
+                stdout=non_dict_json,
+                stderr="",
+            )
+            with patch("vetlock.inventory.collector.subprocess.run", return_value=bad_win_proc):
+                bad_info = inspect_binary_signature(fake_bin, allow_os_tools=True)
+            assert bad_info.status == "error"
+            assert bad_info.signed is None
+            assert bad_info.detail == "Unexpected Authenticode JSON output"
+
+    def test_resolve_stdio_binary_relative_uses_config_source_parent(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        user_home = tmp_path / "user_rel"
+        bin_dir = user_home / "tools"
+        bin_dir.mkdir(parents=True)
+        rel_bin = bin_dir / "mcp_srv.py"
+        rel_bin.write_bytes(b"print('hi')")
+
+        # Directly via base_dir
+        assert resolve_stdio_binary("./tools/mcp_srv.py", base_dir=user_home) == rel_bin.resolve()
+
+        # End-to-end via collect_fleet_inventory (relative to cfg.source.parent, not Path.cwd())
+        (user_home / ".claude.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "rel-server": {"command": "./tools/mcp_srv.py"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        report = collect_fleet_inventory(
+            all_users=False,
+            user_homes={"reluser": user_home},
+            verify_signatures=False,
+            include_skills=False,
+        )
+        assert len(report.users) == 1
+        assert len(report.users[0].servers) == 1
+        sig = report.users[0].servers[0].binary_signature
+        assert sig is not None
+        assert sig.status == "unverified"
+        assert sig.sha256 == hashlib.sha256(b"print('hi')").hexdigest()
 
 
 class TestBundleSigningAndAtomicWrite:
@@ -520,3 +617,60 @@ class TestMdmTemplatesAndPermissions:
         writable_codes = [f for f in writable_findings if f.code == "group_or_world_writable"]
         assert len(writable_codes) == 2
         assert all(f.severity == "high" for f in writable_codes)
+
+    def test_verify_mdm_permissions_full_ancestor_walk_when_trusted_root_none(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Nested structure: root_a / mid_b / leaf_c / policy.yaml
+        root_a = tmp_path / "root_a"
+        mid_b = root_a / "mid_b"
+        leaf_c = mid_b / "leaf_c"
+        leaf_c.mkdir(parents=True)
+        policy_file = leaf_c / "policy.yaml"
+        policy_file.write_text("version: 1\n", encoding="utf-8")
+
+        # Mark grandparent `root_a` as group-writable (0o775) and `mid_b` as a symlink.
+        def _fake_lstat(self: Path) -> os.stat_result:
+            if self == root_a:
+                return _make_stat_result(stat.S_IFDIR | 0o775)
+            if self == mid_b:
+                return _make_stat_result(stat.S_IFLNK | 0o777)
+            if self == policy_file:
+                return _make_stat_result(stat.S_IFREG | 0o644)
+            return _make_stat_result(stat.S_IFDIR | 0o755)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr("vetlock.inventory.mdm.os.name", "posix")
+            ctx.setattr("vetlock.inventory.mdm.sys.platform", "linux")
+            ctx.setattr(Path, "lstat", _fake_lstat)
+            findings = verify_mdm_permissions([policy_file], trusted_root=None)
+
+        by_code = {(f.code, f.path) for f in findings}
+        assert ("group_or_world_writable", str(root_a)) in by_code
+        assert ("symlink", str(mid_b)) in by_code
+
+        # Standard macOS top-level /etc -> private/etc symlink is skipped without false positives.
+        macos_etc = Path("/etc")
+        macos_policy = Path("/etc/vetlock/policy.yaml")
+
+        def _fake_macos_lstat(self: Path) -> os.stat_result:
+            if self.as_posix() == "/etc":
+                return _make_stat_result(stat.S_IFLNK | 0o777)
+            if self == macos_policy:
+                return _make_stat_result(stat.S_IFREG | 0o644)
+            return _make_stat_result(stat.S_IFDIR | 0o755)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr("vetlock.inventory.mdm.os.name", "posix")
+            ctx.setattr("vetlock.inventory.mdm.sys.platform", "darwin")
+            ctx.setattr(Path, "lstat", _fake_macos_lstat)
+            ctx.setattr(
+                "vetlock.inventory.mdm.os.readlink",
+                lambda p: "private/etc" if Path(p).as_posix() == "/etc" else "",
+            )
+            macos_findings = verify_mdm_permissions([macos_policy], trusted_root=None)
+
+        assert macos_etc.as_posix() == "/etc"
+        assert macos_findings == []

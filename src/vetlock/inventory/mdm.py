@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import plistlib
 import stat
+import sys
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,6 +31,11 @@ MdmPermFindingCode = Literal[
 
 _CONTROL_CHARS: frozenset[str] = frozenset({"\x00", "\r", "\n"})
 _VALID_FAIL_MODES: frozenset[str] = frozenset({"closed", "open"})
+_MACOS_SYSTEM_SYMLINKS: dict[str, str] = {
+    "/etc": "private/etc",
+    "/var": "private/var",
+    "/tmp": "private/tmp",
+}
 
 
 @dataclass(frozen=True)
@@ -183,6 +189,20 @@ def render_windows_gpo_reg(
     return "\n".join(lines)
 
 
+def _is_macos_system_symlink(path: Path) -> bool:
+    """Return True for standard macOS top-level system symlinks (/etc, /var, /tmp -> private/*)."""
+    if sys.platform != "darwin":
+        return False
+    expected = _MACOS_SYSTEM_SYMLINKS.get(path.as_posix())
+    if expected is None:
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return target.lstrip("/") == expected
+
+
 def _iter_ancestors_to_check(path: Path, trusted_root: Path | None) -> list[Path]:
     if trusted_root is not None:
         try:
@@ -196,7 +216,20 @@ def _iter_ancestors_to_check(path: Path, trusted_root: Path | None) -> list[Path
                 current = current / part
                 ancestors.append(current)
             return ancestors
-    return [path.parent]
+
+    target_parent = (
+        path.parent if (path.is_absolute() or path.root) else (Path.cwd() / path.parent)
+    )
+    chain: list[Path] = []
+    current = target_parent
+    while True:
+        chain.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    chain.reverse()
+    return chain
 
 
 def verify_mdm_permissions(
@@ -238,6 +271,8 @@ def verify_mdm_permissions(
                 continue
 
             if stat.S_ISLNK(ancestor_st.st_mode):
+                if _is_macos_system_symlink(ancestor):
+                    continue
                 findings.append(
                     MdmPermFinding(
                         path=redacted_ancestor,

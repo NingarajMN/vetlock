@@ -232,7 +232,12 @@ def _validate_regular_binary(candidate: Path) -> Path | None:
         return candidate
 
 
-def resolve_stdio_binary(command: str, *, search_path: str | None = None) -> Path | None:
+def resolve_stdio_binary(
+    command: str,
+    *,
+    search_path: str | None = None,
+    base_dir: Path | None = None,
+) -> Path | None:
     """Resolve a stdio MCP command to a regular binary file without executing it."""
     cleaned = command.strip()
     if not cleaned or "\x00" in cleaned:
@@ -240,8 +245,11 @@ def resolve_stdio_binary(command: str, *, search_path: str | None = None) -> Pat
 
     has_separator = os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned)
     direct_path = Path(cleaned)
-    if direct_path.is_absolute() or has_separator:
+    if direct_path.is_absolute():
         return _validate_regular_binary(direct_path)
+    if has_separator:
+        candidate = (base_dir / direct_path) if base_dir is not None else direct_path
+        return _validate_regular_binary(candidate)
 
     bounded_path = _bound_search_path(search_path)
     if not bounded_path:
@@ -302,9 +310,10 @@ def _sha256_regular_file(
 def _verify_macos_codesign(
     resolved: Path,
 ) -> tuple[bool | None, str | None, BinarySignatureStatus, str | None]:
+    target_path = os.fspath(resolved)
     try:
-        proc = subprocess.run(
-            ["/usr/bin/codesign", "-dv", "--verbose=2", os.fspath(resolved)],
+        verify_proc = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "--", target_path],
             capture_output=True,
             text=True,
             timeout=_OS_VERIFY_TIMEOUT_SECONDS,
@@ -313,18 +322,32 @@ def _verify_macos_codesign(
     except (OSError, subprocess.SubprocessError) as exc:
         return None, None, "error", redact_text(f"codesign invocation failed: {exc}")
 
-    output = f"{proc.stdout}\n{proc.stderr}"
+    verify_output = f"{verify_proc.stdout}\n{verify_proc.stderr}"
+    if verify_proc.returncode != 0:
+        if "code object is not signed" in verify_output.lower():
+            return False, None, "unsigned", "Binary is not signed"
+        detail = redact_text(verify_output.strip()[:200]) or "codesign verification failed"
+        return False, None, "error", detail
+
+    try:
+        info_proc = subprocess.run(
+            ["/usr/bin/codesign", "-dv", "--verbose=2", "--", target_path],
+            capture_output=True,
+            text=True,
+            timeout=_OS_VERIFY_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return True, None, "verified", redact_text(f"codesign metadata lookup failed: {exc}")
+
+    output = f"{info_proc.stdout}\n{info_proc.stderr}"
     signer: str | None = None
     for line in output.splitlines():
         if line.startswith("Authority="):
             signer = redact_text(line.partition("=")[2].strip()) or None
             break
 
-    if proc.returncode == 0:
-        return True, signer, "verified", None
-    if "code object is not signed" in output.lower():
-        return False, None, "unsigned", "Binary is not signed"
-    return False, signer, "unverified", redact_text(output.strip()[:200]) or "codesign failed"
+    return True, signer, "verified", None
 
 
 def _verify_windows_authenticode(
@@ -363,6 +386,9 @@ def _verify_windows_authenticode(
         payload = json.loads(proc.stdout.strip())
     except json.JSONDecodeError as exc:
         return None, None, "error", redact_text(f"Invalid Authenticode output: {exc}")
+
+    if not isinstance(payload, dict):
+        return None, None, "error", "Unexpected Authenticode JSON output"
 
     status_raw = str(payload.get("Status", "")).strip()
     signer_raw = payload.get("Signer")
@@ -553,7 +579,8 @@ def _build_server_entry(
 
     binary_sig: BinarySignatureInfo | None = None
     if cfg.transport == "stdio" and cfg.command:
-        resolved = resolve_stdio_binary(cfg.command)
+        base_dir = cfg.source.parent if cfg.source else None
+        resolved = resolve_stdio_binary(cfg.command, base_dir=base_dir)
         if resolved is None:
             binary_sig = BinarySignatureInfo(
                 resolved_path=None,

@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from vetlock.models import ServerConfig, Severity, ToolDef
 from vetlock.observatory.drift import classify_tool_diff
@@ -49,9 +49,7 @@ __all__ = [
 ]
 
 _ALL_SANDBOX_RULES: tuple[str, ...] = ("VL501", "VL502", "VL503", "VL504", "VL505")
-_GVISOR_ISOLATION_LEVEL: SandboxIsolationLevel = cast(
-    SandboxIsolationLevel, "gvisor_container"
-)
+_GVISOR_ISOLATION_LEVEL: SandboxIsolationLevel = "gvisor_container"
 _MAX_AUDIT_LOG_BYTES = 10_485_760
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -180,6 +178,8 @@ def _validate_mount_host_path(name: str, path: Path) -> str:
     raw = str(path)
     if not raw or not raw.strip():
         raise ValueError(f"{name} must be a non-empty path")
+    if raw.startswith("-"):
+        raise ValueError(f"{name} must not start with '-'")
     if _CONTROL_CHAR_RE.search(raw) is not None or "," in raw:
         raise ValueError(f"{name} must not contain control characters or ','")
     # Allow a single leading Windows drive letter (e.g. C:\...), reject any other ':'
@@ -268,6 +268,7 @@ def build_gvisor_docker_cmd(
     honeypot_dir: Path,
     audit_dir: Path,
     docker_bin: str = "docker",
+    container_name: str | None = None,
     pids_limit: int = 128,
     memory_limit: str = "512m",
     cpus: str | int | float = "1",
@@ -308,41 +309,57 @@ def build_gvisor_docker_cmd(
     if not math.isfinite(cpus_num) or cpus_num <= 0:
         raise ValueError("cpus must be a positive finite number")
 
+    if container_name is not None:
+        _validate_flag_token("container_name", container_name)
+
     env_file_str = _validate_mount_host_path("env_file", env_file)
     honeypot_str = _validate_mount_host_path("honeypot_dir", honeypot_dir)
     audit_str = _validate_mount_host_path("audit_dir", audit_dir)
 
-    return [
+    argv: list[str] = [
         docker_bin,
         "run",
         "--rm",
-        "--runtime=runsc",
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        f"--pids-limit={pids_limit}",
-        f"--memory={memory_limit}",
-        f"--cpus={cpus_str}",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "--env-file",
-        env_file_str,
-        "-v",
-        f"{honeypot_str}:/honeypot:ro",
-        "-v",
-        f"{audit_str}:/vetlock-audit:rw",
-        image,
-        *command,
     ]
+    if container_name is not None:
+        argv.extend(["--name", container_name])
+    argv.extend(
+        [
+            "--runtime=runsc",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            f"--pids-limit={pids_limit}",
+            f"--memory={memory_limit}",
+            f"--cpus={cpus_str}",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--env-file",
+            env_file_str,
+            "-v",
+            f"{honeypot_str}:/honeypot:ro",
+            "-v",
+            f"{audit_str}:/vetlock-audit:rw",
+            image,
+            *command,
+        ]
+    )
+    return argv
 
 
-def _read_bounded_regular_text(path: Path, *, max_bytes: int = _MAX_AUDIT_LOG_BYTES) -> str:
-    """Read a regular non-symlink UTF-8 text file up to ``max_bytes``."""
+def _read_bounded_regular_text(
+    path: Path, *, max_bytes: int = _MAX_AUDIT_LOG_BYTES
+) -> str | None:
+    """Read a regular non-symlink UTF-8 text file up to ``max_bytes``.
+
+    Returns ``None`` if ``path`` does not exist. Raises ``OSError`` if ``path`` is a
+    symlink, non-regular file, or otherwise unreadable.
+    """
     try:
         lstat_res = os.lstat(path)
     except FileNotFoundError:
-        return ""
+        return None
 
     if stat.S_ISLNK(lstat_res.st_mode):
         raise OSError(f"Refusing to read symlink audit file: {path}")
@@ -436,19 +453,23 @@ def _parse_mcp_probe_audit(
     *,
     server_key: str,
     all_tokens: Sequence[str],
-) -> tuple[tuple[str, ...], list[SandboxEvent]]:
-    """Parse optional ``mcp_probe.json`` from ``audit_dir`` for VL505 stateful rugpull events."""
+) -> tuple[bool, tuple[str, ...], list[SandboxEvent]]:
+    """Parse optional ``mcp_probe.json`` from ``audit_dir`` for VL505 stateful rugpull events.
+
+    Returns ``(probe_read, tool_list_hashes, events)`` where ``probe_read`` is ``True`` only
+    when ``mcp_probe.json`` existed as a valid regular file containing a JSON object.
+    """
     probe_path = audit_dir / "mcp_probe.json"
     raw_text = _read_bounded_regular_text(probe_path)
-    if not raw_text.strip():
-        return (), []
+    if raw_text is None or not raw_text.strip():
+        return False, (), []
 
     try:
         payload = json.loads(raw_text)
     except json.JSONDecodeError:
-        return (), []
+        return False, (), []
     if not isinstance(payload, dict):
-        return (), []
+        return False, (), []
 
     events: list[SandboxEvent] = []
     tools_before = _parse_tool_defs(payload.get("tools_before"), server_key)
@@ -508,7 +529,7 @@ def _parse_mcp_probe_audit(
                     )
                 )
 
-    return tuple(hashes), events
+    return True, tuple(hashes), events
 
 
 def run_in_gvisor(
@@ -603,6 +624,15 @@ def run_in_gvisor(
     tool_list_hashes: tuple[str, ...] = ()
     err: str | None = None
     container_executed = False
+    strace_read = False
+    sinkhole_read = False
+    probe_read = False
+    container_name = f"vetlock-sandbox-{secrets.token_hex(8)}"
+    container_started = False
+    timed_out = False
+    container_cleaned = False
+    cleanup_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None
+    cleanup_docker: str | None = None
     limitations: list[str] = [
         "Executed inside rootless Docker + gVisor (runsc) container with --network=none, "
         "--read-only rootfs, and --cap-drop=ALL.",
@@ -628,12 +658,16 @@ def run_in_gvisor(
             honeypot_dir=honeypot_dir,
             audit_dir=audit_dir,
             docker_bin=effective_docker,
+            container_name=container_name,
         )
 
         runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+        cleanup_runner = runner
+        cleanup_docker = effective_docker
         stdout_text = ""
         stderr_text = ""
 
+        container_started = True
         try:
             proc = runner(
                 docker_cmd,
@@ -652,8 +686,18 @@ def run_in_gvisor(
                     err = f"{err}: {detail}"
         except subprocess.TimeoutExpired:
             container_executed = True
+            timed_out = True
             err = f"gVisor container timed out after {timeout_s:.1f}s"
             limitations.append(err)
+            container_cleaned = True
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                runner(
+                    [effective_docker, "rm", "-f", container_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
         except OSError as exc:
             err = redact_text(
                 _scrub_tokens(f"Failed to execute gVisor container: {exc}", all_tokens)
@@ -662,41 +706,60 @@ def run_in_gvisor(
         # Read and analyze audit artifacts (symlink-safe, bounded) even on timeout/non-zero exit.
         try:
             strace_text = _read_bounded_regular_text(audit_dir / "strace.log")
-            if strace_text:
-                events.extend(
-                    parse_strace_log(strace_text, canaries=canaries, honeytokens=honeytokens)
-                )
-        except OSError as exc:
-            limitations.append(f"Skipped unreadable strace.log: {redact_text(str(exc))}")
-
-        try:
-            raw_sinkhole_lines = read_sinkhole_log(
-                audit_dir / "sinkhole.log", max_bytes=_MAX_AUDIT_LOG_BYTES
-            )
-            if raw_sinkhole_lines:
-                normalized_jsonl = "\n".join(
-                    parse_sinkhole_lines(raw_sinkhole_lines, redact=False)
-                )
-                events.extend(
-                    parse_sinkhole_log(
-                        normalized_jsonl,
-                        honeytokens=honeytokens,
-                        canaries=canaries,
-                        allowed_domains=allowed_domains,
+            if strace_text is not None:
+                strace_read = True
+                if strace_text:
+                    events.extend(
+                        parse_strace_log(strace_text, canaries=canaries, honeytokens=honeytokens)
                     )
-                )
         except OSError as exc:
-            limitations.append(f"Skipped unreadable sinkhole.log: {redact_text(str(exc))}")
+            audit_err = f"Unreadable or tampered strace.log: {redact_text(str(exc))}"
+            limitations.append(audit_err)
+            if err is None:
+                err = audit_err
 
         try:
-            tool_list_hashes, rugpull_events = _parse_mcp_probe_audit(
+            sinkhole_path = audit_dir / "sinkhole.log"
+            sinkhole_exists = True
+            try:
+                os.lstat(sinkhole_path)
+            except FileNotFoundError:
+                sinkhole_exists = False
+            if sinkhole_exists:
+                raw_sinkhole_lines = read_sinkhole_log(
+                    sinkhole_path, max_bytes=_MAX_AUDIT_LOG_BYTES
+                )
+                sinkhole_read = True
+                if raw_sinkhole_lines:
+                    normalized_jsonl = "\n".join(
+                        parse_sinkhole_lines(raw_sinkhole_lines, redact=False)
+                    )
+                    events.extend(
+                        parse_sinkhole_log(
+                            normalized_jsonl,
+                            honeytokens=honeytokens,
+                            canaries=canaries,
+                            allowed_domains=allowed_domains,
+                        )
+                    )
+        except OSError as exc:
+            audit_err = f"Unreadable or tampered sinkhole.log: {redact_text(str(exc))}"
+            limitations.append(audit_err)
+            if err is None:
+                err = audit_err
+
+        try:
+            probe_read, tool_list_hashes, rugpull_events = _parse_mcp_probe_audit(
                 audit_dir,
                 server_key=server.key,
                 all_tokens=all_tokens,
             )
             events.extend(rugpull_events)
         except OSError as exc:
-            limitations.append(f"Skipped unreadable mcp_probe.json: {redact_text(str(exc))}")
+            audit_err = f"Unreadable or tampered mcp_probe.json: {redact_text(str(exc))}"
+            limitations.append(audit_err)
+            if err is None:
+                err = audit_err
 
         # Also inspect container stdout/stderr for direct honeytoken exfiltration (VL502).
         for stream_name, stream_text in (("stdout", stdout_text), ("stderr", stderr_text)):
@@ -717,6 +780,21 @@ def run_in_gvisor(
                     )
                 )
     finally:
+        if (
+            container_started
+            and timed_out
+            and not container_cleaned
+            and cleanup_runner is not None
+            and cleanup_docker is not None
+        ):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                cleanup_runner(
+                    [cleanup_docker, "rm", "-f", container_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
         if env_file is not None:
             with contextlib.suppress(OSError):
                 os.unlink(env_file)
@@ -727,8 +805,33 @@ def run_in_gvisor(
     findings = events_to_findings(events, target_key=server.key)
 
     if container_executed:
-        measured_rules: tuple[str, ...] = _ALL_SANDBOX_RULES
-        unmeasured_rules: tuple[str, ...] = ()
+        measured_set: set[str] = {"VL502"}
+        if strace_read:
+            measured_set.update({"VL501", "VL504"})
+        if sinkhole_read:
+            measured_set.add("VL503")
+        if probe_read:
+            measured_set.add("VL505")
+        measured_rules: tuple[str, ...] = tuple(
+            rule for rule in _ALL_SANDBOX_RULES if rule in measured_set
+        )
+        unmeasured_rules: tuple[str, ...] = tuple(
+            rule for rule in _ALL_SANDBOX_RULES if rule not in measured_set
+        )
+
+        missing_artifacts: list[str] = []
+        if not strace_read:
+            missing_artifacts.append("strace.log (VL501, VL504 unmeasured)")
+        if not sinkhole_read:
+            missing_artifacts.append("sinkhole.log (VL503 unmeasured)")
+        if not probe_read:
+            missing_artifacts.append("mcp_probe.json (VL505 unmeasured)")
+        if missing_artifacts:
+            limitations.append(
+                "Missing /vetlock-audit artifacts (requires an instrumented image/entrypoint): "
+                + "; ".join(missing_artifacts)
+                + "."
+            )
     else:
         measured_rules = ()
         unmeasured_rules = _ALL_SANDBOX_RULES
