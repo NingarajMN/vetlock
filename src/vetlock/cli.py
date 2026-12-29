@@ -2471,6 +2471,7 @@ def guard_eval(
     decision = evaluate_hook_stream(
         sys.stdin,
         client=client,
+        default_event=event,
         policy_path=policy,
         pins_path=pins,
         fail_mode=resolved_fail_mode,
@@ -2479,12 +2480,6 @@ def guard_eval(
         timeout_seconds=timeout,
         max_bytes=max_bytes,
     )
-    if (
-        event is not None
-        and decision.event is not None
-        and decision.event.event_type == "unknown"
-    ):
-        decision = replace(decision, event=replace(decision.event, event_type=event))
 
     print(json.dumps(decision.to_hook_output(client)))
 

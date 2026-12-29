@@ -13,9 +13,9 @@ from vetlock.cli import app
 def _write_policy(path: Path) -> Path:
     path.write_text(
         "version: 1\n"
-        "servers:\n"
-        "  deny:\n"
-        "    - evil-server\n",
+        "strict_managed_only: false\n"
+        "deny_mcp:\n"
+        "  - server_name: evil-server\n",
         encoding="utf-8",
     )
     return path
@@ -29,11 +29,13 @@ def _write_pins(path: Path) -> Path:
                 "version": 1,
                 "servers": {
                     "claude_code:trusted-srv": {
+                        "source": str(path),
                         "tools": {
                             "read_doc": "a" * 64,
-                        }
+                        },
                     }
                 },
+                "skills": {},
             }
         ),
         encoding="utf-8",
@@ -286,7 +288,7 @@ def test_guard_eval_allow_across_clients(
 def test_guard_eval_policy_block_and_exit_code_on_deny(tmp_path: Path) -> None:
     runner = CliRunner()
     policy_file = _write_policy(tmp_path / "vetlock.yaml")
-    event_json = json.dumps(
+    denied_event_json = json.dumps(
         {
             "hook_event_name": "PreToolUse",
             "tool_name": "mcp__evil-server__run_query",
@@ -298,11 +300,14 @@ def test_guard_eval_policy_block_and_exit_code_on_deny(tmp_path: Path) -> None:
     res_default = runner.invoke(
         app,
         ["guard", "eval", "--client", "claude_code", "--policy", str(policy_file)],
-        input=event_json,
+        input=denied_event_json,
     )
     assert res_default.exit_code == 0
     payload = json.loads(res_default.stdout)
     assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+    reason = payload["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "degraded" not in reason.lower()
+    assert "evil-server" in reason
 
     # Explicit --exit-code-on-deny 2 returns exit code 2 while still emitting valid JSON.
     res_exit2 = runner.invoke(
@@ -311,17 +316,37 @@ def test_guard_eval_policy_block_and_exit_code_on_deny(tmp_path: Path) -> None:
             "guard",
             "eval",
             "--client",
-            "cursor",
+            "codex",
             "--policy",
             str(policy_file),
             "--exit-code-on-deny",
             "2",
         ],
-        input=event_json,
+        input=denied_event_json,
     )
     assert res_exit2.exit_code == 2
-    cursor_payload = json.loads(res_exit2.stdout)
-    assert cursor_payload["permission"] == "deny"
+    codex_payload = json.loads(res_exit2.stdout)
+    assert codex_payload["decision"] == "deny"
+    assert "VL401" in codex_payload["rule_ids"]
+    assert "degraded" not in codex_payload["reason"].lower()
+
+    # Companion allow assertion against the exact same valid policy file.
+    allowed_event_json = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__good-server__list_items",
+            "tool_input": {"limit": 10},
+        }
+    )
+    res_allow = runner.invoke(
+        app,
+        ["guard", "eval", "--client", "claude_code", "--policy", str(policy_file)],
+        input=allowed_event_json,
+    )
+    assert res_allow.exit_code == 0
+    allow_payload = json.loads(res_allow.stdout)
+    assert allow_payload["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "degraded" not in allow_payload["hookSpecificOutput"]["permissionDecisionReason"].lower()
 
 
 def test_guard_eval_heuristic_block_and_audit_log(tmp_path: Path) -> None:
@@ -389,6 +414,7 @@ def test_guard_eval_malformed_json_fail_closed_vs_fail_open() -> None:
 def test_guard_eval_require_pin_and_event_fallback(tmp_path: Path) -> None:
     runner = CliRunner()
     pins_file = _write_pins(tmp_path / "pins.json")
+    audit_log = tmp_path / "audit.jsonl"
 
     unpinned_event = json.dumps(
         {
@@ -409,6 +435,8 @@ def test_guard_eval_require_pin_and_event_fallback(tmp_path: Path) -> None:
             "--pins",
             str(pins_file),
             "--require-pin",
+            "--audit-log",
+            str(audit_log),
         ],
         input=unpinned_event,
     )
@@ -416,6 +444,71 @@ def test_guard_eval_require_pin_and_event_fallback(tmp_path: Path) -> None:
     payload = json.loads(res_unpinned.stdout)
     assert payload["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
     assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+    reason = payload["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "degraded" not in reason.lower()
+    assert "untrusted-srv" in reason
+
+    # Audit log recorded the fallback event_type before returning.
+    audit_entry = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[0])
+    assert audit_entry["event_type"] == "PreToolUse"
+    assert audit_entry["rule_ids"] == ["VL300"]
+
+    # Companion allow assertion against the exact same valid pins file.
+    pinned_event = json.dumps(
+        {
+            "server_name": "trusted-srv",
+            "tool_name": "read_doc",
+            "tool_hash": "a" * 64,
+            "arguments": {},
+        }
+    )
+    res_pinned = runner.invoke(
+        app,
+        [
+            "guard",
+            "eval",
+            "--client",
+            "claude_code",
+            "--event",
+            "PreToolUse",
+            "--pins",
+            str(pins_file),
+            "--require-pin",
+        ],
+        input=pinned_event,
+    )
+    assert res_pinned.exit_code == 0
+    allow_payload = json.loads(res_pinned.stdout)
+    assert allow_payload["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert allow_payload["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "degraded" not in allow_payload["hookSpecificOutput"]["permissionDecisionReason"].lower()
+
+
+def test_guard_eval_event_fallback_preserved_on_degraded_parse_error(tmp_path: Path) -> None:
+    runner = CliRunner()
+    audit_log = tmp_path / "degraded-audit.jsonl"
+    res = runner.invoke(
+        app,
+        [
+            "guard",
+            "eval",
+            "--client",
+            "claude_code",
+            "--event",
+            "SessionStart",
+            "--audit-log",
+            str(audit_log),
+        ],
+        input="{malformed",
+    )
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+    assert payload["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    audit_entry = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[0])
+    assert audit_entry["event_type"] == "SessionStart"
+    assert audit_entry["degraded"] is True
 
 
 def test_guard_eval_invalid_cli_flags_exit_2() -> None:

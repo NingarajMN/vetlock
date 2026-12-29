@@ -12,6 +12,9 @@ import pytest
 from vetlock.guard.installer import (
     SUPPORTED_CLIENTS,
     GuardInstallError,
+    _quote_cli_arg_posix,
+    _quote_cli_arg_windows,
+    _read_text_with_bom,
     build_guard_command,
     compute_tightened_policy_mode,
     guard_status,
@@ -587,7 +590,138 @@ def test_build_guard_command_quotes_paths_with_spaces() -> None:
     assert "--client claude_code" in cmd
     assert "--fail-mode open" in cmd
     assert "--event PreToolUse" in cmd
-    assert '"/' in cmd or '"\\' in cmd
+    if os.name == "nt":
+        assert '"\\tmp\\my policy\\vetlock.yaml"' in cmd
+        assert '"\\tmp\\my pins\\pins.json"' in cmd
+    else:
+        assert "'/tmp/my policy/vetlock.yaml'" in cmd
+        assert "'/tmp/my pins/pins.json'" in cmd
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "$(id)",
+        "`id`",
+        "$HOME/vetlock.yaml",
+        "path\\trailing\\",
+        'has"double"quotes',
+        "has'single'quotes",
+        "a&b",
+        "%USERPROFILE%\\vetlock.yaml",
+    ],
+)
+def test_quote_cli_arg_posix_neutralizes_shell_metacharacters(payload: str) -> None:
+    quoted = _quote_cli_arg_posix(payload)
+    # shlex.quote wraps payloads with metacharacters in single quotes (escaping embedded ')
+    assert quoted.startswith("'")
+    assert quoted.endswith("'")
+
+
+@pytest.mark.parametrize("bad_ctrl", ["foo\nbar", "foo\rbar", "foo\x00bar"])
+def test_quote_cli_arg_rejects_control_characters_both_platforms(bad_ctrl: str) -> None:
+    with pytest.raises(GuardInstallError, match="control characters"):
+        _quote_cli_arg_posix(bad_ctrl)
+    with pytest.raises(GuardInstallError, match="control characters"):
+        _quote_cli_arg_windows(bad_ctrl)
+
+
+@pytest.mark.parametrize(
+    "bad_win",
+    [
+        "foo&calc",
+        "foo|whoami",
+        "foo<in",
+        "foo>out",
+        "%COMSPEC%",
+        "foo^bar",
+        "!SECRET!",
+        'foo"bar',
+        "`id`",
+    ],
+)
+def test_quote_cli_arg_windows_rejects_cmd_metacharacters(bad_win: str) -> None:
+    with pytest.raises(GuardInstallError, match="Windows shell metacharacters"):
+        _quote_cli_arg_windows(bad_win)
+
+
+def test_quote_cli_arg_windows_safely_quotes_spaces_and_trailing_backslash() -> None:
+    assert _quote_cli_arg_windows("C:\\Program Files\\vetlock.exe") == (
+        '"C:\\Program Files\\vetlock.exe"'
+    )
+    assert _quote_cli_arg_windows("C:\\my dir\\") == '"C:\\my dir\\\\"'
+
+
+def test_build_guard_command_rejects_control_chars_in_all_args() -> None:
+    with pytest.raises(GuardInstallError):
+        build_guard_command("claude_code", vetlock_command="vetlock\necho pwned")
+    with pytest.raises(GuardInstallError):
+        build_guard_command("claude_code", event="PreToolUse\r\nid")
+    with pytest.raises(GuardInstallError):
+        build_guard_command("claude_code", policy_path=Path("vetlock\n.yaml"))
+    with pytest.raises(GuardInstallError):
+        build_guard_command("claude_code", pins_path=Path("pins\x00.json"))
+
+
+def test_refuses_symlink_ancestor_directory_for_multilevel_copilot_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    decoy_dir = tmp_path / "decoy_copilot"
+    decoy_dir.mkdir()
+    copilot_root = home / ".copilot"
+
+    if _can_create_symlink(tmp_path):
+        os.symlink(decoy_dir, copilot_root, target_is_directory=True)
+    else:
+        orig_is_symlink = Path.is_symlink
+
+        def _fake_is_symlink(self: Path) -> bool:
+            if self == copilot_root:
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+
+    with pytest.raises(GuardInstallError, match="symlink directory"):
+        install_client_hooks("copilot", managed=False, home=home)
+
+    with pytest.raises(GuardInstallError, match="symlink directory"):
+        uninstall_client_hooks("copilot", managed=False, home=home)
+
+    statuses = guard_status(["copilot"], managed=False, home=home)
+    assert statuses[0].installed is False
+    assert statuses[0].error is not None
+    assert "symlink" in statuses[0].error.lower()
+    assert not (decoy_dir / "hooks").exists()
+
+
+def test_read_text_with_bom_enforces_fstat_regular_and_size_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = tmp_path / "settings.json"
+    sample.write_text('{"ok": true}\n', encoding="utf-8")
+
+    # Non-regular file detected via os.fstat
+    class _FifoStat:
+        st_mode = stat.S_IFIFO | 0o600
+        st_size = 12
+
+    monkeypatch.setattr(os, "fstat", lambda _fd: _FifoStat())
+    with pytest.raises(GuardInstallError, match="non-regular"):
+        _read_text_with_bom(sample)
+
+    # Oversized file detected via os.fstat
+    class _HugeStat:
+        st_mode = stat.S_IFREG | 0o600
+        st_size = 100 * 1024 * 1024
+
+    monkeypatch.setattr(os, "fstat", lambda _fd: _HugeStat())
+    with pytest.raises(GuardInstallError, match="maximum supported size"):
+        _read_text_with_bom(sample)
 
 
 def test_unknown_client_raises_value_error(tmp_path: Path) -> None:

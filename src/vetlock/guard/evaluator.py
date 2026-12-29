@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import queue
+import stat
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -12,11 +14,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Literal
 
+import yaml
+from pydantic import ValidationError
+
+from vetlock.agents.base import MAX_CONFIG_FILE_BYTES
 from vetlock.checks.heuristics import check_server_inspection_heuristics
 from vetlock.models import Finding, ServerConfig, ServerInspection, Severity
-from vetlock.pins import PinStore
+from vetlock.pins import _parse_store_data, project_pin_key
 from vetlock.policy.evaluator import evaluate_policy
-from vetlock.policy.schema import PolicyLoadError, load_policy
+from vetlock.policy.schema import PolicyLoadError, VetLockPolicy
 from vetlock.redaction import (
     enforce_owner_only_permissions,
     redact_json_value,
@@ -290,7 +296,12 @@ def _extract_arguments(data: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def parse_hook_event(raw_json: str, *, client: str = "generic") -> GuardEvent:
+def parse_hook_event(
+    raw_json: str,
+    *,
+    client: str = "generic",
+    default_event: str | None = None,
+) -> GuardEvent:
     """Parse a raw IDE hook JSON payload into a normalized GuardEvent."""
     if not raw_json or not raw_json.strip():
         raise HookInputError("Hook payload is empty")
@@ -304,12 +315,17 @@ def parse_hook_event(raw_json: str, *, client: str = "generic") -> GuardEvent:
         raise HookInputError("Hook payload must be a JSON object")
 
     raw_keys = tuple(sorted(str(k) for k in parsed))
+    fallback_event = (
+        default_event.strip()
+        if default_event is not None and default_event.strip()
+        else "unknown"
+    )
     event_type = (
         _first_str(
             parsed,
             ("hook_event_name", "hookEventName", "event", "event_type", "eventName"),
         )
-        or "unknown"
+        or fallback_event
     )
 
     cwd = _first_str(
@@ -398,7 +414,7 @@ def _resolve_policy_path(event: GuardEvent, policy_path: Path | None) -> tuple[P
         return (policy_path, True)
     if event.cwd:
         candidate = Path(event.cwd) / "vetlock.yaml"
-        if candidate.is_file():
+        if candidate.is_file() or candidate.is_symlink():
             return (candidate, False)
     return (None, False)
 
@@ -409,34 +425,111 @@ def _resolve_pins_path(event: GuardEvent, pins_path: Path | None) -> tuple[Path 
         return (pins_path, True)
     if event.cwd:
         candidate = Path(event.cwd) / ".vetlock" / "pins.json"
-        if candidate.is_file():
+        if candidate.is_file() or candidate.is_symlink():
             return (candidate, False)
     return (None, False)
 
 
+def _read_safe_config_text(path: Path, *, label: str) -> str:
+    """Read a regular non-symlink UTF-8 config file with O_NOFOLLOW and size cap."""
+    if path.is_symlink():
+        raise HookInputError(f"Refusing to read symlink {label}: {path}")
+    try:
+        st = path.lstat()
+    except FileNotFoundError as exc:
+        raise HookInputError(f"{label.capitalize()} not found: {path}") from exc
+    except OSError as exc:
+        raise HookInputError(f"Unable to inspect {label} {path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise HookInputError(f"Refusing to read symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise HookInputError(f"Refusing to read non-regular {label}: {path}")
+    if st.st_size > MAX_CONFIG_FILE_BYTES:
+        raise HookInputError(
+            f"{label.capitalize()} exceeds maximum size ({MAX_CONFIG_FILE_BYTES} bytes): {path}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_BINARY", 0))
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise HookInputError(f"Unable to open {label} {path}: {exc}") from exc
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise HookInputError(f"Refusing to read non-regular {label}: {path}")
+        if fst.st_size > MAX_CONFIG_FILE_BYTES:
+            raise HookInputError(
+                f"{label.capitalize()} exceeds maximum size ({MAX_CONFIG_FILE_BYTES} bytes): {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_CONFIG_FILE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(_READ_CHUNK_SIZE, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CONFIG_FILE_BYTES:
+            raise HookInputError(
+                f"{label.capitalize()} exceeds maximum size ({MAX_CONFIG_FILE_BYTES} bytes): {path}"
+            )
+        raw = b"".join(chunks)
+    except HookInputError:
+        raise
+    except OSError as exc:
+        raise HookInputError(f"Failed to read {label} {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HookInputError(f"{label.capitalize()} is not valid UTF-8 ({path}): {exc}") from exc
+
+
+def _load_safe_policy(policy_file: Path) -> VetLockPolicy:
+    """Load and validate a vetlock.yaml file safely (no symlinks, bounded size)."""
+    try:
+        raw_text = _read_safe_config_text(policy_file, label="policy file")
+    except HookInputError as exc:
+        raise PolicyLoadError(str(exc)) from exc
+
+    try:
+        parsed = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise PolicyLoadError(f"Failed to parse YAML in {policy_file}: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise PolicyLoadError(f"Policy file {policy_file} must contain a top-level YAML mapping")
+
+    try:
+        return VetLockPolicy.model_validate(parsed)
+    except ValidationError as exc:
+        raise PolicyLoadError(f"Invalid policy schema in {policy_file}: {exc}") from exc
+
+
 def _load_validated_server_pins(pins_file: Path) -> dict[str, dict[str, str]]:
-    """Validate pins.json via PinStore (read-only) and return server_key -> {tool: sha256}."""
-    store = PinStore(pins_file, read_only=True)
-    if store.load_failed:
-        detail = store.warnings[0] if store.warnings else f"Unable to load pin store at {pins_file}"
-        raise HookInputError(detail)
-    if not pins_file.exists():
-        return {}
-    raw: object = json.loads(pins_file.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        return {}
-    servers_raw = raw.get("servers")
-    if not isinstance(servers_raw, dict):
-        return {}
-    result: dict[str, dict[str, str]] = {}
-    for pin_key, entry in servers_raw.items():
-        if isinstance(pin_key, str) and isinstance(entry, dict):
-            tools_map = entry.get("tools")
-            if isinstance(tools_map, dict):
-                result[pin_key] = {
-                    str(k): str(v) for k, v in tools_map.items()
-                }
-    return result
+    """Read pins.json once with O_NOFOLLOW + size cap, validate schema, return server tools."""
+    text = _read_safe_config_text(pins_file, label="pins file")
+    try:
+        parsed: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HookInputError(f"Corrupt or unreadable pin store at {pins_file}: {exc.msg}") from exc
+
+    validated = _parse_store_data(parsed)
+    if validated is None:
+        raise HookInputError(f"Unsupported or invalid pin store schema at {pins_file}")
+
+    servers, _skills = validated
+    return {pin_key: dict(entry["tools"]) for pin_key, entry in servers.items()}
 
 
 def _match_pinned_server_tools(
@@ -444,21 +537,28 @@ def _match_pinned_server_tools(
     *,
     client: str,
     server_name: str,
+    cwd: str | None = None,
+    require_pin: bool = False,
 ) -> Mapping[str, str] | None:
-    """Find pinned tools for server_name, preferring exact client-scoped matches."""
-    if server_name in server_pins:
-        return server_pins[server_name]
+    """Find pinned tools for server_name, preferring exact project + client matches."""
     client_key = f"{client}:{server_name}"
+    if cwd:
+        cwd_pin_key = project_pin_key(client_key, Path(cwd))
+        if cwd_pin_key in server_pins:
+            return server_pins[cwd_pin_key]
     if client_key in server_pins:
         return server_pins[client_key]
-    client_suffix = f":{client}:{server_name}"
+    client_suffix = f":{client_key}"
     for pin_key, tools in server_pins.items():
         if pin_key.endswith(client_suffix):
             return tools
-    generic_suffix = f":{server_name}"
-    for pin_key, tools in server_pins.items():
-        if pin_key.endswith(generic_suffix):
-            return tools
+    if server_name in server_pins:
+        return server_pins[server_name]
+    if not require_pin:
+        generic_suffix = f":{server_name}"
+        for pin_key, tools in server_pins.items():
+            if pin_key.endswith(generic_suffix):
+                return tools
     return None
 
 
@@ -477,6 +577,8 @@ def _check_pins(
         server_pins,
         client=event.client,
         server_name=event.server_name,
+        cwd=event.cwd,
+        require_pin=require_pin,
     )
     target_key = redact_text(f"{event.client}:{event.server_name}")
 
@@ -593,19 +695,75 @@ def _check_lexical_heuristics(event: GuardEvent) -> list[Finding]:
     return [f for f in all_findings if f.severity >= Severity.HIGH]
 
 
+def _iter_audit_ancestors(audit_log_path: Path) -> list[Path]:
+    """Return non-system ancestor directories of audit_log_path from shallowest to deepest."""
+    parent = audit_log_path.parent
+    candidate_roots: list[Path] = []
+    for base in (Path.home(), Path(tempfile.gettempdir()), Path.cwd()):
+        candidate_roots.append(base)
+        try:
+            resolved = base.resolve()
+        except OSError:
+            continue
+        if resolved != base:
+            candidate_roots.append(resolved)
+
+    best_root: Path | None = None
+    best_depth = -1
+    for root in candidate_roots:
+        try:
+            parent.relative_to(root)
+        except ValueError:
+            continue
+        depth = len(root.parts)
+        if depth > best_depth:
+            best_depth = depth
+            best_root = root
+
+    if best_root is not None:
+        rel_parent = parent.relative_to(best_root)
+        ancestors: list[Path] = []
+        current = best_root
+        for part in rel_parent.parts:
+            current = current / part
+            ancestors.append(current)
+        return ancestors
+
+    # Fallback when outside home/temp/cwd: check all ancestors below top-level system dirs.
+    min_parts = 2 if os.name != "nt" else 1
+    chain = [p for p in reversed(audit_log_path.parents) if len(p.parts) > min_parts]
+    return chain or [parent]
+
+
+def _assert_audit_ancestors_safe(audit_log_path: Path) -> None:
+    """Refuse symlinked ancestor directories for an audit log path."""
+    for ancestor in _iter_audit_ancestors(audit_log_path):
+        if ancestor.is_symlink():
+            raise AuditLogError(f"Refusing to write audit log inside symlink directory: {ancestor}")
+        try:
+            st = ancestor.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise AuditLogError(f"Unable to inspect audit log parent {ancestor}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise AuditLogError(f"Refusing to write audit log inside symlink directory: {ancestor}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise AuditLogError(f"Audit log parent is not a directory: {ancestor}")
+
+
 def append_audit_log(audit_log_path: Path, decision: GuardDecision) -> None:
     """Append a single redacted JSONL audit entry, refusing symlinks and enforcing 0o600."""
+    _assert_audit_ancestors_safe(audit_log_path)
     if audit_log_path.is_symlink():
         raise AuditLogError(f"Refusing to write audit log to symlink: {audit_log_path}")
 
     parent = audit_log_path.parent
-    if parent.is_symlink():
-        raise AuditLogError(f"Refusing to write audit log inside symlink directory: {parent}")
-
     parent_existed = parent.exists()
     parent.mkdir(parents=True, exist_ok=True)
     if not parent_existed:
         enforce_owner_only_permissions(parent, is_dir=True)
+    _assert_audit_ancestors_safe(audit_log_path)
 
     record: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -632,20 +790,41 @@ def append_audit_log(audit_log_path: Path, decision: GuardDecision) -> None:
     encoded = line.encode("utf-8")
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nofollow: int = int(getattr(os, "O_NOFOLLOW", 0))
     flags |= nofollow
+    flags |= int(getattr(os, "O_BINARY", 0))
 
     try:
         fd = os.open(os.fspath(audit_log_path), flags, 0o600)
     except OSError as exc:
         raise AuditLogError(f"Unable to open audit log {audit_log_path}: {exc}") from exc
 
+    used_fchmod = False
     try:
-        os.write(fd, encoded)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AuditLogError(
+                f"Refusing to write audit log to non-regular file: {audit_log_path}"
+            )
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise AuditLogError(f"Short write to audit log {audit_log_path}")
+            written += n
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+            used_fchmod = True
+    except AuditLogError:
+        raise
+    except OSError as exc:
+        raise AuditLogError(f"Failed writing audit log {audit_log_path}: {exc}") from exc
     finally:
         os.close(fd)
 
-    enforce_owner_only_permissions(audit_log_path)
+    if not used_fchmod:
+        enforce_owner_only_permissions(audit_log_path)
 
 
 def _finalize_with_audit(
@@ -700,7 +879,7 @@ def evaluate_guard_event(
     resolved_policy, _explicit_policy = _resolve_policy_path(event, policy_path)
     if resolved_policy is not None:
         try:
-            policy = load_policy(resolved_policy)
+            policy = _load_safe_policy(resolved_policy)
         except PolicyLoadError as exc:
             degraded = _degraded_decision(
                 fail_mode=fail_mode,
@@ -729,9 +908,11 @@ def evaluate_guard_event(
             )
 
     # 2. Pin baseline check (pins.json)
-    resolved_pins, _explicit_pins = _resolve_pins_path(event, pins_path)
+    resolved_pins, explicit_pins = _resolve_pins_path(event, pins_path)
     if resolved_pins is not None:
         try:
+            if explicit_pins and not resolved_pins.exists() and not resolved_pins.is_symlink():
+                raise HookInputError(f"Explicit pins file not found: {resolved_pins}")
             findings.extend(
                 _check_pins(event, resolved_pins, require_pin=require_pin)
             )
@@ -792,6 +973,7 @@ def evaluate_hook_stream(
     stream: IO[str] | None = None,
     *,
     client: str = "generic",
+    default_event: str | None = None,
     policy_path: Path | None = None,
     pins_path: Path | None = None,
     fail_mode: FailMode = "closed",
@@ -808,13 +990,25 @@ def evaluate_hook_stream(
             timeout_seconds=timeout_seconds,
             max_bytes=max_bytes,
         )
-        event = parse_hook_event(raw_payload, client=client)
+        event = parse_hook_event(raw_payload, client=client, default_event=default_event)
     except (HookTimeoutError, HookInputError) as exc:
+        fallback_event: GuardEvent | None = None
+        if default_event is not None and default_event.strip():
+            fallback_event = GuardEvent(
+                client=_normalize_client(client),
+                event_type=default_event.strip(),
+                server_name=None,
+                tool_name=None,
+                arguments={},
+                cwd=None,
+                session_id=None,
+                raw_keys=(),
+            )
         degraded = _degraded_decision(
             fail_mode=fail_mode,
             reason=str(exc),
             elapsed_ms=(time.perf_counter() - start) * 1000.0,
-            event=None,
+            event=fallback_event,
         )
         return _finalize_with_audit(degraded, audit_log_path=audit_log_path, start=start)
 

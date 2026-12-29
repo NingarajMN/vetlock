@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -65,6 +67,10 @@ SUPPORTED_CLIENTS: tuple[ClientName, ...] = (
 )
 
 _UTF8_BOM_BYTES: bytes = b"\xef\xbb\xbf"
+_CONTROL_CHARS: frozenset[str] = frozenset({"\x00", "\r", "\n"})
+_WINDOWS_SHELL_META_CHARS: frozenset[str] = frozenset(
+    {"&", "|", "<", ">", "%", "^", "!", '"', "`"}
+)
 
 _CLIENT_EVENTS: dict[ClientName, tuple[str, ...]] = {
     "claude_code": ("PreToolUse", "SessionStart"),
@@ -148,11 +154,34 @@ def _resolve_clients(clients: Sequence[str] | None) -> tuple[ClientName, ...]:
     return tuple(resolved)
 
 
+def _reject_control_chars(value: str) -> None:
+    if any(ch in _CONTROL_CHARS for ch in value):
+        raise GuardInstallError(
+            "Refusing to embed CLI argument containing control characters (NUL/CR/LF)"
+        )
+
+
+def _quote_cli_arg_posix(value: str) -> str:
+    _reject_control_chars(value)
+    return shlex.quote(value)
+
+
+def _quote_cli_arg_windows(value: str) -> str:
+    _reject_control_chars(value)
+    bad_chars = sorted({ch for ch in value if ch in _WINDOWS_SHELL_META_CHARS})
+    if bad_chars:
+        joined = "".join(bad_chars)
+        raise GuardInstallError(
+            "Refusing to embed CLI argument containing unsafe Windows shell metacharacters: "
+            f"{joined}"
+        )
+    return subprocess.list2cmdline([value])
+
+
 def _quote_cli_arg(value: str) -> str:
-    if value and all(ch.isalnum() or ch in ("_", "-", ".", "/", "\\", ":", "=") for ch in value):
-        return value
-    escaped = value.replace('"', '\\"')
-    return f'"{escaped}"'
+    if os.name == "nt":
+        return _quote_cli_arg_windows(value)
+    return _quote_cli_arg_posix(value)
 
 
 def build_guard_command(
@@ -264,22 +293,61 @@ def tighten_copilot_policy_permissions(path: Path) -> int | None:
     return new_mode
 
 
-def _assert_not_symlink_target(path: Path) -> os.stat_result | None:
-    """Refuse symlink targets (and symlink parent dirs); return lstat if target exists."""
-    # Check existing parent directory chain up to the first existing parent for symlinks
-    parent = path.parent
-    try:
-        parent_st = parent.lstat()
-    except FileNotFoundError:
-        parent_st = None
-    except OSError as exc:
-        raise GuardInstallError(f"Cannot inspect parent directory {parent}: {exc}") from exc
+def _resolve_trusted_root(
+    *,
+    managed: bool = False,
+    home: Path | None = None,
+    managed_root: Path | None = None,
+) -> Path:
+    """Return the trusted root directory beneath which ancestor symlinks are rejected."""
+    if not managed:
+        return home if home is not None else Path.home()
+    if managed_root is not None:
+        return managed_root
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support")
+    if sys.platform == "win32":
+        return Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    return Path("/etc")
 
-    if parent_st is not None:
-        if stat.S_ISLNK(parent_st.st_mode):
-            raise GuardInstallError(f"Refusing to operate inside symlink directory: {parent}")
-        if not stat.S_ISDIR(parent_st.st_mode):
-            raise GuardInstallError(f"Parent path is not a directory: {parent}")
+
+def _iter_ancestors_under_root(path: Path, trusted_root: Path | None) -> list[Path]:
+    """Return ancestor directories from shallowest to deepest beneath trusted_root."""
+    if trusted_root is not None:
+        try:
+            rel_parent = path.parent.relative_to(trusted_root)
+        except ValueError:
+            rel_parent = None
+        if rel_parent is not None:
+            ancestors: list[Path] = []
+            current = trusted_root
+            for part in rel_parent.parts:
+                current = current / part
+                ancestors.append(current)
+            return ancestors
+    return [path.parent]
+
+
+def _assert_not_symlink_target(
+    path: Path,
+    *,
+    trusted_root: Path | None = None,
+) -> os.stat_result | None:
+    """Refuse symlink targets and symlink ancestor dirs; return lstat if target exists."""
+    for ancestor in _iter_ancestors_under_root(path, trusted_root):
+        if ancestor.is_symlink():
+            raise GuardInstallError(f"Refusing to operate inside symlink directory: {ancestor}")
+        try:
+            ancestor_st = ancestor.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise GuardInstallError(f"Cannot inspect parent directory {ancestor}: {exc}") from exc
+
+        if stat.S_ISLNK(ancestor_st.st_mode):
+            raise GuardInstallError(f"Refusing to operate inside symlink directory: {ancestor}")
+        if not stat.S_ISDIR(ancestor_st.st_mode):
+            raise GuardInstallError(f"Parent path is not a directory: {ancestor}")
 
     if path.is_symlink():
         raise GuardInstallError(f"Refusing to operate on symlink target: {path}")
@@ -303,8 +371,48 @@ def _assert_not_symlink_target(path: Path) -> os.stat_result | None:
 
 
 def _read_text_with_bom(path: Path) -> tuple[str, bool]:
-    """Read a regular non-symlink UTF-8 file, returning (text_without_bom, has_bom)."""
-    raw = path.read_bytes()
+    """Read a regular non-symlink UTF-8 file using O_NOFOLLOW + fstat size cap."""
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_BINARY", 0))
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise GuardInstallError(f"Unable to open target file {path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise GuardInstallError(f"Refusing to read non-regular file target: {path}")
+        if st.st_size > MAX_CONFIG_FILE_BYTES:
+            raise GuardInstallError(
+                f"Target file exceeds maximum supported size ({MAX_CONFIG_FILE_BYTES} bytes): "
+                f"{path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_CONFIG_FILE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65_536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CONFIG_FILE_BYTES:
+            raise GuardInstallError(
+                f"Target file exceeds maximum supported size ({MAX_CONFIG_FILE_BYTES} bytes): "
+                f"{path}"
+            )
+        raw = b"".join(chunks)
+    except GuardInstallError:
+        raise
+    except OSError as exc:
+        raise GuardInstallError(f"Failed to read target file {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
     has_bom = raw.startswith(_UTF8_BOM_BYTES)
     payload = raw[len(_UTF8_BOM_BYTES) :] if has_bom else raw
     try:
@@ -320,11 +428,13 @@ def _atomic_write_text(
     *,
     has_bom: bool = False,
     mode: int | None = None,
+    trusted_root: Path | None = None,
 ) -> None:
     """Atomically write UTF-8 text (optionally with BOM) via temp file + os.replace."""
+    _assert_not_symlink_target(path, trusted_root=trusted_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Re-verify neither parent nor target became a symlink before replacing.
-    _assert_not_symlink_target(path)
+    # Re-verify neither ancestors nor target became a symlink before replacing.
+    _assert_not_symlink_target(path, trusted_root=trusted_root)
 
     encoded = text.encode("utf-8")
     if has_bom:
@@ -370,6 +480,7 @@ def _write_redacted_json_backup(
     existing_data: dict[str, Any],
     *,
     has_bom: bool,
+    trusted_root: Path | None = None,
 ) -> Path:
     backup_path = _choose_backup_path(target_path)
     redacted = redact_json_value(existing_data)
@@ -379,6 +490,7 @@ def _write_redacted_json_backup(
         serialized,
         has_bom=has_bom,
         mode=0o600 if os.name != "nt" else None,
+        trusted_root=trusted_root,
     )
     enforce_owner_only_permissions(backup_path)
     return backup_path
@@ -389,6 +501,7 @@ def _write_redacted_toml_backup(
     existing_text: str,
     *,
     has_bom: bool,
+    trusted_root: Path | None = None,
 ) -> Path:
     backup_path = _choose_backup_path(target_path)
     redacted_text = redact_text(existing_text)
@@ -397,6 +510,7 @@ def _write_redacted_toml_backup(
         redacted_text,
         has_bom=has_bom,
         mode=0o600 if os.name != "nt" else None,
+        trusted_root=trusted_root,
     )
     enforce_owner_only_permissions(backup_path)
     return backup_path
@@ -693,7 +807,12 @@ def install_client_hooks(
         home=home,
         managed_root=managed_root,
     )
-    existing_st = _assert_not_symlink_target(target_path)
+    trusted_root = _resolve_trusted_root(
+        managed=managed,
+        home=home,
+        managed_root=managed_root,
+    )
+    existing_st = _assert_not_symlink_target(target_path, trusted_root=trusted_root)
     existed = existing_st is not None
     existing_mode: int | None = (
         stat.S_IMODE(existing_st.st_mode) if existing_st is not None else None
@@ -732,12 +851,14 @@ def install_client_hooks(
                 target_path,
                 existing_text,
                 has_bom=has_bom,
+                trusted_root=trusted_root,
             )
         _atomic_write_text(
             target_path,
             edit_res.content,
             has_bom=has_bom,
             mode=existing_mode,
+            trusted_root=trusted_root,
         )
         return HookInstallResult(
             client=client_name,
@@ -779,6 +900,7 @@ def install_client_hooks(
             target_path,
             existing_data,
             has_bom=has_bom,
+            trusted_root=trusted_root,
         )
 
     serialized = json.dumps(new_data, indent=2, ensure_ascii=False) + "\n"
@@ -792,6 +914,7 @@ def install_client_hooks(
         serialized,
         has_bom=has_bom,
         mode=write_mode,
+        trusted_root=trusted_root,
     )
     if client_name == "copilot":
         tighten_copilot_policy_permissions(target_path)
@@ -824,7 +947,12 @@ def uninstall_client_hooks(
         home=home,
         managed_root=managed_root,
     )
-    existing_st = _assert_not_symlink_target(target_path)
+    trusted_root = _resolve_trusted_root(
+        managed=managed,
+        home=home,
+        managed_root=managed_root,
+    )
+    existing_st = _assert_not_symlink_target(target_path, trusted_root=trusted_root)
     if existing_st is None:
         return HookInstallResult(
             client=client_name,
@@ -853,6 +981,7 @@ def uninstall_client_hooks(
                 target_path,
                 existing_text,
                 has_bom=has_bom,
+                trusted_root=trusted_root,
             )
         if edit_res.is_empty:
             target_path.unlink(missing_ok=True)
@@ -862,6 +991,7 @@ def uninstall_client_hooks(
                 edit_res.content,
                 has_bom=has_bom,
                 mode=existing_mode,
+                trusted_root=trusted_root,
             )
         return HookInstallResult(
             client=client_name,
@@ -889,6 +1019,7 @@ def uninstall_client_hooks(
             target_path,
             existing_data,
             has_bom=has_bom,
+            trusted_root=trusted_root,
         )
 
     if should_delete:
@@ -905,6 +1036,7 @@ def uninstall_client_hooks(
             serialized,
             has_bom=has_bom,
             mode=write_mode,
+            trusted_root=trusted_root,
         )
         if client_name == "copilot":
             tighten_copilot_policy_permissions(target_path)
@@ -1032,8 +1164,13 @@ def guard_status(
             home=home,
             managed_root=managed_root,
         )
+        trusted_root = _resolve_trusted_root(
+            managed=managed,
+            home=home,
+            managed_root=managed_root,
+        )
         try:
-            existing_st = _assert_not_symlink_target(target_path)
+            existing_st = _assert_not_symlink_target(target_path, trusted_root=trusted_root)
             if existing_st is None:
                 statuses.append(
                     GuardClientStatus(

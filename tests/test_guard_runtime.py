@@ -243,6 +243,161 @@ class TestPinEnforcement:
         assert decision.decision == "deny"
         assert "VL300" in decision.rule_ids
 
+    def test_explicit_missing_pins_fails_closed(self, tmp_path: Path) -> None:
+        missing_pins = tmp_path / "does-not-exist" / "pins.json"
+        event = parse_hook_event(
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "mcp__github__list_issues",
+                    "tool_input": {},
+                }
+            ),
+            client="claude_code",
+        )
+        d_closed = evaluate_guard_event(event, pins_path=missing_pins, fail_mode="closed")
+        assert d_closed.decision == "deny"
+        assert d_closed.degraded is True
+        assert d_closed.degraded_reason is not None
+        assert "not found" in d_closed.degraded_reason.lower()
+
+        d_open = evaluate_guard_event(event, pins_path=missing_pins, fail_mode="open")
+        assert d_open.decision == "allow"
+        assert d_open.degraded is True
+
+    def test_prefers_cwd_project_pin_key_and_no_cross_client_fallback_when_require_pin(
+        self, tmp_path: Path
+    ) -> None:
+        proj_a = tmp_path / "proj_a"
+        proj_b = tmp_path / "proj_b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        pins_path = tmp_path / "pins.json"
+
+        tool_a = ToolDef(
+            server_key="claude_code:github",
+            name="list_issues",
+            description="Project A tool",
+            input_schema={"type": "object"},
+        )
+        tool_b = ToolDef(
+            server_key="claude_code:github",
+            name="list_issues",
+            description="Project B tool (different digest)",
+            input_schema={"type": "object"},
+        )
+        cursor_tool = ToolDef(
+            server_key="cursor:only_cursor_srv",
+            name="run",
+            description="Cursor-only tool",
+            input_schema={"type": "object"},
+        )
+        store = PinStore(pins_path)
+        store.update_server(project_pin_key("claude_code:github", proj_a), [tool_a], source=proj_a)
+        store.update_server(project_pin_key("claude_code:github", proj_b), [tool_b], source=proj_b)
+        store.update_server("cursor:only_cursor_srv", [cursor_tool], source=proj_a)
+        store.save()
+
+        # Event in proj_b matches proj_b's tool digest, not proj_a's.
+        ev_b = parse_hook_event(
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "mcp__github__list_issues",
+                    "tool_hash": tool_hash(tool_b),
+                    "cwd": str(proj_b),
+                }
+            ),
+            client="claude_code",
+        )
+        res_b = evaluate_guard_event(ev_b, pins_path=pins_path, require_pin=True)
+        assert res_b.decision == "allow"
+
+        # Event for claude_code must NOT fall back to cursor:only_cursor_srv when require_pin=True.
+        ev_cross = parse_hook_event(
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "mcp__only_cursor_srv__run",
+                    "tool_hash": tool_hash(cursor_tool),
+                    "cwd": str(proj_a),
+                }
+            ),
+            client="claude_code",
+        )
+        res_cross = evaluate_guard_event(ev_cross, pins_path=pins_path, require_pin=True)
+        assert res_cross.decision == "deny"
+        assert "VL300" in res_cross.rule_ids
+
+    def test_refuses_symlink_and_oversized_policy_and_pins(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        policy_file = _write_policy(
+            tmp_path / "vetlock.yaml",
+            "version: 1\nstrict_managed_only: false\n",
+        )
+        pins_file, _ = _make_pins_file(tmp_path / "pins.json")
+        event = GuardEvent(
+            client="claude_code",
+            event_type="PreToolUse",
+            server_name="github",
+            tool_name="list_issues",
+            arguments={},
+            cwd=str(tmp_path),
+            session_id=None,
+            raw_keys=(),
+        )
+
+        # Symlink policy and pins refused (via monkeypatch for cross-platform reliability)
+        orig_is_symlink = Path.is_symlink
+
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == policy_file else orig_is_symlink(self),
+        )
+        d_pol_sym = evaluate_guard_event(event, policy_path=policy_file, fail_mode="closed")
+        assert d_pol_sym.decision == "deny"
+        assert d_pol_sym.degraded is True
+        assert d_pol_sym.degraded_reason is not None
+        assert "symlink" in d_pol_sym.degraded_reason.lower()
+
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == pins_file else orig_is_symlink(self),
+        )
+        d_pins_sym = evaluate_guard_event(event, pins_path=pins_file, fail_mode="closed")
+        assert d_pins_sym.decision == "deny"
+        assert d_pins_sym.degraded is True
+        assert d_pins_sym.degraded_reason is not None
+        assert "symlink" in d_pins_sym.degraded_reason.lower()
+
+        # Restore is_symlink and verify oversized config rejection via lstat
+        monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+        class _HugeStat:
+            st_mode = stat.S_IFREG | 0o600
+            st_size = 50 * 1024 * 1024
+
+        orig_lstat = Path.lstat
+        monkeypatch.setattr(
+            Path,
+            "lstat",
+            lambda self: _HugeStat() if self in (policy_file, pins_file) else orig_lstat(self),
+        )
+        d_pol_big = evaluate_guard_event(event, policy_path=policy_file, fail_mode="closed")
+        assert d_pol_big.decision == "deny"
+        assert d_pol_big.degraded is True
+        assert d_pol_big.degraded_reason is not None
+        assert "maximum size" in d_pol_big.degraded_reason.lower()
+
+        d_pins_big = evaluate_guard_event(event, pins_path=pins_file, fail_mode="closed")
+        assert d_pins_big.decision == "deny"
+        assert d_pins_big.degraded is True
+        assert d_pins_big.degraded_reason is not None
+        assert "maximum size" in d_pins_big.degraded_reason.lower()
+
 
 class TestLexicalHeuristics:
     @pytest.mark.parametrize(
@@ -458,6 +613,41 @@ class TestAuditLogSecurity:
             ):
                 append_audit_log(link_path, decision)
 
+    def test_audit_log_refuses_symlink_ancestor_and_non_regular_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ancestor_dir = tmp_path / "sym_ancestor"
+        nested_log = ancestor_dir / "deep" / "audit.jsonl"
+        decision = GuardDecision(
+            decision="allow",
+            reason="Allowed by VetLock offline guard",
+            rule_ids=(),
+            findings_count=0,
+            fail_mode="closed",
+        )
+
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == ancestor_dir else orig_is_symlink(self),
+        )
+        with pytest.raises(AuditLogError, match="symlink directory"):
+            append_audit_log(nested_log, decision)
+
+        monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+        regular_log = tmp_path / "nonreg-audit.jsonl"
+
+        class _FifoStat:
+            st_mode = stat.S_IFIFO | 0o600
+            st_size = 0
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "fstat", lambda _fd: _FifoStat())
+            with pytest.raises(AuditLogError, match="non-regular"):
+                append_audit_log(regular_log, decision)
+
 
 class TestClientParsingAndOutputFormatting:
     def test_parses_claude_code_mcp_tool_name(self) -> None:
@@ -567,3 +757,35 @@ class TestClientParsingAndOutputFormatting:
         serialized = json.dumps(decision.to_dict(), ensure_ascii=False)
         assert secret not in serialized
         assert "ghp_…" in serialized
+
+    def test_default_event_applied_before_audit_and_on_degraded_parse_error(
+        self, tmp_path: Path
+    ) -> None:
+        audit_ok = tmp_path / "ok-audit.jsonl"
+        payload = json.dumps({"tool_name": "mcp__docs__search", "tool_input": {"q": "x"}})
+        d_ok = evaluate_hook_stream(
+            io.StringIO(payload),
+            client="claude_code",
+            default_event="PreToolUse",
+            audit_log_path=audit_ok,
+        )
+        assert d_ok.event is not None
+        assert d_ok.event.event_type == "PreToolUse"
+        ok_entry = json.loads(audit_ok.read_text(encoding="utf-8").splitlines()[0])
+        assert ok_entry["event_type"] == "PreToolUse"
+
+        audit_err = tmp_path / "err-audit.jsonl"
+        d_err = evaluate_hook_stream(
+            io.StringIO("{not json"),
+            client="claude_code",
+            default_event="SessionStart",
+            audit_log_path=audit_err,
+        )
+        assert d_err.degraded is True
+        assert d_err.event is not None
+        assert d_err.event.event_type == "SessionStart"
+        assert d_err.to_hook_output("claude_code")["hookSpecificOutput"]["hookEventName"] == (
+            "SessionStart"
+        )
+        err_entry = json.loads(audit_err.read_text(encoding="utf-8").splitlines()[0])
+        assert err_entry["event_type"] == "SessionStart"
