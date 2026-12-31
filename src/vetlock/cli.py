@@ -43,9 +43,11 @@ from vetlock.guard import (
 )
 from vetlock.inventory import (
     FleetInventoryReport,
+    ManagedMdmSettings,
     MdmPermFinding,
     build_inventory_bundle,
     collect_fleet_inventory,
+    load_managed_mdm_settings,
     render_intune_oma_uri,
     render_macos_mobileconfig,
     render_windows_gpo_reg,
@@ -2452,12 +2454,31 @@ def guard_status_cmd(
         home=home,
         managed_root=managed_root,
     )
+    mdm_settings: ManagedMdmSettings = load_managed_mdm_settings()
 
     if json_output:
-        payload = redact_json_value({"statuses": [st.to_dict() for st in statuses]})
+        payload = redact_json_value(
+            {
+                "statuses": [st.to_dict() for st in statuses],
+                "mdm_settings": mdm_settings.to_dict(),
+            }
+        )
         _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        _render_guard_status_text(statuses, console=Console())
+        console = Console()
+        _render_guard_status_text(statuses, console=console)
+        if mdm_settings.is_configured or mdm_settings.warnings:
+            mdm_summary = (
+                f"MDM settings ({mdm_settings.source or 'none'}): "
+                f"policy_path={mdm_settings.policy_path or '-'}, "
+                f"fail_mode={mdm_settings.fail_mode or '-'}"
+            )
+            console.print(Text(_console_safe(redact_text(mdm_summary))), soft_wrap=True)
+            for warn in mdm_settings.warnings:
+                console.print(
+                    Text(_console_safe(redact_text(f"MDM warning: {warn}")), style="yellow"),
+                    soft_wrap=True,
+                )
 
     if any(st.error is not None for st in statuses):
         raise typer.Exit(code=1)
@@ -2481,20 +2502,29 @@ def guard_eval(
     ] = None,
     policy: Annotated[
         Path | None,
-        typer.Option("--policy", help="Path to vetlock.yaml policy file."),
+        typer.Option(
+            "--policy",
+            help=(
+                "Path to vetlock.yaml policy file (overrides managed MDM PolicyPath and "
+                "<cwd>/vetlock.yaml)."
+            ),
+        ),
     ] = None,
     pins: Annotated[
         Path | None,
         typer.Option("--pins", help="Path to pins.json baseline file."),
     ] = None,
     fail_mode: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--fail-mode",
             metavar="{closed,open}",
-            help="Behavior when input/policy/pins cannot be evaluated ('closed' or 'open').",
+            help=(
+                "Behavior when input/policy/pins cannot be evaluated ('closed' or 'open'; "
+                "overrides managed MDM FailMode, defaults to 'closed')."
+            ),
         ),
-    ] = "closed",
+    ] = None,
     require_pin: Annotated[
         bool,
         typer.Option(
@@ -2527,7 +2557,14 @@ def guard_eval(
     ] = 0,
 ) -> None:
     """Evaluate a hook JSON event from stdin offline and emit a client-formatted JSON decision."""
-    resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+    mdm_settings = load_managed_mdm_settings()
+    if fail_mode is not None:
+        resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+    elif mdm_settings.fail_mode is not None:
+        resolved_fail_mode = mdm_settings.fail_mode
+    else:
+        resolved_fail_mode = "closed"
+    resolved_policy = policy if policy is not None else mdm_settings.policy_path
     if not math.isfinite(timeout) or timeout <= 0:
         typer.echo(
             "Error: --timeout must be a positive finite number of seconds.",
@@ -2545,7 +2582,7 @@ def guard_eval(
         sys.stdin,
         client=client,
         default_event=event,
-        policy_path=policy,
+        policy_path=resolved_policy,
         pins_path=pins,
         fail_mode=resolved_fail_mode,
         audit_log_path=audit_log,
