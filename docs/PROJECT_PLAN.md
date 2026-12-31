@@ -1,3 +1,5 @@
+> **Historical Archive Notice:** This document is a preserved planning snapshot from 25 Dec 2026 authored under the original pre-rename working title (`AgentShield`). The project was renamed to **VetLock** prior to `v0.1.0`. For current architecture, implementation status, and active roadmap, see [README.md](../README.md), [docs/PROJECT_STATUS.md](PROJECT_STATUS.md), and [docs/assessment/IMPLEMENTATION_ROADMAP.md](assessment/IMPLEMENTATION_ROADMAP.md).
+
 # AgentShield — Master Project Plan (Build, Research & Go-to-Market)
 
 *Date: 25 Dec 2026 | Target: Lean B2B SaaS / Open-Core path to \$1M+ ARR*

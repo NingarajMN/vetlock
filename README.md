@@ -2,7 +2,7 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`/`bin/`/`hooks/`/`lib/`/`tools/`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `1.0.0` — see [docs/threat-model.md](docs/threat-model.md) for the full threat model and OWASP mappings, [docs/security-migration-v07.md](docs/security-migration-v07.md) for the v0.6 → v0.7 security migration guide, and [docs/enterprise-deployment.md](docs/enterprise-deployment.md) for MDM/admin policy rollout across Claude Code, GitHub Copilot, and Cursor.
+> **Version:** `1.0.1` — see [CHANGELOG.md](CHANGELOG.md), [docs/threat-model.md](docs/threat-model.md), [docs/enterprise-deployment.md](docs/enterprise-deployment.md), [docs/supported-platforms.md](docs/supported-platforms.md), [docs/ide-compatibility-matrix.md](docs/ide-compatibility-matrix.md), [docs/gvisor-validation-runbook.md](docs/gvisor-validation-runbook.md), [docs/release-process.md](docs/release-process.md), and [docs/security-migration-v07.md](docs/security-migration-v07.md).
 
 ## Offline-by-Default & Security Hardening Guarantees
 
@@ -16,7 +16,7 @@ By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check`
 When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP servers:
 
 - **HTTPS-only `public` policy & read-only inspection:** `vetlock observatory poll` enforces HTTPS-only `public` network validation (blocking plaintext `http://`, `localhost`, and private/link-local/IMDS destinations) and only performs MCP `initialize` + `tools/list` — it **never** invokes `tools/call` or mutates remote state.
-- **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)`.
+- **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/1.0.1 (+https://vetlock.dev/observatory-optout)` (automatically derived from `vetlock.__version__`).
 - **Opt-out enforcement:** Operators can exclude exact URLs, domains, or `*.domain` wildcards via `--opt-out-file`.
 
 When explicitly running `vetlock sandbox`:
@@ -26,8 +26,12 @@ When explicitly running `vetlock sandbox`:
 - **No raw secret emission & `--env-file` delivery:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values. `--runtime gvisor` executes inside a hardened air-gapped rootless Docker + gVisor (`runsc`) container (`--runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=128 --memory=512m --cpus=1`), delivering honeytokens exclusively via an atomic `0o600` `--env-file` (never `-e KEY=VALUE` in argv) with a `:ro` honeypot mount (`/honeypot:ro`) and `:rw` audit mount (`/vetlock-audit:rw`). `VL502` is measured whenever the container executes (stdout/stderr captured), whereas `VL501`/`VL504` (`strace.log`), `VL503` (`sinkhole.log`), and `VL505` (`mcp_probe.json`) depend on an instrumented image/entrypoint emitting `/vetlock-audit/{strace.log,sinkhole.log,mcp_probe.json}` (unemitted artifacts are honestly reported in `unmeasured_rules` and `limitations`). When Docker or `runsc` is unavailable, it fails closed with `verdict: "error"` (`runtime_unavailable`) and exits non-zero (never reports `clean`).
 - **Isolation boundary:** `--runtime local` provides `process_only` environment, honeypot, and stateful-probe isolation (`VL502`, `VL505` measured; `VL501`, `VL503`, `VL504` unmeasured) without kernel, network, or filesystem sandboxing; `--runtime gvisor` provides `gvisor_container` isolation on Linux hosts with rootless Docker + `runsc`.
 
-## Scope (v1.0)
+## Scope (v1.0.1)
 
+- **v1.0.1 Production Stabilization (`atomic_io.py`, `__main__.py`, `inventory/mdm.py`, CI/release hardening)**:
+  - **Cross-platform Windows long-path atomic I/O (`src/vetlock/atomic_io.py`)**: consolidates atomic file writes across hooks, Observatory export, Trust Registry cache, PinStore, inventory bundles, and CLI outputs onto compact sibling temp names (`.vl_<12hex>.tmp`) and Win32 extended-length paths (`\\?\...`), resolving `MAX_PATH` failures at `247`–`300+` characters without altering Windows Registry settings.
+  - **MDM configuration ingestion (`load_managed_mdm_settings`)**: read-only ingestion of `PolicyPath` and `FailMode` from macOS Managed Preferences (`/Library/Managed Preferences/dev.vetlock.managed.plist`) and Windows Registry (`HKLM\SOFTWARE\Policies\VetLock`) into `vetlock guard eval` and `vetlock guard status` (explicit CLI flags override MDM defaults; see [docs/enterprise-deployment.md](docs/enterprise-deployment.md)).
+  - **WDAC-friendly module invocation (`python -m vetlock`)**: adds `src/vetlock/__main__.py` for locked-down enterprise Windows endpoints where `.exe` script shims are blocked by Application Control.
 - **v1.0.0 Phase F: Enterprise Fleet Inventory, MDM Templates & Real Rootless gVisor Sandbox (`inventory/`, `sandbox/gvisor_exec.py`, `sandbox/sinkhole.py`)**:
   - **Enterprise Fleet Inventory (`vetlock inventory collect`)**: offline, privacy-preserving AI client discovery across the current user or all local user profiles (`--all-users`) with strict cross-user environment variable isolation (`is_own_home` strips `ISOLATED_ENV_VARS` when inspecting other profiles). Exports zero source code, prompt text, or secret values (recording only redacted metadata, `env_keys`/`header_keys`, and bounded `O_NOFOLLOW` SHA-256 digests), supports optional OS code-signature verification (`--verify-signatures` via macOS `codesign` or Windows Authenticode; Linux ELF reports SHA-256 + `unverified`), produces `$schema`-versioned canonical JSON bundles (`--out bundle.json`) written atomically with `0o600` permissions and symlink refusal, and supports tamper-evident HMAC-SHA256 signing via an environment variable (`--sign-env VETLOCK_HMAC_KEY`, never a raw CLI key flag).
   - **MDM Deployment Templates & Permission Hardening (`vetlock inventory mdm-template`, `vetlock policy check --verify-mdm-perms`)**: renders clean-room starting MDM profiles for Apple macOS (`.mobileconfig` XML plist), Microsoft Intune (OMA-URI JSON), and Windows GPO (`.reg`) via `vetlock inventory mdm-template --format macos|intune|gpo`. `vetlock policy check --verify-mdm-perms` inspects managed policy/hook files and ancestor directories via `lstat()` to flag symlinks, non-regular files, missing targets, and group/world-writable POSIX modes (`0o022`).
@@ -63,7 +67,7 @@ When explicitly running `vetlock sandbox`:
 - **Honeytoken Behavioral Sandbox (`vetlock sandbox`)**:
   - Static environment variable extraction & synthetic honeytoken generation (`vetlock sandbox extract-env`) across Python AST (`os.environ`, `os.getenv`), JS/TS (`process.env`), `.env.example`/`.env.sample`, `smithery.yaml`, and `README.md`
   - Isolated local behavioral MCP sandbox (`vetlock sandbox run --runtime local`) planting a temporary honeypot home directory and running single-session stateful MCP probes (`initialize` -> `tools/list` -> safe `tools/call` -> `tools/list`) to detect canary reads (`VL501`), honeytoken exfiltration (`VL502`), disallowed network beacons (`VL503`), suspicious process execution (`VL504`), and mid-session stateful rug pulls (`VL505`)
-  - Hardened gVisor container command generator (`vetlock sandbox run --runtime gvisor`) emitting air-gapped `docker run --runtime=runsc --network=none` invocations for full container-level isolation
+  - Rootless Docker + gVisor container execution (`vetlock sandbox run --runtime gvisor`) invoking `docker run --runtime=runsc --network=none --read-only --cap-drop=ALL` with `0o600` `--env-file` secret delivery and fail-closed `runtime_unavailable` reporting when Docker/`runsc` is absent (live Linux validation runbook: [docs/gvisor-validation-runbook.md](docs/gvisor-validation-runbook.md))
 
 - **Longitudinal MCP Drift Observatory (`vetlock observatory`)**:
   - Multi-source catalog ingestion & deduplication (`vetlock observatory import`) normalizing Official MCP Registry, Smithery, Glama, npm, PyPI, and skill repo entries into an append-only SQLite WAL store (`~/.vetlock/observatory.db`)
@@ -94,28 +98,36 @@ When explicitly running `vetlock sandbox`:
 
 Requires Python `>=3.12`.
 
+### Install from Local Checkout or Built Wheel (Verified Today)
+
 ```bash
-# Core offline static scanner + hash pinning
-pipx install vetlock
+# Core offline CLI + scanner + policy compiler + guard + inventory
+python -m venv .venv
+python -m pip install .
 
-# With live MCP inspection (--connect)
-pipx install "vetlock[live]"
+# With live MCP inspection (--connect, observatory poll, --runtime local sandbox)
+python -m pip install ".[live]"
 
-# With live MCP inspection and optional local ML classifier (--connect, --ml)
-pipx install "vetlock[live,ml]"
+# Editable development install (lint, typing, tests, coverage, packaging)
+python -m pip install -e ".[dev,live]"
+
+# Or install from a locally built wheel (see docs/release-process.md)
+python -m pip install dist/vetlock-1.0.1-py3-none-any.whl
 ```
+
+On Windows hosts with Application Control (WDAC) blocking `.venv\Scripts\vetlock.exe`, invoke VetLock via:
+
+```bash
+python -m vetlock --version
+```
+
+> **PyPI Status:** VetLock is prepared for PyPI Trusted Publishing (see [docs/release-process.md](docs/release-process.md)), but has **not** yet been published to PyPI. Once published, `pipx install vetlock` and `pipx install "vetlock[live]"` will be supported.
 
 Optional extras:
 
-- `[live]` (`mcp>=1.10`) — enables `vetlock scan --connect` and `vetlock pin --connect` for stdio and Streamable HTTP MCP `tools/list` inspection.
+- `[live]` (`mcp>=1.10`) — enables `vetlock scan --connect`, `vetlock pin --connect`, `vetlock observatory poll`, and `vetlock sandbox run --runtime local`.
 - `[ml]` (`transformers>=4.44`, `torch`) — enables `--ml` local inference with `meta-llama/Llama-Prompt-Guard-2-22M` (first run downloads model weights from Hugging Face if not cached locally; if unavailable, VetLock warns on stderr and continues with deterministic heuristics).
-
-Or install from a local checkout for development:
-
-```bash
-python -m venv .venv
-python -m pip install -e ".[dev,live]"
-```
+- `[dev]` (`build`, `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `mypy`, `types-PyYAML`) — development, testing, coverage, and wheel/sdist build tools.
 
 ## Quick Start
 
