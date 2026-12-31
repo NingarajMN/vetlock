@@ -140,11 +140,20 @@ class GuardClientStatus:
         }
 
 
+_CLIENT_NAME_MAP: dict[str, ClientName] = {
+    "claude_code": "claude_code",
+    "cursor": "cursor",
+    "codex": "codex",
+    "copilot": "copilot",
+}
+
+
 def _validate_client(client: str) -> ClientName:
-    if client not in SUPPORTED_CLIENTS:
+    resolved = _CLIENT_NAME_MAP.get(client)
+    if resolved is None:
         supported = ", ".join(SUPPORTED_CLIENTS)
         raise ValueError(f"Unsupported guard client {client!r}; expected one of: {supported}")
-    return client  # type: ignore[return-value]
+    return resolved
 
 
 def _resolve_clients(clients: Sequence[str] | None) -> tuple[ClientName, ...]:
