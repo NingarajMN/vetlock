@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
+from vetlock.atomic_io import (
+    atomic_write_text,
+    os_exists,
+    os_read_bytes,
+    os_replace,
+)
 from vetlock.models import Finding, Severity, SkillArtifact, ToolDef
-from vetlock.redaction import enforce_owner_only_permissions, redact_text
+from vetlock.redaction import redact_text
 
 __all__ = [
     "PinStore",
@@ -210,7 +214,7 @@ class PinStore:
         self._skills: dict[str, _SkillEntry] = {}
 
         try:
-            exists = self.path.exists()
+            exists = os_exists(self.path)
         except OSError as exc:
             self.load_failed = True
             self.warnings.append(
@@ -222,7 +226,7 @@ class PinStore:
             return
 
         try:
-            text = self.path.read_text(encoding="utf-8")
+            text = os_read_bytes(self.path, check_regular=False).decode("utf-8")
             parsed: object = json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._handle_corrupt_store("Corrupt or unreadable pin store")
@@ -270,10 +274,10 @@ class PinStore:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         candidate = self.path.with_name(f"{self.path.name}.corrupt-{ts}")
         counter = 1
-        while candidate.exists():
+        while os_exists(candidate):
             candidate = self.path.with_name(f"{self.path.name}.corrupt-{ts}-{counter}")
             counter += 1
-        os.replace(self.path, candidate)
+        os_replace(self.path, candidate)
         return candidate
 
     def is_server_pinned(self, pin_key: str) -> bool:
@@ -453,35 +457,16 @@ class PinStore:
         }
 
     def save(self) -> None:
-        """Atomically persist the pin store to disk via temp file, fsync, and os.replace."""
-        parent = self.path.parent
-        parent_existed = parent.exists()
-        parent.mkdir(parents=True, exist_ok=True)
-        if not parent_existed:
-            enforce_owner_only_permissions(parent, is_dir=True)
+        """Atomically persist the pin store to disk via compact temp file, fsync, and os.replace."""
         payload: dict[str, Any] = {
             "version": 1,
             "servers": dict(sorted(self._servers.items())),
             "skills": dict(sorted(self._skills.items())),
         }
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.path.parent,
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(serialized)
-                tmp_file.flush()
-                os.fsync(tmp_file.fileno())
-            os.replace(tmp_path, self.path)
-            enforce_owner_only_permissions(self.path)
-        except BaseException:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_text(
+            self.path,
+            serialized,
+            owner_only=True,
+            create_parent_owner_only=True,
+        )

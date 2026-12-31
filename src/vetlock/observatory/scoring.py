@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from vetlock import __version__
+from vetlock.atomic_io import atomic_write_text, os_makedirs, os_scandir_names, os_unlink
 from vetlock.checks.heuristics import check_tool_heuristics
 from vetlock.models import Finding, Severity, ToolDef
 from vetlock.observatory.models import DriftEvent, TargetRecord
@@ -341,28 +340,9 @@ def compute_trust_score(
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
-    """Atomically write JSON to disk using a sibling temp file, fsync, and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Atomically write JSON to disk using a compact sibling temp file, fsync, and os.replace."""
     serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(serialized)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(path, serialized)
 
 
 def _serialize_drift_event(event: DriftEvent) -> dict[str, Any]:
@@ -389,7 +369,7 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
         key=lambda target: target.canonical_id,
     )
     targets_dir = out_dir / "targets"
-    targets_dir.mkdir(parents=True, exist_ok=True)
+    os_makedirs(targets_dir)
 
     index_targets: list[dict[str, Any]] = []
     active_target_files: set[str] = set()
@@ -475,7 +455,7 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
         "targets": index_targets,
     }
     _write_json_atomic(index_path, index_payload)
-    for existing_file in targets_dir.glob("*.json"):
-        if existing_file.name not in active_target_files:
-            existing_file.unlink(missing_ok=True)
+    for existing_name in os_scandir_names(targets_dir):
+        if existing_name.endswith(".json") and existing_name not in active_target_files:
+            os_unlink(targets_dir / existing_name, missing_ok=True)
     return index_path

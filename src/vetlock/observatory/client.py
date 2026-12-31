@@ -7,7 +7,6 @@ import math
 import os
 import re
 import stat
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +14,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
+from vetlock.atomic_io import (
+    atomic_write_bytes,
+    os_is_symlink,
+    os_open_read,
+    os_stat,
+    to_os_path,
+)
 from vetlock.models import Finding, ServerConfig, Severity
 from vetlock.net_security import validate_timeout
 from vetlock.observatory.harvesters import (
@@ -27,7 +33,6 @@ from vetlock.observatory.poller import RESEARCH_USER_AGENT
 from vetlock.observatory.registry import canonical_target_id
 from vetlock.observatory.scoring import Grade
 from vetlock.redaction import (
-    enforce_owner_only_permissions,
     redact_json_value,
     redact_text,
     sanitize_url_for_display,
@@ -361,30 +366,12 @@ def infer_candidate_ids(cfg: ServerConfig) -> tuple[str, ...]:
 
 
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
-    parent = path.parent
-    parent_existed = parent.exists()
-    parent.mkdir(parents=True, exist_ok=True)
-    if not parent_existed:
-        enforce_owner_only_permissions(parent, is_dir=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            tmp_file.write(payload)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, path)
-        enforce_owner_only_permissions(path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(
+        path,
+        payload,
+        owner_only=True,
+        create_parent_owner_only=True,
+    )
 
 
 def _parse_entry(item: object) -> RegistryEntry | None:
@@ -482,8 +469,13 @@ class TrustRegistryClient:
     @classmethod
     def from_path(cls, index_path: Path) -> TrustRegistryClient:
         """Load a registry index from a JSON file or a directory containing index.json."""
-        target_path = index_path / "index.json" if index_path.is_dir() else index_path
-        st = target_path.stat()
+        try:
+            index_stat = os_stat(index_path)
+            is_dir = stat.S_ISDIR(index_stat.st_mode)
+        except OSError:
+            is_dir = False
+        target_path = index_path / "index.json" if is_dir else index_path
+        st = os_stat(target_path)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(
                 redact_text(f"Registry index path is not a regular file: {target_path}")
@@ -495,7 +487,7 @@ class TrustRegistryClient:
                 )
             )
 
-        with target_path.open("rb") as handle:
+        with open(to_os_path(target_path), "rb") as handle:
             fd_stat = os.fstat(handle.fileno())
             if not stat.S_ISREG(fd_stat.st_mode):
                 raise ValueError(
@@ -529,13 +521,19 @@ class TrustRegistryClient:
         cache_ttl_s: float,
     ) -> TrustRegistryClient | None:
         try:
-            if cache_path.is_symlink():
+            if os_is_symlink(cache_path):
                 return None
-            with cache_path.open("rb") as handle:
-                fd_stat = os.fstat(handle.fileno())
+            fd = os_open_read(cache_path)
+            try:
+                fd_stat = os.fstat(fd)
                 if not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_size > _MAX_CACHE_ENVELOPE_BYTES:
                     return None
-                raw_bytes = handle.read(_MAX_CACHE_ENVELOPE_BYTES + 1)
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    raw_bytes = handle.read(_MAX_CACHE_ENVELOPE_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
             if len(raw_bytes) > _MAX_CACHE_ENVELOPE_BYTES:
                 return None
             envelope: object = json.loads(raw_bytes.decode("utf-8"))
@@ -592,9 +590,9 @@ class TrustRegistryClient:
                 )
             )
 
-        if cache_path is not None and cache_ttl_s > 0 and not cache_path.is_symlink():
+        if cache_path is not None and cache_ttl_s > 0 and not os_is_symlink(cache_path):
             try:
-                st = cache_path.stat()
+                st = os_stat(cache_path)
             except OSError:
                 st = None
             if (
@@ -635,7 +633,7 @@ class TrustRegistryClient:
             raise ValueError("Registry index payload must be a JSON object")
 
         client = cls.from_dict(payload)
-        if cache_path is not None and not cache_path.is_symlink():
+        if cache_path is not None and not os_is_symlink(cache_path):
             url_sha256 = hashlib.sha256(validated_url.encode("utf-8")).hexdigest()
             envelope = {
                 "url": sanitize_url_for_display(validated_url),

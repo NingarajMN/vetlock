@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import math
 import os
-import secrets
 import sqlite3
 import stat
 import sys
@@ -22,6 +20,7 @@ from rich.table import Table
 from rich.text import Text
 
 from vetlock import __version__
+from vetlock.atomic_io import atomic_write_text, os_is_symlink, os_lstat
 from vetlock.checks.classifier import (
     InjectionClassifier,
     get_load_error,
@@ -1043,25 +1042,9 @@ def pin(
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write UTF-8 JSON to path via a same-directory temporary file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    """Atomically write UTF-8 JSON to path via a compact same-directory temporary file."""
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(path, serialized)
 
 
 def _resolve_targets(raw_targets: list[str] | None) -> tuple[TargetIDE, ...]:
@@ -2583,10 +2566,10 @@ _VALID_MDM_FORMATS: frozenset[str] = frozenset({"macos", "intune", "gpo"})
 def _assert_safe_text_output_path(out_path: Path) -> None:
     """Refuse symlink parents, symlink targets, and non-regular existing files."""
     parent = out_path.parent
-    if parent.is_symlink():
+    if os_is_symlink(parent):
         raise ValueError(f"Refusing to write output inside symlink directory: {parent}")
     try:
-        parent_st = parent.lstat()
+        parent_st = os_lstat(parent)
     except FileNotFoundError:
         parent_st = None
     if parent_st is not None:
@@ -2595,10 +2578,10 @@ def _assert_safe_text_output_path(out_path: Path) -> None:
         if not stat.S_ISDIR(parent_st.st_mode):
             raise ValueError(f"Output parent path is not a directory: {parent}")
 
-    if out_path.is_symlink():
+    if os_is_symlink(out_path):
         raise ValueError(f"Refusing to write output to symlink target: {out_path}")
     try:
-        target_st = out_path.lstat()
+        target_st = os_lstat(out_path)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(target_st.st_mode):
@@ -2610,56 +2593,12 @@ def _assert_safe_text_output_path(out_path: Path) -> None:
 def _write_text_atomic_safe(out_path: Path, text: str) -> Path:
     """Atomically write UTF-8 text to out_path while refusing symlinks."""
     _assert_safe_text_output_path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_safe_text_output_path(out_path)
-
-    payload = text.encode("utf-8")
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | int(getattr(os, "O_NOFOLLOW", 0))
-        | int(getattr(os, "O_BINARY", 0))
+    return atomic_write_text(
+        out_path,
+        text,
+        mode=0o644,
+        pre_replace_check=_assert_safe_text_output_path,
     )
-
-    tmp_path: Path | None = None
-    fd: int | None = None
-    try:
-        for _ in range(32):
-            candidate = out_path.parent / f".{out_path.name}.{secrets.token_hex(8)}.tmp"
-            try:
-                fd = os.open(os.fspath(candidate), flags, 0o644)
-                tmp_path = candidate
-                break
-            except FileExistsError:
-                continue
-        if fd is None or tmp_path is None:
-            raise OSError(f"Unable to allocate unique temporary file in {out_path.parent}")
-
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write while saving template to {out_path}")
-            written += n
-
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-
-        _assert_safe_text_output_path(out_path)
-        os.replace(tmp_path, out_path)
-        tmp_path = None
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-
-    return out_path
 
 
 def _render_inventory_summary_text(
