@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a reproducible defect in VetLock (do NOT report security vulnerabilities here — use Security Advisories).
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For suspected security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+        **Never paste real API keys, tokens, or confidential source code.**
+  - type: input
+    id: version
+    attributes:
+      label: VetLock Version
+      description: Output of `vetlock --version` (or `python -m vetlock --version`)
+      placeholder: "vetlock 1.2.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating System & Python Version
+      placeholder: "Windows 11 / Ubuntu 24.04 / macOS 15 — Python 3.12.8"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command(s) and minimal synthetic fixture (redacted, no secrets)
+      placeholder: |
+        1. Run `vetlock scan --config ...`
+        2. Observe exit code / output
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Output / Traceback
+      render: text

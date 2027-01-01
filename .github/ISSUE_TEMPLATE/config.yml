@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/NingarajMN/vetlock/security/advisories/new
+    about: Privately report security issues (SSRF, redaction bypass, symlink TOCTOU, policy bypass) per SECURITY.md.
+  - name: Documentation & Troubleshooting
+    url: https://github.com/NingarajMN/vetlock/blob/main/docs/troubleshooting.md
+    about: Check Quickstart, CLI Reference, and Troubleshooting guides before opening a bug report.
