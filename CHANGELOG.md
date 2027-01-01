@@ -4,7 +4,24 @@ All notable changes to VetLock are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [1.0.1] — 2026-12-31 (Release Candidate — Production Stabilization)
+## [1.1.0] — 2027-01-01 (Release Candidate — Testing & Quality Engineering)
+
+### Added
+- Versioned detection evaluation governance framework (`benchmarks/eval/manifest_schema.json`, `benchmarks/eval/harness.py`, `benchmarks/eval/synthetic_benign.py`, `benchmarks/eval/corpus_v1_manifest.json`, `benchmarks/eval/run_eval.py`, `docs/evaluation-governance.md`, `tests/test_eval_harness.py`) supporting SHA-256 deduplication, `dev`/`eval` split leakage enforcement, provenance/license validation, 95% Wilson score confidence intervals, deterministic 200-sample synthetic benign FPR stress testing (`0/200` FP), and a 1,050-sample corpus v2 acquisition & dual-review governance plan.
+- Reproducible offline synthetic performance benchmark suite (`benchmarks/perf/run_benchmarks.py`, `tests/test_benchmarks.py`, `docs/benchmark-methodology.md`, `docs/assessment/BENCHMARK_RESULTS.md`) measuring CLI startup, 10 to 10,000 configuration scans, findings-heavy JSON/SARIF exports, policy compilation, fleet inventory collection, large directory loading, and SQLite Observatory scaling.
+- Comprehensive branch and edge-case regression suites (`tests/test_policy_branches.py`, `tests/test_vscode_and_clients_branches.py`, `tests/test_guard_and_inventory_branches.py`, `tests/test_observatory_and_sinkhole_branches.py`, `tests/test_discovery_net_and_client_branches.py`) and per-module coverage report (`docs/assessment/COVERAGE_REPORT.md`).
+- SQLite `PRAGMA busy_timeout = 5000` (with 5.0s connection timeout) and `PRAGMA user_version = 1` schema version tracking (`SCHEMA_VERSION`, `ObservatoryStore.schema_version`) with fail-closed rejection of databases written by newer incompatible versions (`src/vetlock/observatory/store.py`).
+
+### Changed
+- Enabled `--cov-branch` in `.github/workflows/ci.yml` so every PR measures both statement and branch coverage.
+- Raised overall test coverage from `88.42%` statements / `78.88%` branches to `92.10%` statements / `85.16%` branches (`96.79%` statements across the 17 critical business-logic modules).
+- Added per-run SHA-256 source and stdio binary signature memoization in `src/vetlock/inventory/collector.py`, reducing 25-server inventory latency by `91.4%` (`1,783.19 ms` -> `152.76 ms`, `11.7×` speedup).
+- Eliminated redundant per-target `list_drifts()` and `latest_successful_snapshot()` SQLite queries in `src/vetlock/observatory/scoring.py`, halving SQLite queries per target during `export_registry_json()`.
+
+### Fixed
+- Fixed wildcard host-matching bug in `src/vetlock/policy/evaluator.py` (`_host_matches`) where an empty subdomain wildcard `"*."` was stripped to `"*"` prior to prefix checking and matched arbitrary hostnames.
+
+## [1.0.1] — 2027-01-01 (Released — Production Stabilization)
 
 ### Added
 - Shared cross-platform `src/vetlock/atomic_io.py` providing compact temporary filenames (`.vl_<12hex>.tmp`), transparent Windows extended-length path handling (`\\?\...` without altering Windows Registry settings), symlink-safe `lstat`/`O_NOFOLLOW` primitives, and actionable `OSError` reporting for filesystem path limits.
