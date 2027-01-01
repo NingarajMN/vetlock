@@ -37,14 +37,10 @@ def _split_url_pattern(pattern: str) -> SplitResult | None:
 def _host_matches(cfg_host: str, rule_host: str) -> bool:
     """Match hostnames with strict subdomain boundaries for leading '*.' wildcards."""
     cfg = cfg_host.lower().rstrip(".")
-    rule = rule_host.lower().rstrip(".")
-    if not cfg or not rule:
-        return False
-    if not any(ch in rule for ch in "*?["):
-        return cfg == rule
-    if rule.startswith("*."):
-        suffix = rule[2:]
-        if not suffix:
+    raw_rule = rule_host.lower()
+    if raw_rule.startswith("*."):
+        suffix = raw_rule[2:].rstrip(".")
+        if not cfg or not suffix:
             return False
         if not any(ch in suffix for ch in "*?["):
             if cfg == suffix or not cfg.endswith("." + suffix):
@@ -59,6 +55,11 @@ def _host_matches(cfg_host: str, rule_host: str) -> bool:
                 ):
                     return True
         return False
+    rule = raw_rule.rstrip(".")
+    if not cfg or not rule:
+        return False
+    if not any(ch in rule for ch in "*?["):
+        return cfg == rule
     return fnmatch.fnmatchcase(cfg, rule)
 
 
