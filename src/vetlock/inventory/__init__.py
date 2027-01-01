@@ -22,8 +22,12 @@ from vetlock.inventory.collector import (
     resolve_stdio_binary,
 )
 from vetlock.inventory.mdm import (
+    DEFAULT_MDM_ORG_ID,
+    WINDOWS_MDM_REGISTRY_SUBKEY,
+    ManagedMdmSettings,
     MdmPermFinding,
     MdmPermFindingCode,
+    load_managed_mdm_settings,
     render_intune_oma_uri,
     render_macos_mobileconfig,
     render_windows_gpo_reg,
@@ -31,21 +35,25 @@ from vetlock.inventory.mdm import (
 )
 
 __all__ = [
+    "DEFAULT_MDM_ORG_ID",
     "INVENTORY_SCHEMA_URL",
     "INVENTORY_SCHEMA_VERSION",
     "ISOLATED_ENV_VARS",
     "MAX_BINARY_BYTES",
+    "WINDOWS_MDM_REGISTRY_SUBKEY",
     "BinarySignatureInfo",
     "BinarySignatureStatus",
     "FleetInventoryReport",
     "InventoryServerEntry",
     "InventorySkillEntry",
+    "ManagedMdmSettings",
     "MdmPermFinding",
     "MdmPermFindingCode",
     "UserInventoryReport",
     "build_inventory_bundle",
     "collect_fleet_inventory",
     "inspect_binary_signature",
+    "load_managed_mdm_settings",
     "render_intune_oma_uri",
     "render_macos_mobileconfig",
     "render_windows_gpo_reg",

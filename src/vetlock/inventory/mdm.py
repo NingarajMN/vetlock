@@ -5,21 +5,30 @@ import plistlib
 import stat
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from vetlock.atomic_io import os_is_symlink, os_read_bytes
 from vetlock.redaction import redact_text
 
 __all__ = [
+    "DEFAULT_MDM_ORG_ID",
+    "WINDOWS_MDM_REGISTRY_SUBKEY",
+    "ManagedMdmSettings",
     "MdmPermFinding",
     "MdmPermFindingCode",
+    "load_managed_mdm_settings",
     "render_intune_oma_uri",
     "render_macos_mobileconfig",
     "render_windows_gpo_reg",
     "verify_mdm_permissions",
 ]
+
+DEFAULT_MDM_ORG_ID: str = "dev.vetlock.managed"
+WINDOWS_MDM_REGISTRY_SUBKEY: str = r"SOFTWARE\Policies\VetLock"
+_MAX_MDM_PLIST_BYTES: int = 1_048_576
 
 MdmPermFindingCode = Literal[
     "symlink",
@@ -36,6 +45,203 @@ _MACOS_SYSTEM_SYMLINKS: dict[str, str] = {
     "/var": "private/var",
     "/tmp": "private/tmp",
 }
+
+
+@dataclass(frozen=True)
+class ManagedMdmSettings:
+    """Managed VetLock settings ingested read-only from OS MDM configuration."""
+
+    policy_path: Path | None = None
+    fail_mode: Literal["closed", "open"] | None = None
+    managed_by: str | None = None
+    source: str | None = None
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def is_configured(self) -> bool:
+        return self.policy_path is not None or self.fail_mode is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policy_path": (
+                redact_text(str(self.policy_path)) if self.policy_path is not None else None
+            ),
+            "fail_mode": self.fail_mode,
+            "managed_by": redact_text(self.managed_by) if self.managed_by is not None else None,
+            "source": redact_text(self.source) if self.source is not None else None,
+            "warnings": [redact_text(w) for w in self.warnings],
+        }
+
+
+def _extract_mdm_mapping(
+    raw_mapping: Mapping[str, Any],
+    *,
+    source: str,
+) -> ManagedMdmSettings:
+    """Validate and extract PolicyPath / FailMode / ManagedBy from a raw MDM mapping."""
+    warnings: list[str] = []
+    policy_path: Path | None = None
+    fail_mode: Literal["closed", "open"] | None = None
+    managed_by: str | None = None
+
+    raw_policy = raw_mapping.get("PolicyPath")
+    if raw_policy is not None:
+        if isinstance(raw_policy, str):
+            try:
+                policy_path = Path(_validate_policy_path(raw_policy))
+            except ValueError as exc:
+                warnings.append(f"Ignoring invalid MDM PolicyPath in {source}: {exc}")
+        else:
+            warnings.append(f"Ignoring non-string MDM PolicyPath in {source}")
+
+    raw_mode = raw_mapping.get("FailMode")
+    if raw_mode is not None:
+        if isinstance(raw_mode, str):
+            normalized = raw_mode.strip().lower()
+            if normalized == "closed":
+                fail_mode = "closed"
+            elif normalized == "open":
+                fail_mode = "open"
+            else:
+                warnings.append(
+                    f"Ignoring unsupported MDM FailMode {raw_mode!r} in {source}; "
+                    "expected 'closed' or 'open'"
+                )
+        else:
+            warnings.append(f"Ignoring non-string MDM FailMode in {source}")
+
+    raw_managed_by = raw_mapping.get("ManagedBy")
+    if isinstance(raw_managed_by, str) and raw_managed_by.strip():
+        managed_by = raw_managed_by.strip()
+
+    return ManagedMdmSettings(
+        policy_path=policy_path,
+        fail_mode=fail_mode,
+        managed_by=managed_by,
+        source=source if (policy_path is not None or fail_mode is not None or warnings) else None,
+        warnings=tuple(redact_text(w) for w in warnings),
+    )
+
+
+def _read_windows_mdm_registry() -> Mapping[str, Any] | None:
+    """Read HKLM\\SOFTWARE\\Policies\\VetLock read-only on Windows (returns None if absent)."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            WINDOWS_MDM_REGISTRY_SUBKEY,
+            0,
+            winreg.KEY_READ,
+        )
+    except OSError:
+        return None
+
+    result: dict[str, Any] = {}
+    try:
+        for name in ("PolicyPath", "FailMode", "ManagedBy"):
+            try:
+                value, _reg_type = winreg.QueryValueEx(key, name)
+                result[name] = value
+            except FileNotFoundError:
+                continue
+    finally:
+        winreg.CloseKey(key)
+    return result or None
+
+
+def _parse_mdm_plist_payload(parsed: object) -> dict[str, Any] | None:
+    """Extract VetLock keys from either a macOS Managed Preferences plist or a .mobileconfig."""
+    if not isinstance(parsed, Mapping):
+        return None
+    if any(k in parsed for k in ("PolicyPath", "FailMode", "ManagedBy")):
+        return {k: v for k, v in parsed.items() if isinstance(k, str)}
+    content = parsed.get("PayloadContent")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, Mapping) and any(
+                k in item for k in ("PolicyPath", "FailMode", "ManagedBy")
+            ):
+                return {k: v for k, v in item.items() if isinstance(k, str)}
+    return None
+
+
+def load_managed_mdm_settings(
+    *,
+    org_identifier: str = DEFAULT_MDM_ORG_ID,
+    plist_path: Path | None = None,
+    registry_reader: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> ManagedMdmSettings:
+    """Load read-only managed MDM settings (PolicyPath, FailMode) when present on the host.
+
+    Checks:
+    1. Explicit ``plist_path`` or macOS ``/Library/Managed Preferences/<org_identifier>.plist``
+       (refusing symlinks via ``O_NOFOLLOW`` and enforcing a 1 MiB size cap).
+    2. Explicit ``registry_reader`` or Windows ``HKLM\\SOFTWARE\\Policies\\VetLock``
+       (read-only ``KEY_READ``).
+
+    Returns an empty ``ManagedMdmSettings()`` when no managed configuration is present.
+    Never modifies OS configuration or registry entries.
+    """
+    valid_org = _validate_org_identifier(org_identifier)
+    if "/" in valid_org or "\\" in valid_org or ".." in valid_org:
+        raise ValueError(f"org_identifier must not contain path traversal segments: {valid_org!r}")
+
+    target_plist: Path | None = plist_path
+    if target_plist is None and sys.platform == "darwin" and registry_reader is None:
+        target_plist = Path("/Library/Managed Preferences") / f"{valid_org}.plist"
+
+    if target_plist is not None:
+        source_label = f"macos_plist:{target_plist}"
+        if os_is_symlink(target_plist):
+            return ManagedMdmSettings(
+                source=source_label,
+                warnings=(redact_text(f"Refusing symlinked MDM plist: {target_plist}"),),
+            )
+        try:
+            raw_bytes = os_read_bytes(
+                target_plist,
+                max_bytes=_MAX_MDM_PLIST_BYTES,
+                check_regular=True,
+            )
+        except FileNotFoundError:
+            return ManagedMdmSettings()
+        except OSError as exc:
+            return ManagedMdmSettings(
+                source=source_label,
+                warnings=(redact_text(f"Unable to read MDM plist {target_plist}: {exc}"),),
+            )
+
+        try:
+            parsed: object = plistlib.loads(raw_bytes)
+        except Exception as exc:
+            return ManagedMdmSettings(
+                source=source_label,
+                warnings=(redact_text(f"Malformed MDM plist {target_plist}: {exc}"),),
+            )
+
+        extracted = _parse_mdm_plist_payload(parsed)
+        if extracted is None:
+            return ManagedMdmSettings()
+        return _extract_mdm_mapping(extracted, source=source_label)
+
+    if registry_reader is not None or sys.platform == "win32":
+        reader = registry_reader if registry_reader is not None else _read_windows_mdm_registry
+        source_label = f"windows_registry:HKLM\\{WINDOWS_MDM_REGISTRY_SUBKEY}"
+        try:
+            reg_values = reader()
+        except OSError as exc:
+            return ManagedMdmSettings(
+                source=source_label,
+                warnings=(redact_text(f"Unable to read Windows MDM registry key: {exc}"),),
+            )
+        if not reg_values:
+            return ManagedMdmSettings()
+        return _extract_mdm_mapping(reg_values, source=source_label)
+
+    return ManagedMdmSettings()
 
 
 @dataclass(frozen=True)

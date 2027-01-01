@@ -1,19 +1,25 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shlex
 import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from vetlock.agents.base import MAX_CONFIG_FILE_BYTES
+from vetlock.atomic_io import (
+    atomic_write_text,
+    os_exists,
+    os_is_symlink,
+    os_lstat,
+    os_open_read,
+    os_unlink,
+)
 from vetlock.guard.toml_editor import (
     VETLOCK_MANAGED_TAG,
     GuardTomlError,
@@ -134,11 +140,20 @@ class GuardClientStatus:
         }
 
 
+_CLIENT_NAME_MAP: dict[str, ClientName] = {
+    "claude_code": "claude_code",
+    "cursor": "cursor",
+    "codex": "codex",
+    "copilot": "copilot",
+}
+
+
 def _validate_client(client: str) -> ClientName:
-    if client not in SUPPORTED_CLIENTS:
+    resolved = _CLIENT_NAME_MAP.get(client)
+    if resolved is None:
         supported = ", ".join(SUPPORTED_CLIENTS)
         raise ValueError(f"Unsupported guard client {client!r}; expected one of: {supported}")
-    return client  # type: ignore[return-value]
+    return resolved
 
 
 def _resolve_clients(clients: Sequence[str] | None) -> tuple[ClientName, ...]:
@@ -335,10 +350,10 @@ def _assert_not_symlink_target(
 ) -> os.stat_result | None:
     """Refuse symlink targets and symlink ancestor dirs; return lstat if target exists."""
     for ancestor in _iter_ancestors_under_root(path, trusted_root):
-        if ancestor.is_symlink():
+        if os_is_symlink(ancestor):
             raise GuardInstallError(f"Refusing to operate inside symlink directory: {ancestor}")
         try:
-            ancestor_st = ancestor.lstat()
+            ancestor_st = os_lstat(ancestor)
         except FileNotFoundError:
             break
         except OSError as exc:
@@ -349,11 +364,11 @@ def _assert_not_symlink_target(
         if not stat.S_ISDIR(ancestor_st.st_mode):
             raise GuardInstallError(f"Parent path is not a directory: {ancestor}")
 
-    if path.is_symlink():
+    if os_is_symlink(path):
         raise GuardInstallError(f"Refusing to operate on symlink target: {path}")
 
     try:
-        st = path.lstat()
+        st = os_lstat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -372,13 +387,8 @@ def _assert_not_symlink_target(
 
 def _read_text_with_bom(path: Path) -> tuple[str, bool]:
     """Read a regular non-symlink UTF-8 file using O_NOFOLLOW + fstat size cap."""
-    flags = (
-        os.O_RDONLY
-        | int(getattr(os, "O_NOFOLLOW", 0))
-        | int(getattr(os, "O_BINARY", 0))
-    )
     try:
-        fd = os.open(os.fspath(path), flags)
+        fd = os_open_read(path)
     except OSError as exc:
         raise GuardInstallError(f"Unable to open target file {path}: {exc}") from exc
 
@@ -430,47 +440,28 @@ def _atomic_write_text(
     mode: int | None = None,
     trusted_root: Path | None = None,
 ) -> None:
-    """Atomically write UTF-8 text (optionally with BOM) via temp file + os.replace."""
-    _assert_not_symlink_target(path, trusted_root=trusted_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Re-verify neither ancestors nor target became a symlink before replacing.
+    """Atomically write UTF-8 text (optionally with BOM) via compact sibling temp + os.replace."""
     _assert_not_symlink_target(path, trusted_root=trusted_root)
 
-    encoded = text.encode("utf-8")
-    if has_bom:
-        encoded = _UTF8_BOM_BYTES + encoded
+    def _recheck(target: Path) -> None:
+        _assert_not_symlink_target(target, trusted_root=trusted_root)
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+    atomic_write_text(
+        path,
+        text,
+        has_bom=has_bom,
+        mode=mode,
+        pre_replace_check=_recheck,
+    )
 
 
 def _choose_backup_path(target_path: Path) -> Path:
     candidate = target_path.with_name(f"{target_path.name}.vetlock.bak")
-    if not candidate.exists() and not candidate.is_symlink():
+    if not os_exists(candidate) and not os_is_symlink(candidate):
         return candidate
     for idx in range(1, 1000):
         numbered = target_path.with_name(f"{target_path.name}.vetlock.{idx}.bak")
-        if not numbered.exists() and not numbered.is_symlink():
+        if not os_exists(numbered) and not os_is_symlink(numbered):
             return numbered
     raise GuardInstallError(f"Unable to allocate backup filename for {target_path}")
 
@@ -984,7 +975,7 @@ def uninstall_client_hooks(
                 trusted_root=trusted_root,
             )
         if edit_res.is_empty:
-            target_path.unlink(missing_ok=True)
+            os_unlink(target_path, missing_ok=True)
         else:
             _atomic_write_text(
                 target_path,
@@ -1023,7 +1014,7 @@ def uninstall_client_hooks(
         )
 
     if should_delete:
-        target_path.unlink(missing_ok=True)
+        os_unlink(target_path, missing_ok=True)
     else:
         serialized = json.dumps(new_data, indent=2, ensure_ascii=False) + "\n"
         write_mode = (
@@ -1206,7 +1197,7 @@ def guard_status(
                     client=client,
                     scope=scope,
                     target_path=target_path,
-                    exists=target_path.exists() or target_path.is_symlink(),
+                    exists=os_exists(target_path) or os_is_symlink(target_path),
                     installed=False,
                     error=redact_text(str(exc)),
                 )

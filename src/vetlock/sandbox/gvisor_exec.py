@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vetlock.atomic_io import atomic_write_bytes, os_lstat
 from vetlock.models import ServerConfig, Severity, ToolDef
 from vetlock.observatory.drift import classify_tool_diff
 from vetlock.redaction import enforce_owner_only_permissions, redact_text
@@ -209,7 +210,7 @@ def write_honeytoken_env_file(env_vars: Mapping[str, str], directory: Path) -> P
     Values are never logged. Raises ``OSError`` if ``directory`` is a symlink or not a
     directory, and ``ValueError`` for invalid environment variable names or control chars.
     """
-    dir_stat = os.lstat(directory)
+    dir_stat = os_lstat(directory)
     if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
         raise OSError(f"Env file directory must be a non-symlink directory: {directory}")
 
@@ -226,38 +227,8 @@ def write_honeytoken_env_file(env_vars: Mapping[str, str], directory: Path) -> P
 
     payload = "".join(lines).encode("utf-8")
     token = secrets.token_hex(8)
-    tmp_path = directory / f".vetlock-env-{token}.tmp"
     final_path = directory / f"vetlock-env-{token}.env"
-
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    fd = os.open(tmp_path, flags, 0o600)
-    try:
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("Short write while creating honeytoken env file")
-            written += n
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-        raise
-    else:
-        os.close(fd)
-
-    enforce_owner_only_permissions(tmp_path)
-    os.replace(tmp_path, final_path)
-    enforce_owner_only_permissions(final_path)
-    return final_path
+    return atomic_write_bytes(final_path, payload, owner_only=True, check_symlink=True)
 
 
 def build_gvisor_docker_cmd(

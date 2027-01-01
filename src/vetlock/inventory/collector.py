@@ -476,17 +476,19 @@ def inspect_binary_signature(
             detail="OS signature verification disabled",
         )
 
+    signed: bool | None
+    signer: str | None
+    status: BinarySignatureStatus
+    detail: str | None
     if sys.platform == "darwin":
         signed, signer, status, detail = _verify_macos_codesign(resolved)
     elif sys.platform == "win32":
         signed, signer, status, detail = _verify_windows_authenticode(resolved)
     else:
-        signed, signer, status, detail = (
-            None,
-            None,
-            "unverified",
-            "OS code signature verification not supported on this platform",
-        )
+        signed = None
+        signer = None
+        status = "unverified"
+        detail = "OS code signature verification not supported on this platform"
 
     return BinarySignatureInfo(
         resolved_path=redacted_resolved,

@@ -1,18 +1,16 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import hmac
 import json
-import os
-import secrets
 import stat
 from pathlib import Path
 from typing import Any
 
 from vetlock import __version__
+from vetlock.atomic_io import atomic_write_bytes, os_is_symlink, os_lstat
 from vetlock.inventory.collector import FleetInventoryReport
-from vetlock.redaction import enforce_owner_only_permissions, redact_json_value
+from vetlock.redaction import redact_json_value
 
 __all__ = [
     "INVENTORY_SCHEMA_URL",
@@ -125,10 +123,10 @@ def build_inventory_bundle(
 def _assert_safe_output_path(out_path: Path) -> None:
     """Refuse symlink target paths, symlink parent dirs, and non-regular existing files."""
     parent = out_path.parent
-    if parent.is_symlink():
+    if os_is_symlink(parent):
         raise ValueError(f"Refusing to write inventory bundle inside symlink directory: {parent}")
     try:
-        parent_st = parent.lstat()
+        parent_st = os_lstat(parent)
     except FileNotFoundError:
         parent_st = None
     if parent_st is not None:
@@ -139,10 +137,10 @@ def _assert_safe_output_path(out_path: Path) -> None:
         if not stat.S_ISDIR(parent_st.st_mode):
             raise ValueError(f"Output parent path is not a directory: {parent}")
 
-    if out_path.is_symlink():
+    if os_is_symlink(out_path):
         raise ValueError(f"Refusing to write inventory bundle to symlink target: {out_path}")
     try:
-        st = out_path.lstat()
+        st = os_lstat(out_path)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(st.st_mode):
@@ -154,61 +152,12 @@ def _assert_safe_output_path(out_path: Path) -> None:
 def write_inventory_bundle(bundle: dict[str, Any], out_path: Path) -> Path:
     """Atomically write an inventory bundle with 0o600 permissions, refusing symlinks."""
     _assert_safe_output_path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_safe_output_path(out_path)
-
     serialized = (
         json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     ).encode("utf-8")
-
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | int(getattr(os, "O_NOFOLLOW", 0))
-        | int(getattr(os, "O_BINARY", 0))
+    return atomic_write_bytes(
+        out_path,
+        serialized,
+        owner_only=True,
+        pre_replace_check=_assert_safe_output_path,
     )
-
-    tmp_path: Path | None = None
-    fd: int | None = None
-    try:
-        for _ in range(32):
-            candidate = out_path.parent / f".{out_path.name}.{secrets.token_hex(8)}.tmp"
-            try:
-                fd = os.open(os.fspath(candidate), flags, 0o600)
-                tmp_path = candidate
-                break
-            except FileExistsError:
-                continue
-        if fd is None or tmp_path is None:
-            raise OSError(f"Unable to allocate unique temporary file in {out_path.parent}")
-
-        fchmod = getattr(os, "fchmod", None)
-        if os.name != "nt" and fchmod is not None:
-            fchmod(fd, 0o600)
-
-        view = memoryview(serialized)
-        written = 0
-        while written < len(view):
-            chunk_written = os.write(fd, view[written:])
-            if chunk_written <= 0:
-                raise OSError(f"Short write while saving inventory bundle to {out_path}")
-            written += chunk_written
-
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-
-        _assert_safe_output_path(out_path)
-        os.replace(tmp_path, out_path)
-        tmp_path = None
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-
-    enforce_owner_only_permissions(out_path)
-    return out_path

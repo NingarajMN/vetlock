@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from vetlock import __version__
 from vetlock.mcp_client import LiveDependencyError, fetch_tools_with_info
 from vetlock.models import ServerConfig, ToolDef
 from vetlock.net_security import DestinationBlockedError, validate_destination_url
@@ -26,7 +27,9 @@ __all__ = [
     "poll_targets",
 ]
 
-RESEARCH_USER_AGENT = "VetLock-Observatory/0.4.0 (+https://vetlock.dev/observatory-optout)"
+RESEARCH_USER_AGENT = (
+    f"VetLock-Observatory/{__version__} (+https://vetlock.dev/observatory-optout)"
+)
 _OBSERVATORY_SOURCE = Path("<observatory>")
 
 ToolFetcher = Callable[[ServerConfig, float], Awaitable[list[ToolDef]]]

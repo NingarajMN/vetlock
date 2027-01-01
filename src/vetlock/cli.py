@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import math
 import os
-import secrets
 import sqlite3
 import stat
 import sys
@@ -22,6 +20,7 @@ from rich.table import Table
 from rich.text import Text
 
 from vetlock import __version__
+from vetlock.atomic_io import atomic_write_text, os_is_symlink, os_lstat
 from vetlock.checks.classifier import (
     InjectionClassifier,
     get_load_error,
@@ -44,9 +43,11 @@ from vetlock.guard import (
 )
 from vetlock.inventory import (
     FleetInventoryReport,
+    ManagedMdmSettings,
     MdmPermFinding,
     build_inventory_bundle,
     collect_fleet_inventory,
+    load_managed_mdm_settings,
     render_intune_oma_uri,
     render_macos_mobileconfig,
     render_windows_gpo_reg,
@@ -1043,25 +1044,9 @@ def pin(
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write UTF-8 JSON to path via a same-directory temporary file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    """Atomically write UTF-8 JSON to path via a compact same-directory temporary file."""
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(path, serialized)
 
 
 def _resolve_targets(raw_targets: list[str] | None) -> tuple[TargetIDE, ...]:
@@ -2469,12 +2454,31 @@ def guard_status_cmd(
         home=home,
         managed_root=managed_root,
     )
+    mdm_settings: ManagedMdmSettings = load_managed_mdm_settings()
 
     if json_output:
-        payload = redact_json_value({"statuses": [st.to_dict() for st in statuses]})
+        payload = redact_json_value(
+            {
+                "statuses": [st.to_dict() for st in statuses],
+                "mdm_settings": mdm_settings.to_dict(),
+            }
+        )
         _write_stdout_utf8(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        _render_guard_status_text(statuses, console=Console())
+        console = Console()
+        _render_guard_status_text(statuses, console=console)
+        if mdm_settings.is_configured or mdm_settings.warnings:
+            mdm_summary = (
+                f"MDM settings ({mdm_settings.source or 'none'}): "
+                f"policy_path={mdm_settings.policy_path or '-'}, "
+                f"fail_mode={mdm_settings.fail_mode or '-'}"
+            )
+            console.print(Text(_console_safe(redact_text(mdm_summary))), soft_wrap=True)
+            for warn in mdm_settings.warnings:
+                console.print(
+                    Text(_console_safe(redact_text(f"MDM warning: {warn}")), style="yellow"),
+                    soft_wrap=True,
+                )
 
     if any(st.error is not None for st in statuses):
         raise typer.Exit(code=1)
@@ -2498,20 +2502,29 @@ def guard_eval(
     ] = None,
     policy: Annotated[
         Path | None,
-        typer.Option("--policy", help="Path to vetlock.yaml policy file."),
+        typer.Option(
+            "--policy",
+            help=(
+                "Path to vetlock.yaml policy file (overrides managed MDM PolicyPath and "
+                "<cwd>/vetlock.yaml)."
+            ),
+        ),
     ] = None,
     pins: Annotated[
         Path | None,
         typer.Option("--pins", help="Path to pins.json baseline file."),
     ] = None,
     fail_mode: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--fail-mode",
             metavar="{closed,open}",
-            help="Behavior when input/policy/pins cannot be evaluated ('closed' or 'open').",
+            help=(
+                "Behavior when input/policy/pins cannot be evaluated ('closed' or 'open'; "
+                "overrides managed MDM FailMode, defaults to 'closed')."
+            ),
         ),
-    ] = "closed",
+    ] = None,
     require_pin: Annotated[
         bool,
         typer.Option(
@@ -2544,7 +2557,14 @@ def guard_eval(
     ] = 0,
 ) -> None:
     """Evaluate a hook JSON event from stdin offline and emit a client-formatted JSON decision."""
-    resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+    mdm_settings = load_managed_mdm_settings()
+    if fail_mode is not None:
+        resolved_fail_mode = _parse_guard_fail_mode(fail_mode)
+    elif mdm_settings.fail_mode is not None:
+        resolved_fail_mode = mdm_settings.fail_mode
+    else:
+        resolved_fail_mode = "closed"
+    resolved_policy = policy if policy is not None else mdm_settings.policy_path
     if not math.isfinite(timeout) or timeout <= 0:
         typer.echo(
             "Error: --timeout must be a positive finite number of seconds.",
@@ -2562,7 +2582,7 @@ def guard_eval(
         sys.stdin,
         client=client,
         default_event=event,
-        policy_path=policy,
+        policy_path=resolved_policy,
         pins_path=pins,
         fail_mode=resolved_fail_mode,
         audit_log_path=audit_log,
@@ -2583,10 +2603,10 @@ _VALID_MDM_FORMATS: frozenset[str] = frozenset({"macos", "intune", "gpo"})
 def _assert_safe_text_output_path(out_path: Path) -> None:
     """Refuse symlink parents, symlink targets, and non-regular existing files."""
     parent = out_path.parent
-    if parent.is_symlink():
+    if os_is_symlink(parent):
         raise ValueError(f"Refusing to write output inside symlink directory: {parent}")
     try:
-        parent_st = parent.lstat()
+        parent_st = os_lstat(parent)
     except FileNotFoundError:
         parent_st = None
     if parent_st is not None:
@@ -2595,10 +2615,10 @@ def _assert_safe_text_output_path(out_path: Path) -> None:
         if not stat.S_ISDIR(parent_st.st_mode):
             raise ValueError(f"Output parent path is not a directory: {parent}")
 
-    if out_path.is_symlink():
+    if os_is_symlink(out_path):
         raise ValueError(f"Refusing to write output to symlink target: {out_path}")
     try:
-        target_st = out_path.lstat()
+        target_st = os_lstat(out_path)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(target_st.st_mode):
@@ -2610,56 +2630,12 @@ def _assert_safe_text_output_path(out_path: Path) -> None:
 def _write_text_atomic_safe(out_path: Path, text: str) -> Path:
     """Atomically write UTF-8 text to out_path while refusing symlinks."""
     _assert_safe_text_output_path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_safe_text_output_path(out_path)
-
-    payload = text.encode("utf-8")
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | int(getattr(os, "O_NOFOLLOW", 0))
-        | int(getattr(os, "O_BINARY", 0))
+    return atomic_write_text(
+        out_path,
+        text,
+        mode=0o644,
+        pre_replace_check=_assert_safe_text_output_path,
     )
-
-    tmp_path: Path | None = None
-    fd: int | None = None
-    try:
-        for _ in range(32):
-            candidate = out_path.parent / f".{out_path.name}.{secrets.token_hex(8)}.tmp"
-            try:
-                fd = os.open(os.fspath(candidate), flags, 0o644)
-                tmp_path = candidate
-                break
-            except FileExistsError:
-                continue
-        if fd is None or tmp_path is None:
-            raise OSError(f"Unable to allocate unique temporary file in {out_path.parent}")
-
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write while saving template to {out_path}")
-            written += n
-
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-
-        _assert_safe_text_output_path(out_path)
-        os.replace(tmp_path, out_path)
-        tmp_path = None
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-
-    return out_path
 
 
 def _render_inventory_summary_text(
