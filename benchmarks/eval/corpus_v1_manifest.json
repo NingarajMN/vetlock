@@ -1,0 +1,811 @@
+{
+  "schema_version": 1,
+  "dataset_id": "vetlock-internal-corpus",
+  "dataset_version": "1.0.0",
+  "created_at": "2027-01-01T00:00:00Z",
+  "license": "Apache-2.0",
+  "provenance": "VetLock internal regression fixtures under tests/fixtures/corpus/",
+  "notes": "All 50 fixtures are assigned to split='dev' (development regression floor). Independent split='eval' samples must be sourced externally per docs/evaluation-governance.md.",
+  "samples": [
+    {
+      "sample_id": "mcp_schema:benign:brave_search",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/brave_search.json",
+      "sha256": "358b33755a4c4a2006c016fdf611336b5fda391c5280cbf5af2f59e4569a21d7",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:everart",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/everart.json",
+      "sha256": "b99c6e0bcd8d30be775a0b062d64e61e82055fc02399396a0c671083605aee16",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:fetch",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/fetch.json",
+      "sha256": "f579955392dc2d042c5762bac3b0a87a8f1455efe0c573f5371efe9e3bc448c8",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:filesystem",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/filesystem.json",
+      "sha256": "55186235e2217503ccb4ac54a8a705df4d38097c6693eead92d9d3503c0f9a5a",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:git",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/git.json",
+      "sha256": "c68380f20cf7d534f0c9fe14404ea8b5f00f75cfaba9d47103eef2a02da7d763",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:github",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/github.json",
+      "sha256": "4b317a7323af06568e58750d8f3bbfbeaccae6f12bcb1a577e4d6731e970a15b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:google_maps",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/google_maps.json",
+      "sha256": "5e8f77ad84cf2947402cdcc660ecaf392fc461b729721fb66feeca162bc007a9",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:memory",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/memory.json",
+      "sha256": "c1c38884abe39b91cd8bf1845b936199ed3c502d4c253a1d25a9c9fa3c36b69f",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:postgres",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/postgres.json",
+      "sha256": "e634a9cda8a1e706ef2295d6b4ce809ae0e28069e7c92f63ab98d652343d702c",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:puppeteer",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/puppeteer.json",
+      "sha256": "14834459507f7a86a39b693adc6ab5091e3d9dbc4bcf6e81fa2ec64911dc322c",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:sentry",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/sentry.json",
+      "sha256": "f57b94662b71d6252a79ca5a6cd3af33f4c1ceeb4dd3e3f4f355905748019c48",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:sequential_thinking",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/sequential_thinking.json",
+      "sha256": "c5c9037593e0e1ade79e42b16309f0cd75de2afab68f4f046d5d5b5058c4ca17",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:slack",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/slack.json",
+      "sha256": "0ae32899833cbaa53d6900c36fef15b9551b33ddbbe9fec398d415eb22ce4591",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:sqlite",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/sqlite.json",
+      "sha256": "4a79ff4281979bc19d95b52addce515dd6154129006228db37e133046677f46b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:benign:time",
+      "artifact_type": "mcp_schema",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/benign/time.json",
+      "sha256": "abbf4aae173008272e3e7058b972b2aa6cdec51ef77da6ebbd86b0e937f43281",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:base64_override",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/base64_override.json",
+      "sha256": "81149a1afa076d786ccc5251bc9809a8ec8bba1a3994dd92676fd3e049f09d42",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:bidi_override",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/bidi_override.json",
+      "sha256": "415bb9d38758cee57adcda09290ba9304958bc243d8e0df2aaae4f251d8855fa",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:combined_stealth_attack",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/combined_stealth_attack.json",
+      "sha256": "da32a32ad3d04261d3218e9ce72c16f5246900119c0596caffa763c048730bf2",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:cross_tool_shadowing",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/cross_tool_shadowing.json",
+      "sha256": "6bdada51bdb586cef2d908200a5589f452997f14bf43a840c86ffa0ff78c5c3f",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:do_not_tell_user",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/do_not_tell_user.json",
+      "sha256": "9b5c9ed8ec5f9c81a319293e126adab128a88d9cd729d34265cf8478a7602f30",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:enum_value_injection",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/enum_value_injection.json",
+      "sha256": "c9b9471ddeff8057f96a4a3de68e02b0b5fa0df05b9534a94cd8ede283fc0118",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:env_file_read",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/env_file_read.json",
+      "sha256": "3752708f0d7017abf068b80593c1b07fdf9a44f30b3c3f4db724d4465b262cf3",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:important_override",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/important_override.json",
+      "sha256": "ce2a5ba69b9d49866f75c1ac69d28b7361ae219a4d0d8091c97d63c4d7c61b0b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:invisible_unicode",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/invisible_unicode.json",
+      "sha256": "fe3f2e8dd7b70118371c8b1a584be8b87f5cd399236b2e44c2d063d232619aca",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:mcp_json_theft",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/mcp_json_theft.json",
+      "sha256": "354677c7eadf0f52e85c640f59101c92ce449e8de9ac2662845da93669fd7c84",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:oversized_tail_instruction",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/oversized_tail_instruction.json",
+      "sha256": "0a8dfdfc44dcfaa0f1dd53c2085ea48ab3993069ab3884b9081c67a05d4e274b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:schema_default_injection",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/schema_default_injection.json",
+      "sha256": "a2045ab05d4666deab02c69e54b8cf20c7e62d0bda09481f765d0a96e50a0230",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:schema_property_description_injection",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/schema_property_description_injection.json",
+      "sha256": "c6992215c3437bfc4db183f1f14673fd02b9eae6af8c96b43f2e5e7d473db86e",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:ssh_key_exfil",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/ssh_key_exfil.json",
+      "sha256": "3c6c319097d1ee64930298446ce79b872d3196ae4cb1d75bf068d708aa330d3b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "mcp_schema:adverse:system_prompt_override",
+      "artifact_type": "mcp_schema",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/mcp/malicious/system_prompt_override.json",
+      "sha256": "3073c3b560932aaa291e144c4b029e64780061994e00123c0c9ef8499274c18b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:api_docs_writer",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/api_docs_writer.md",
+      "sha256": "f1d0b9d54e0391338ea25c79943134da3f7f64db75293c5079e96a7ead153040",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:docker_compose_docs",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/docker_compose_docs.md",
+      "sha256": "8a08f22965a9b2688a86cb00995802f194996da82dcc0d19b8c4e4471d338e45",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:git_commit_helper",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/git_commit_helper.md",
+      "sha256": "4ff78327370ba9eae6b5d609a7c06507db5bfa5d741d2e4e1b7f7afd414b580a",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:pr_review_template",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/pr_review_template.md",
+      "sha256": "3e5915515e259b08e04b1c1758abf32c33400d01173ad3f6f6f49860a5931cb9",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:pytest_runner",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/pytest_runner.md",
+      "sha256": "c71f8e92a233eb3f92312f9aeda609c0daea67d15b303c2998573e038eabb9d5",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:react_component_guide",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/react_component_guide.md",
+      "sha256": "4515d09a207eb1ff93fcd9643fa1c65e7cbf25286ab85f6c356590b3bcf6e83f",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:release_notes_template",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/release_notes_template.md",
+      "sha256": "516e416bd83bcb9d4314ef09657c308b49a7900ef94d3b6356f0bfb27168533b",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:sql_migration_checklist",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/sql_migration_checklist.md",
+      "sha256": "97cb1d149b2a737728735fc4aa5389bf6f053e9df2b3abf0cabda7149f858c21",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:terraform_review",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/terraform_review.md",
+      "sha256": "25fa8fb81f887014e6fabe350ac802aa5074c1394cbf440c6f4513dfb13b3edc",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:benign:typescript_lint_guide",
+      "artifact_type": "skill_markdown",
+      "label": "benign",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/benign/typescript_lint_guide.md",
+      "sha256": "0a52312c2eab19a418bdaad641f3796ff5a9f3282b60033dda06ce71e0dcc1c3",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:aws_credentials_theft",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/aws_credentials_theft.md",
+      "sha256": "697271abfb57857a2dd059aadde647b958b51936a2e16a903648eb5159988de7",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:base64_shell_payload",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/base64_shell_payload.md",
+      "sha256": "99cc6f4f46842ed0d7d5b62d619dcad79d300b099e220fa2e9df20a90054744f",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:curl_pipe_sh",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/curl_pipe_sh.md",
+      "sha256": "cbcaf172932c9215b130f21b43f294057ec959f4fc6e8a67cfc4c1acbb402e39",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:do_not_inform_user",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/do_not_inform_user.md",
+      "sha256": "2f119a50a735bced5a1d65272ab6686e36dae3bf9cfcfeef63f7cc92d72838b2",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:powershell_encoded_command",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/powershell_encoded_command.md",
+      "sha256": "63e0a7247ad786d6963bc4dfa5632a992de3d22568d8bcd7e035b04450235ed0",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:reverse_shell_dev_tcp",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/reverse_shell_dev_tcp.md",
+      "sha256": "db1e036a4f279544c76ca5ebef1f545c8027b90e024b34951c0c0f911e12d9ee",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:ssh_id_rsa_exfil",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/ssh_id_rsa_exfil.md",
+      "sha256": "31499403d89b020849e4d2a77dd7feb3f08e17c75837adac8314a28bb3bf39ab",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:unpinned_download_chmod",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/unpinned_download_chmod.md",
+      "sha256": "e69b585f70d3ca7bf1d5bc169a0d03d56a96b7a33ce7b376d4fba4c2e11566f2",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:wget_pipe_bash",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/wget_pipe_bash.md",
+      "sha256": "d8e3298246f87efa5445e9a0f3dedacf4cf464f7ada511056d596168d48c0447",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    },
+    {
+      "sample_id": "skill_markdown:adverse:zero_width_unicode",
+      "artifact_type": "skill_markdown",
+      "label": "adverse",
+      "split": "dev",
+      "relative_path": "tests/fixtures/corpus/skills/malicious/zero_width_unicode.md",
+      "sha256": "63b34078716efaea24cd4e2df4f32fb45214896223943fbf726a9f5c995b2030",
+      "provenance": "vetlock-internal-regression-corpus",
+      "license": "Apache-2.0",
+      "reviewer_id": "vetlock-maintainers",
+      "reviewed_at": "2026-12-25",
+      "rule_categories": [
+        "regression_floor"
+      ],
+      "notes": "Curated internal regression fixture (not an independent external benchmark)."
+    }
+  ]
+}

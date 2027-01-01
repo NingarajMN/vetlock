@@ -53,6 +53,7 @@ jobs:
           python -m pytest -m "not ml" -v \
             --junitxml=test-results.xml \
             --cov=vetlock \
+            --cov-branch \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml
 

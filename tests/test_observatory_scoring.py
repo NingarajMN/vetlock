@@ -844,3 +844,40 @@ def test_drifts_truncated_flag_when_exceeding_query_limit(tmp_path: Path) -> Non
         trust = compute_trust_score(target, store, now=ref_now)
         assert trust.drift_count == 1000
         assert trust.drifts_truncated is True
+
+
+def test_scoring_falls_back_to_older_success_beyond_failure_window(tmp_path: Path) -> None:
+    target = TargetRecord(
+        canonical_id="remote:https://flaky-window.example.com/mcp",
+        kind="remote_mcp",
+        display_name="Flaky Window MCP",
+        endpoint_or_pkg="https://flaky-window.example.com/mcp",
+        sources=("registry",),
+    )
+    ref_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    clean_json = _tools_payload(("ping", "Returns pong."))
+
+    with ObservatoryStore(tmp_path / "observatory.db") as store:
+        store.upsert_target(target)
+        # 1 older successful snapshot followed by 20 consecutive failures (> 20-row window).
+        store.record_snapshot(
+            target.canonical_id,
+            server_version="1.0.0",
+            tools_sha256="ok1",
+            tools_json=clean_json,
+            captured_at=(ref_now - timedelta(days=2)).isoformat(),
+        )
+        for idx in range(20):
+            store.record_snapshot(
+                target.canonical_id,
+                server_version=None,
+                tools_sha256="",
+                tools_json="[]",
+                error=f"HTTP 503 failure {idx}",
+                captured_at=(ref_now - timedelta(hours=20 - idx)).isoformat(),
+            )
+        trust = compute_trust_score(target, store, now=ref_now)
+        assert trust.grade != "U"
+        assert trust.score is not None
+        assert trust.latest_snapshot_at == (ref_now - timedelta(days=2)).isoformat()
+        assert trust.poll_success_rate == 0.0

@@ -8,7 +8,7 @@ import pytest
 
 from vetlock.models import Severity
 from vetlock.observatory.models import DriftEvent, SnapshotRecord, TargetRecord
-from vetlock.observatory.store import ObservatoryStore
+from vetlock.observatory.store import SCHEMA_VERSION, ObservatoryStore
 
 
 def test_upsert_target_merges_sources_and_lists_by_kind(tmp_path: Path) -> None:
@@ -346,3 +346,57 @@ def test_wal_mode_foreign_keys_and_indexes(tmp_path: Path) -> None:
             )
     finally:
         store.close()
+
+
+def test_busy_timeout_and_schema_user_version_lifecycle(tmp_path: Path) -> None:
+    # In-memory database initializes cleanly with busy_timeout and SCHEMA_VERSION.
+    with ObservatoryStore(Path(":memory:")) as mem_store:
+        assert mem_store.schema_version == SCHEMA_VERSION
+        assert int(mem_store._conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 5000
+
+    db_path = tmp_path / "versioned.db"
+    with ObservatoryStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+        busy_timeout = int(store._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        assert busy_timeout == 5000
+        store.upsert_target(
+            TargetRecord(
+                canonical_id="npm:@acme/legacy",
+                kind="npm_mcp",
+                display_name="Legacy",
+                endpoint_or_pkg="@acme/legacy",
+                sources=("npm",),
+            )
+        )
+
+    # Simulate an existing v1.0.x DB (user_version = 0): opening upgrades to 1 preserving rows.
+    conn_legacy = sqlite3.connect(db_path)
+    try:
+        conn_legacy.execute("PRAGMA user_version = 0")
+        conn_legacy.commit()
+    finally:
+        conn_legacy.close()
+
+    with ObservatoryStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+        assert [t.canonical_id for t in store.list_targets()] == ["npm:@acme/legacy"]
+
+    # Re-opening an already-versioned database preserves user_version without error.
+    with ObservatoryStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+
+    # Simulating a database written by a future incompatible VetLock version fails clearly
+    # BEFORE mutating journal_mode to WAL and releases the file handle cleanly.
+    future_db = tmp_path / "future.db"
+    conn = sqlite3.connect(future_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(ValueError, match="newer than supported version"):
+        ObservatoryStore(future_db)
+
+    assert not Path(f"{future_db}-wal").exists()
+    future_db.unlink()

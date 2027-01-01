@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vetlock.dev/schemas/evaluation-manifest-v1.json",
+  "title": "VetLock Detection Evaluation Dataset Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "dataset_id",
+    "dataset_version",
+    "created_at",
+    "license",
+    "provenance",
+    "samples"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "dataset_id": { "type": "string", "minLength": 1 },
+    "dataset_version": { "type": "string", "minLength": 1 },
+    "created_at": { "type": "string", "minLength": 1 },
+    "license": { "type": "string", "minLength": 1 },
+    "provenance": { "type": "string", "minLength": 1 },
+    "notes": { "type": "string" },
+    "samples": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "sample_id",
+          "artifact_type",
+          "label",
+          "split",
+          "relative_path",
+          "sha256",
+          "provenance",
+          "license",
+          "reviewer_id",
+          "reviewed_at"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "sample_id": { "type": "string", "minLength": 1 },
+          "artifact_type": { "enum": ["mcp_schema", "skill_markdown"] },
+          "label": { "enum": ["benign", "adverse"] },
+          "split": { "enum": ["dev", "eval"] },
+          "relative_path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "provenance": { "type": "string", "minLength": 1 },
+          "license": { "type": "string", "minLength": 1 },
+          "reviewer_id": { "type": "string", "minLength": 1 },
+          "reviewed_at": { "type": "string", "minLength": 1 },
+          "rule_categories": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

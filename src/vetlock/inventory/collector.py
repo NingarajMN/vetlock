@@ -568,11 +568,23 @@ def _build_server_entry(
     cfg: ServerConfig,
     *,
     verify_signatures: bool,
+    source_hash_cache: dict[Path, str | None] | None = None,
+    binary_resolve_cache: dict[tuple[str, Path | None], Path | None] | None = None,
+    binary_sig_cache: dict[Path, BinarySignatureInfo] | None = None,
 ) -> InventoryServerEntry:
-    source_sha256, _size, _err = _sha256_regular_file(
-        cfg.source,
-        max_bytes=MAX_CONFIG_FILE_BYTES,
-    )
+    # Use symlink-preserving abspath as cache key so O_NOFOLLOW symlink refusal
+    # never conflates a symlink with its target regular file.
+    source_cache_key = Path(os.path.abspath(cfg.source))
+    if source_hash_cache is not None and source_cache_key in source_hash_cache:
+        source_sha256 = source_hash_cache[source_cache_key]
+    else:
+        source_sha256, _size, _err = _sha256_regular_file(
+            cfg.source,
+            max_bytes=MAX_CONFIG_FILE_BYTES,
+        )
+        if source_hash_cache is not None:
+            source_hash_cache[source_cache_key] = source_sha256
+
     redacted_command = redact_text(cfg.command) if cfg.command is not None else None
     redacted_args = tuple(redact_text(arg) for arg in cfg.args)
     env_keys = tuple(sorted(redact_text(k) for k in cfg.env))
@@ -582,7 +594,14 @@ def _build_server_entry(
     binary_sig: BinarySignatureInfo | None = None
     if cfg.transport == "stdio" and cfg.command:
         base_dir = cfg.source.parent if cfg.source else None
-        resolved = resolve_stdio_binary(cfg.command, base_dir=base_dir)
+        resolve_key = (cfg.command, base_dir)
+        if binary_resolve_cache is not None and resolve_key in binary_resolve_cache:
+            resolved = binary_resolve_cache[resolve_key]
+        else:
+            resolved = resolve_stdio_binary(cfg.command, base_dir=base_dir)
+            if binary_resolve_cache is not None:
+                binary_resolve_cache[resolve_key] = resolved
+
         if resolved is None:
             binary_sig = BinarySignatureInfo(
                 resolved_path=None,
@@ -592,11 +611,15 @@ def _build_server_entry(
                 status="not_found",
                 detail="Command binary could not be resolved",
             )
+        elif binary_sig_cache is not None and resolved in binary_sig_cache:
+            binary_sig = binary_sig_cache[resolved]
         else:
             binary_sig = inspect_binary_signature(
                 resolved,
                 allow_os_tools=verify_signatures,
             )
+            if binary_sig_cache is not None:
+                binary_sig_cache[resolved] = binary_sig
 
     return InventoryServerEntry(
         client=cfg.client,
@@ -710,6 +733,9 @@ def _collect_user_inventory(
     verify_signatures: bool,
     include_skills: bool,
     discoverers: Sequence[type[AgentDiscoverer]],
+    source_hash_cache: dict[Path, str | None] | None = None,
+    binary_resolve_cache: dict[tuple[str, Path | None], Path | None] | None = None,
+    binary_sig_cache: dict[Path, BinarySignatureInfo] | None = None,
 ) -> UserInventoryReport:
     own_home = is_own_home(home)
     servers: list[InventoryServerEntry] = []
@@ -759,6 +785,9 @@ def _collect_user_inventory(
                     _build_server_entry(
                         cfg,
                         verify_signatures=verify_signatures,
+                        source_hash_cache=source_hash_cache,
+                        binary_resolve_cache=binary_resolve_cache,
+                        binary_sig_cache=binary_sig_cache,
                     )
                 )
 
@@ -810,6 +839,9 @@ def collect_fleet_inventory(
 
     user_reports: list[UserInventoryReport] = []
     top_errors: list[str] = []
+    source_hash_cache: dict[Path, str | None] = {}
+    binary_resolve_cache: dict[tuple[str, Path | None], Path | None] = {}
+    binary_sig_cache: dict[Path, BinarySignatureInfo] = {}
 
     for username, home in targets.items():
         try:
@@ -820,6 +852,9 @@ def collect_fleet_inventory(
                     verify_signatures=verify_signatures,
                     include_skills=include_skills,
                     discoverers=DEFAULT_DISCOVERERS,
+                    source_hash_cache=source_hash_cache,
+                    binary_resolve_cache=binary_resolve_cache,
+                    binary_sig_cache=binary_sig_cache,
                 )
             )
         except Exception as exc:
