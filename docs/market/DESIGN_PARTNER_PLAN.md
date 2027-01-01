@@ -45,7 +45,7 @@ This plan defines the concrete, disciplined funnel from **20 customer discovery 
 
 ## Stage 4 — First Paying Customer (Weeks 19–24)
 
-- **Conversion Path:** Present a clean annual self-hosted Team or Enterprise agreement to pilots that achieved all 4 mutual success criteria, testing our pricing hypotheses (`\$10/user/mo` Team vs `\$20–\$30/user/mo` Enterprise).
+- **Conversion Path:** Present a clean annual self-hosted Team or Enterprise agreement to pilots that achieved all 4 mutual success criteria, testing our pricing hypotheses (`$10/user/mo` Team vs `$20–$30/user/mo` Enterprise).
 - **Commercial Validation Criteria:**
   - First signed paid invoice (or formal paid annual PO) without custom one-off consulting bloat.
   - Documented repeatable sales cycle length, security questionnaire blockers, and actual realized price per seat to calibrate subsequent scaling investments.

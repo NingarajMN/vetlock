@@ -53,4 +53,4 @@ Before building the Phase 4 Local Dashboard or Phase 5 Enterprise Control Plane,
 | Prospects confirming multi-IDE MCP/skill governance as an active 2027 priority | `>= 12 / 20` | `0` |
 | Prospects requiring offline/self-hosted (rejecting cloud-upload scanners) | `>= 10 / 20` | `0` |
 | Prospects committing to test open-source CLI in staging | `>= 5` | `0` |
-| Prospects indicating budget authority for `\$10–\$30/user/mo` governance | `>= 5` | `0` |
+| Prospects indicating budget authority for `$10–$30/user/mo` governance | `>= 5` | `0` |

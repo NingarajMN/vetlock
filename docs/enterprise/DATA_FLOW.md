@@ -46,7 +46,7 @@ sequenceDiagram
 | MCP server env var **key names** & HTTP header **key names** | Yes | Yes (if enrolled) | Yes |
 | Config file SHA-256, stdio binary SHA-256 & OS signer subject | Yes | Yes (if enrolled) | Yes |
 | Skill/rule file relative path, SHA-256, byte size, companion count | Yes | Yes (if enrolled) | Yes |
-| Finding rule IDs (`VL001`–`VL603`), severities, redacted messages, fingerprints | Yes | Yes (if enrolled) | Yes |
+| Finding rule IDs (`VL001`–`VL603`, `VL_DRIFT_*`), severities, redacted messages, fingerprints | Yes | Yes (if enrolled) | Yes |
 | **Source code files** | **No** | **NEVER** | **NEVER** |
 | **Prompt / chat / conversation history** | **No** | **NEVER** | **NEVER** |
 | **`SKILL.md` / `.cursorrules` raw file content** | Local scan only | **NEVER** | **NEVER** |

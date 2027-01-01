@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting a bug! For suspected security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+        Thank you for reporting a bug! For suspected security vulnerabilities, please follow [SECURITY.md](https://github.com/NingarajMN/vetlock/blob/main/SECURITY.md) instead of opening a public issue.
         **Never paste real API keys, tokens, or confidential source code.**
   - type: input
     id: version

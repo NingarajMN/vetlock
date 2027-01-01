@@ -18,7 +18,7 @@ VetLock (`v1.2.0`) provides deep CLI coverage across offline scanning, cryptogra
 
 ## 2. Product Vision & Non-Negotiable Constraints
 
-**Vision:** Provide an enterprise-grade, **100% local, offline-capable web UI** (`vetlock ui` / `vetlock dashboard`) that visualizes and orchestrates VetLock's existing Python engine on `127.0.0.1` without ever requiring a cloud account or transmitting local data.
+**Vision:** Provide an enterprise-grade, **100% local, offline-capable web UI** (`vetlock ui`) that visualizes and orchestrates VetLock's existing Python engine on `127.0.0.1` without ever requiring a cloud account or transmitting local data.
 
 ### Mandatory Invariants
 1. **Local-first & offline-capable:** Must work completely offline in air-gapped environments (bundled static frontend assets; zero external CDN fonts, icons, or scripts).
@@ -62,7 +62,7 @@ Searchable, filterable inventory of discovered AI clients, MCP servers, stdio bi
 History of local scan runs stored in SQLite, trigger button for offline scans (with workspace selector), live status indicator, exact `CoverageStats`, warnings, errors (`VL_E001`–`VL_E009`), and side-by-side run diffing.
 
 ### 4.4 Findings
-Filterable table by severity, rule ID (`VL001`–`VL603`), client, target, and status; detail drawer displaying redacted evidence, source file path, deterministic fingerprint, and built-in remediation steps from `vetlock.report.RULE_CATALOG`.
+Filterable table by severity, rule ID (`VL001`–`VL603`, `VL_DRIFT_*`), client, target, and status; detail drawer displaying redacted evidence, source file path, deterministic fingerprint, and built-in remediation steps from `vetlock.report.RULE_CATALOG`.
 
 ### 4.5 Policies
 Inspect loaded `vetlock.yaml` (local or MDM `PolicyPath`), run offline `evaluate_policy()`, preview cross-IDE compilation (`claude-code`, `copilot`, `cursor`) and compatibility matrix (`supported`/`partial`/`unsupported`/`requires_admin_deployment`) via `compile_policy()`.
@@ -71,7 +71,7 @@ Inspect loaded `vetlock.yaml` (local or MDM `PolicyPath`), run offline `evaluate
 Browse locally cached Observatory SQLite targets (`~/.vetlock/observatory.db`) or local `index.json` feeds: Grades `A`–`F` and honest `U` (`UNRATED`, `score: null`), freshness status (`fresh`/`stale`/`expired`/`never_polled`), confidence levels, and longitudinal `drift_events`.
 
 ### 4.7 Configuration History
-Chronological timeline of `pins.json` baselines, config SHA-256 snapshots across runs, and detected mutations (`VL301`–`VL305`), allowing side-by-side metadata diffs without storing raw secrets.
+Chronological timeline of `pins.json` baselines, config SHA-256 snapshots across runs, and detected mutations (`VL300`–`VL305`), allowing side-by-side metadata diffs without storing raw secrets.
 
 ### 4.8 Guard Status
 Read-only status view of `vetlock guard status` across Claude Code, Cursor, Codex, and Copilot (user & `--managed` scopes), active MDM `PolicyPath`/`FailMode` provenance, and recent redacted `--audit-log` JSONL events (opt-in install/uninstall actions require explicit confirmation dialog).

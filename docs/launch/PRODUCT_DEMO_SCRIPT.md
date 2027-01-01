@@ -32,7 +32,7 @@ vetlock policy check examples/vetlock-starter.yaml --config examples/mcp-sample.
 *Narration:* "One YAML policy generates validated native files for Claude Code, Copilot, and Cursor, and explicitly flags every control that a given IDE cannot enforce natively so security teams never assume false protection."
 
 ## Scene 4 — Zero-Source-Code Fleet Inventory & Guard Hooks (45 seconds)
-Show privacy-preserving inventory metadata and local guard hook status:
+Show privacy-preserving inventory metadata and local guard hook status *(presenter note: run `vetlock inventory collect --json` inside an isolated demo profile when recording screen demos so local host usernames or directory paths are not exposed on camera)*:
 
 ```bash
 vetlock inventory collect --json

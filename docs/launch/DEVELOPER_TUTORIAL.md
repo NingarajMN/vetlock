@@ -59,7 +59,7 @@ Future runs of `vetlock scan` diff against `~/.vetlock/pins.json` read-only and 
    ```bash
    vetlock policy check vetlock.yaml --config examples/mcp-sample.json --no-skills --ci
    ```
-3. Copy [examples/github-actions-vetlock.yml](../../examples/github-actions-vetlock.yml) to `.github/workflows/vetlock.yml` to run offline SARIF 2.1.0 gating on every pull request.
+3. Copy [examples/github-actions-vetlock.yml](../../examples/github-actions-vetlock.yml) to `.github/workflows/vetlock.yml` to run offline `vetlock scan --sarif --ci --fail-on high` gating on every pull request. To also enforce your repository `vetlock.yaml` policy in CI, add a workflow step running `vetlock policy check vetlock.yaml --sarif --ci`.
 
 ## Step 6: Optional — Install Local Offline Guard Hooks
 

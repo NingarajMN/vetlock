@@ -11,7 +11,7 @@
 |---|---|---|---|
 | **Pricing Hypothesis** | **Free (\$0)** | **\$10 / user / month** *(unvalidated)* | **\$20–\$30 / user / month** *(unvalidated)* |
 | **License** | Apache-2.0 | Commercial (source-available / proprietary add-on) | Commercial (annual contract / self-hosted license) |
-| Local offline scanning (`vetlock scan`, `VL001`–`VL603`) | Included | Included | Included |
+| Local offline scanning (`vetlock scan`: `VL001`–`VL305`, `VL601`–`VL603`; `policy check`: `VL401`–`VL404`; `sandbox`: `VL501`–`VL505`; `observatory`: `VL_DRIFT_*`) | Included | Included | Included |
 | CLI, `vetlock explain`, `vetlock pin`, SARIF & JSON reports | Included | Included | Included |
 | Local cross-IDE policy compiler & CI `policy check` | Included | Included | Included |
 | Local offline guard hooks (`vetlock guard`) | Included | Included | Included |
@@ -30,16 +30,16 @@
 
 ## 2. Commercial Rationale Behind Pricing Hypotheses
 
-- **Benchmark Context:** Snyk Team lists at `\$25 / contributing developer / month` (with Enterprise AI/Evo custom credit-based quotes); Cisco AI Defense and Microsoft E5 security suites are custom enterprise contracts.
-- **Hypothesis 1 (Team @ `\$10 / user / month`):** Low enough for an Engineering Manager or AppSec Lead at a 50–150 engineer startup (`\$500–\$1,500/mo`) to expense or approve without a multi-quarter enterprise RFP.
-- **Hypothesis 2 (Enterprise @ `\$20–\$30 / user / month`):** For a 300-engineer regulated org (`\$72k–\$108k ARR`), self-hosted VPC deployment + SSO/RBAC + SIEM + compliance reporting fits standard mid-market AppSec line-item budgets while remaining materially below bundled Fortune-500 AI defense suites.
+- **Benchmark Context:** Snyk Team lists at `$25 / contributing developer / month` (with Enterprise AI/Evo custom credit-based quotes); Cisco AI Defense and Microsoft E5 security suites are custom enterprise contracts.
+- **Hypothesis 1 (Team @ `$10 / user / month`):** Low enough for an Engineering Manager or AppSec Lead at a 50–150 engineer startup (`$500–$1,500/mo`) to expense or approve without a multi-quarter enterprise RFP.
+- **Hypothesis 2 (Enterprise @ `$20–$30 / user / month`):** For a 300-engineer regulated org (`$72k–$108k ARR`), self-hosted VPC deployment + SSO/RBAC + SIEM + compliance reporting fits standard mid-market AppSec line-item budgets while remaining materially below bundled Fortune-500 AI defense suites.
 - **Hypothesis 3 (Buyer-Aligned Value Metric):** Per-active-developer seat (matching Snyk/Cursor/Copilot seat mental models) is easier for security leaders to forecast than opaque credit/scan-volume metering.
 
 ---
 
 ## 3. Risks & Validation Questions for Pricing
 
-1. **Will teams pay `\$10/seat/mo` just for centralized inventory & policy sync if the Apache-2.0 CLI + GitHub Actions SARIF is already free?** Must validate whether fleet-wide laptop visibility + MDM policy sync + audit reporting clears the paid threshold.
+1. **Will teams pay `$10/seat/mo` just for centralized inventory & policy sync if the Apache-2.0 CLI + GitHub Actions SARIF is already free?** Must validate whether fleet-wide laptop visibility + MDM policy sync + audit reporting clears the paid threshold.
 2. **Self-hosted Team vs. Enterprise split:** Many 50–150 person security-conscious startups may insist on self-hosting even at the Team tier — interviews must test whether self-hosting belongs in Team or Enterprise.
 3. **Seat definition edge cases:** Clarify active developers with enrolled endpoints vs. total Git committers vs. total company headcount.
 
