@@ -13,6 +13,7 @@ __pycache__/
 htmlcov/
 dist/
 build/
+node_modules/
 *.egg-info/
 *.egg
 .eggs/

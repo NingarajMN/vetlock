@@ -1,10 +1,10 @@
 # VetLock — Project Status Tracker
 
-- **Phase:** Phases 0–3 (`v1.0.1`, `v1.1.0`, `v1.2.0` — `PASS`, merged & tagged on `main`) + Phases 4–7 (`docs/product/*`, `docs/enterprise/*`, `docs/market/*`, `docs/launch/*`, `.github` community templates & `SUPPORT.md` — `IN_PROGRESS` pending PR #16 review & CI)
-- **Version:** `1.2.0` (shipped on `main` @ `b4d8259`, tag `v1.2.0`; strategy/design/launch branch `docs/phases-4-7-strategy-launch` makes zero breaking CLI or runtime code changes)
-- **Branch:** `docs/phases-4-7-strategy-launch` (branched from `main` @ `b4d8259` / `v1.2.0`)
-- **Objective:** Deliver complete, evidence-grounded design specifications for Phase 4 (Local Dashboard `v1.3.0`), Phase 5 (Enterprise Control Plane roadmap), Phase 6 (Competitive Research & Open-Core Validation), and Phase 7 (Open-Source Launch Templates & Draft Collateral) without implementing unapproved code or publishing externally.
-- **Status:** `IN_PROGRESS` (`4/5` Phases 4–7 workstreams complete; final link verification, internal review & PR #16 CI pending)
+- **Phase:** Phase 4 Local Dashboard (`v1.3.0`) implementation on `feat/v1.3.0-local-dashboard` (built on top of Phases 0–3 `v1.0.1`–`v1.2.0` + Phases 4–7 strategy/launch specs)
+- **Version:** `1.3.0` (RC on `feat/v1.3.0-local-dashboard`)
+- **Branch:** `feat/v1.3.0-local-dashboard`
+- **Objective:** Deliver the 100% local, offline-capable `vetlock ui` FastAPI + React/TypeScript/Vite/Tailwind dashboard per `docs/product/IMPLEMENTATION_PLAN.md` (Milestones 1–5) with zero duplicated security logic, zero external network requests, and strict localhost security hardening.
+- **Status:** `IN_PROGRESS` (Milestones 1–5 implemented & verified locally; PR CI verification pending)
 - **Progress:** Phase 0 (`PASS`); Phase 1 `v1.0.1` (`PASS`, 7/7 3-OS CI `53113797641`, tagged); Phase 2 `v1.1.0` (`PASS`, 7/7 3-OS CI `53123018959`, tagged); Phase 3 `v1.2.0` (`PASS`, merged PR #15 `b4d8259`, 7/7 3-OS CI `53126667071`, tagged); Phases 4–7 (`4/5` complete, `1/5` `VL-026` `IN_PROGRESS` pending PR #16 CI)
 
 ## Phases 4–7 Task Checklist

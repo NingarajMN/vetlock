@@ -99,6 +99,7 @@ jobs:
           /tmp/vetlock-fresh-venv/bin/vetlock --help
           /tmp/vetlock-fresh-venv/bin/vetlock scan --schema-file tests/fixtures/corpus/mcp/benign/filesystem.json --json > /tmp/smoke-scan.json
           /tmp/vetlock-fresh-venv/bin/python -c "import json; d = json.load(open('/tmp/smoke-scan.json')); assert d['findings'] == [], d"
+          /tmp/vetlock-fresh-venv/bin/python -c "import zipfile, glob; whl = glob.glob('dist/*.whl')[0]; names = zipfile.ZipFile(whl).namelist(); assert 'vetlock/dashboard/static/index.html' in names, names"
           /tmp/vetlock-fresh-venv/bin/python -m pip uninstall -y vetlock
 
       - name: Upload distribution artifacts
@@ -111,6 +112,26 @@ jobs:
             SHA256SUMS.txt
           retention-days: 7
           if-no-files-found: warn
+
+  dashboard-web:
+    name: Dashboard Frontend (TypeScript + Vitest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/dashboard-web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/dashboard-web
+        run: npm ci
+      - name: Typecheck and run Vitest
+        working-directory: apps/dashboard-web
+        run: |
+          npm run typecheck
+          npm test
 
   cross-platform:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
