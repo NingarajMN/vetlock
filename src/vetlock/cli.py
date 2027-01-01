@@ -292,6 +292,8 @@ def _discover_targets(
     skills_dir: list[Path] | None,
     no_configs: bool,
     no_skills: bool,
+    home: Path | None = None,
+    cwd: Path | None = None,
 ) -> tuple[
     list[ServerConfig],
     list[SchemaSnapshot],
@@ -299,7 +301,11 @@ def _discover_targets(
     list[TargetError],
     list[str],
 ]:
-    """Discover MCP configs, schema snapshots, and skills using explicit or host mode."""
+    """Discover MCP configs, schema snapshots, and skills using explicit or host mode.
+
+    ``home``/``cwd`` default to the current user's home and working directory; the local
+    dashboard passes an explicit workspace directory as ``cwd``.
+    """
     explicit_configs = config or []
     explicit_schemas = schema_file or []
     explicit_skills = skills_dir or []
@@ -331,8 +337,8 @@ def _discover_targets(
                 skills.extend(loaded_skills)
                 errors.extend(skill_errors)
     else:
-        home = Path.home()
-        cwd = Path.cwd()
+        home = home if home is not None else Path.home()
+        cwd = cwd if cwd is not None else Path.cwd()
         if not no_configs:
             from vetlock.agents import discover_all_agents
 
@@ -3033,4 +3039,91 @@ def explain(
     console.print(
         Text(_console_safe(f"Remediation: {meta['remediation']}"), style="green"),
         soft_wrap=True,
+    )
+
+
+@app.command(
+    "ui",
+    help="Launch the offline-first local web dashboard (requires vetlock[ui]).",
+    epilog="Example: vetlock ui --port 8765 --no-open",
+)
+def ui(
+    host: Annotated[
+        str,
+        typer.Option(
+            "--host",
+            help="Bind address (must be loopback by default; 127.0.0.1).",
+        ),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="TCP port for the local dashboard."),
+    ] = 8765,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Do not automatically open the browser."),
+    ] = False,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--data-dir",
+            help="Directory holding dashboard.db (defaults to ~/.vetlock).",
+        ),
+    ] = None,
+    workspace: Annotated[
+        Path | None,
+        typer.Option(
+            "--workspace",
+            help="Default workspace directory for offline scans.",
+        ),
+    ] = None,
+    allow_non_loopback: Annotated[
+        bool,
+        typer.Option(
+            "--allow-non-loopback",
+            help="Explicitly allow binding to a non-loopback address (not recommended).",
+        ),
+    ] = False,
+) -> None:
+    """Start the local, offline-only VetLock dashboard on 127.0.0.1."""
+    try:
+        import uvicorn
+
+        from vetlock.dashboard.app import create_app, is_loopback_host
+        from vetlock.dashboard.services import DashboardConfig
+    except ImportError:
+        typer.echo(
+            "Error: 'vetlock ui' requires the optional [ui] extra: pip install 'vetlock[ui]'",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+
+    if not is_loopback_host(host) and not allow_non_loopback:
+        typer.echo(
+            redact_text(
+                f"Error: refusing to bind dashboard to non-loopback address {host!r}. "
+                "Use 127.0.0.1 or pass --allow-non-loopback explicitly."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    cfg = DashboardConfig(
+        data_dir=data_dir if data_dir is not None else Path.home() / ".vetlock",
+        cwd=workspace.resolve() if workspace is not None else Path.cwd(),
+    )
+    dashboard_app = create_app(cfg, bind_host=host, bind_port=port)
+    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{display_host}:{port}/"
+    typer.echo(f"VetLock Local Dashboard listening at {url} (offline mode, zero telemetry)")
+    if not no_open:
+        import webbrowser
+
+        webbrowser.open(url)
+    uvicorn.run(
+        dashboard_app,
+        host=host,
+        port=port,
+        server_header=False,
+        log_level="warning",
     )

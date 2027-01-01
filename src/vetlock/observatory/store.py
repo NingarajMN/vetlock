@@ -8,6 +8,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
 
+from vetlock.atomic_io import os_is_symlink
 from vetlock.models import Severity
 from vetlock.observatory.models import (
     DriftEvent,
@@ -131,8 +132,15 @@ def _redact_tools_json(tools_json: str) -> str:
 class ObservatoryStore:
     """Append-only SQLite WAL store for observatory targets, snapshots, and drift events."""
 
-    def __init__(self, db_path: Path) -> None:
+    _conn: sqlite3.Connection
+
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         is_memory = str(db_path) == ":memory:"
+        if read_only:
+            if is_memory:
+                raise ValueError("read_only=True requires an on-disk observatory database path.")
+            self._init_read_only(db_path)
+            return
         if not is_memory:
             parent = db_path.parent
             parent_existed = parent.exists()
@@ -171,6 +179,34 @@ class ObservatoryStore:
             if current_version < SCHEMA_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 self._conn.commit()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _init_read_only(self, db_path: Path) -> None:
+        """Open an existing database strictly read-only (no create, migrate, or WAL toggle)."""
+        if os_is_symlink(db_path):
+            raise ValueError(
+                redact_text(f"Refusing to open symlinked observatory database: {db_path}")
+            )
+        if not db_path.is_file():
+            raise FileNotFoundError(
+                redact_text(f"Observatory database does not exist: {db_path}")
+            )
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        self._conn = sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT_MS / 1000.0)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            current_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if current_version != SCHEMA_VERSION:
+                raise ValueError(
+                    redact_text(
+                        f"Observatory database schema version {current_version} does not match "
+                        f"supported version {SCHEMA_VERSION}; open it once with the VetLock "
+                        f"CLI (or upgrade VetLock) before viewing {db_path} read-only."
+                    )
+                )
         except Exception:
             self._conn.close()
             raise
