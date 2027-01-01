@@ -4,7 +4,16 @@ All notable changes to VetLock are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] — 2027-01-01 (Release Candidate — Developer Experience)
+## [1.3.0] — 2027-01-01 (Release Candidate — Local Dashboard)
+
+### Added
+- Optional `[ui]` extra (`fastapi>=0.115`, `uvicorn>=0.32`) and `vetlock ui` CLI subcommand binding strictly to loopback (`127.0.0.1:8765`) by default.
+- Local-first, offline-capable FastAPI backend (`src/vetlock/dashboard/`) with strict `Host` DNS-rebinding defense, `Origin` CSRF validation, 256-bit per-session `X-VetLock-Token` header / `SameSite=Strict` cookie auth, strict offline CSP headers, centralized `vetlock.redaction` on all responses and SQLite persistence, and thread-safe WAL `DashboardStore` (`0o600`, `busy_timeout=5000`, `user_version=1` fail-closed).
+- Read-only `ObservatoryStore(..., read_only=True)` mode for safe Trust Registry browsing without creating or migrating databases.
+- Offline-bundled React 19 + TypeScript (`strict: true`) + Vite + Tailwind CSS v4 frontend (`apps/dashboard-web/`, bundled into `src/vetlock/dashboard/static/`) implementing all 10 PRD sections (Overview, AI Inventory, Scan Results, Findings + Remediation Drawer, Policies + Cross-IDE Compatibility Matrix, Trust Registry, Config History, Guard Status, Reports, Settings) with Light/Dark/System themes, WCAG 2.1 AA semantics, keyboard navigation, and zero external network requests.
+- Automated backend (`tests/test_dashboard.py`) and frontend (`apps/dashboard-web/src/App.test.tsx`) test suites plus GitHub Actions `dashboard-web` CI job and wheel static-asset verification.
+
+## [1.2.0] — 2027-01-01 (Released — Developer Experience)
 
 ### Added
 - Built-in offline rule & remediation browser (`vetlock explain [RULE_ID] [--json]`) covering all 33 VetLock rules (`VL001`–`VL603` and `VL_DRIFT_*`), plus `-V` short alias for `--version`.

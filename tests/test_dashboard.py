@@ -393,3 +393,15 @@ def test_cli_ui_refuses_non_loopback_by_default() -> None:
     result = runner.invoke(cli_app, ["ui", "--host", "0.0.0.0", "--no-open"])
     assert result.exit_code == 2
     assert "non-loopback" in result.output.lower()
+
+
+def test_bundled_static_assets_served_offline_with_zero_external_urls(tmp_path: Path) -> None:
+    client, _ws, _data = _make_client(tmp_path)
+    with client:
+        resp = client.get("/")
+        assert resp.status_code == 200
+        body = resp.text
+        assert f'content="{_TOKEN}"' in body
+        assert "http://" not in body
+        assert "https://" not in body
+        assert "/assets/" in body
