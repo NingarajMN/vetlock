@@ -38,6 +38,7 @@ $env:COVERAGE_CORE = "pytrace"
 - **`VL_E005` (`parse_error`):** Fix syntax errors in the reported JSON/JSONC/YAML/TOML config or schema file.
 - **`VL_E006` (`network_blocked`):** Remote HTTP destination was blocked by `net_security.py` (SSRF, plaintext `http://`, or private IP).
 - **`VL_E007` (`store_load_error`):** Inspect or regenerate a corrupt `~/.vetlock/pins.json` or Trust Registry feed (`vetlock scan` never mutates `pins.json`; re-run `vetlock pin` after reviewing targets, or pass `--no-pins`).
+- **`VL_E008` (`partial_capability`):** Live MCP server returned partial capabilities (e.g., `prompts/list` or `resources/list` failed or hit pagination/item caps); inspect server logs or narrow scope.
 - **`VL_E009` (`user_declined`):** In non-interactive CI with `--connect`, explicitly approve target execution with `--yes --server <name>` (or omit `--connect` for offline scanning).
 
 ---
@@ -104,9 +105,9 @@ python -m pip install ".[live]"
 
 ## 8. `vetlock guard install` Refuses Codex `requirements.toml`
 
-**Symptom:** `GuardInstallError` reporting malformed or unsupported inline-table layout in `requirements.toml`.
+**Symptom:** `vetlock guard install --client codex --managed` reports `action="error"` (`GuardTomlError`) with exit code `1` for malformed or unsupported inline-table layout in `requirements.toml`.
 
-**Cause:** VetLock's byte-preserving TOML editor (`src/vetlock/guard/toml_editor.py`) intentionally aborts without modifying `requirements.toml` rather than risking corruption of administrator-authored TOML structures.
+**Cause:** VetLock's byte-preserving TOML editor (`src/vetlock/guard/toml_editor.py`) raises `GuardTomlError` (captured by `install_hooks()` into a structured error result) and intentionally aborts without modifying `requirements.toml` rather than risking corruption of administrator-authored TOML structures.
 
 **Fix:** Validate `requirements.toml` syntax (`python -c "import tomllib; tomllib.load(open('requirements.toml', 'rb'))"`) and ensure `[hooks]` is formatted as a standard TOML table rather than an inline table.
 

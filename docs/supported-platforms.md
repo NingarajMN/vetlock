@@ -16,11 +16,11 @@ This document records the operating systems, Python versions, optional runtimes,
 
 ## 2. Operating System Support Matrix
 
-| Platform | Core CLI, Scanner, Pin, Policy, Guard, Inventory | `--runtime local` Sandbox | `--runtime gvisor` Sandbox | OS Binary Signature Check (`--verify-signatures`) | Verified CI Status (`v1.1.0` / `v1.2.0`) |
+| Platform | Core CLI, Scanner, Pin, Policy, Guard, Inventory | `--runtime local` Sandbox | `--runtime gvisor` Sandbox | OS Binary Signature Check (`--verify-signatures`) | Latest Verified CI Status (`v1.1.0`; `v1.2.0` RC pending PR #15 CI) |
 |---|---|---|---|---|---|
-| **Linux (Ubuntu / x86_64)** | Supported | Supported (`process_only`) | Supported (requires rootless Docker + `runsc`) | SHA-256 only (`unverified` for ELF) | **`PASS`** (`53123018959` & `53119544118`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `872 passed`, `91.98%` stmts / `90%` combined `--cov-branch`, `package-verify`; live `runsc` `BLOCKED`) |
-| **Windows 10 / 11 (x64)** | Supported (including paths `>260` chars via `atomic_io.py` without OS registry changes) | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (Windows Authenticode via PowerShell) | **`PASS`** (`53123018959`: Python `3.12` & `3.13` `ruff`, `mypy --strict`, pytest; local Python `3.15` `870+` passed, `92.10%` stmts / `85.16%` branches; local `mypy` blocked by host WDAC) |
-| **macOS (Apple Silicon / Intel)** | Supported | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (`/usr/bin/codesign --verify --strict`) | **`PASS`** on `v1.0.1` (`53113797641`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`); `v1.1.0` macOS tag CI queued (`53123018959`) |
+| **Linux (Ubuntu / x86_64)** | Supported | Supported (`process_only`) | Supported (requires rootless Docker + `runsc`) | SHA-256 only (`unverified` for ELF) | **`PASS` on `v1.1.0`** (`53123018959` & `53119544118`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `872 passed`, `91.98%` stmts / `90%` combined `--cov-branch`, `package-verify`; live `runsc` `BLOCKED`; `v1.2.0` RC pending PR #15 CI) |
+| **Windows 10 / 11 (x64)** | Supported (including paths `>260` chars via `atomic_io.py` without OS registry changes) | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (Windows Authenticode via PowerShell) | **`PASS` on `v1.1.0`** (`53123018959`: Python `3.12` & `3.13` `ruff`, `mypy --strict`, pytest; local Python `3.15` `870+` passed, `92.10%` stmts / `85.16%` branches; local `mypy` blocked by host WDAC) |
+| **macOS (Apple Silicon / Intel)** | Supported | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (`/usr/bin/codesign --verify --strict`) | **`PASS` on `v1.1.0`** (`53123018959`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, pytest; 7/7 3-OS matrix green) |
 
 ---
 

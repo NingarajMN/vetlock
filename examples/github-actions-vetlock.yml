@@ -26,17 +26,23 @@ jobs:
       - name: Install VetLock
         run: |
           python -m pip install --upgrade pip
-          # Install from an internal wheel mirror, release artifact, or pinned Git ref:
+          # Install from an internal wheel mirror, release artifact, or a pinned Git tag/SHA:
           python -m pip install "git+https://github.com/NingarajMN/vetlock.git@v1.2.0"
 
       - name: Run offline VetLock scan (SARIF 2.1.0)
         id: scan
         continue-on-error: true
         run: |
+          set +e
           vetlock scan --sarif --ci --fail-on high > vetlock.sarif
+          rc=$?
+          if [ -s vetlock.sarif ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('vetlock.sarif') != ''
+        if: always() && steps.scan.outputs.has_sarif == 'true'
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: vetlock.sarif

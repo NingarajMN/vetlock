@@ -15,9 +15,9 @@ vetlock [--version | -V] [--help] <command> [options]
 | Exit Code | Meaning | Triggered By |
 |---:|---|---|
 | `0` | **Clean / Success** | No findings meeting `--fail-on` threshold and no fatal errors; or non-`--ci` informational runs. |
-| `1` | **Security Findings / Policy Violation** | Findings at or above `--fail-on` under `--ci`; `policy compile --strict` with unsupported native controls; `pin` blocked by unresolved `HIGH`/`CRITICAL` findings without `--force`. |
-| `2` | **Usage / Configuration / Input Error** | Invalid CLI flags, unknown rule ID in `explain`, missing/invalid `vetlock.yaml`, invalid `--format`, or write failures. |
-| `3` | **Incomplete Scan / Target Failure** | Under `--ci`, one or more targets failed to parse, connect, consent, read `pins.json`, or timed out (`incomplete_scan: true`). Prevents failed scans from passing CI silently. |
+| `1` | **Security Findings / Policy Violation** | Findings at or above `--fail-on` under `--ci`; `policy compile --strict` with unsupported native controls; `policy check --verify-mdm-perms` permission findings; `pin` blocked by unresolved `HIGH`/`CRITICAL` findings without `--force`; `sandbox run` verdict `suspicious` or `malicious`; `guard install`/`uninstall`/`status` client error. |
+| `2` | **Usage / Configuration / Input Error** | Invalid CLI flags, unknown rule ID in `explain`, missing/invalid `vetlock.yaml`, zero discovered targets (`scan`, `policy check`, `pin`), missing optional `[live]` extra, invalid `--format`, `sandbox run` verdict `error` (`runtime_unavailable`), or file write failures. |
+| `3` | **Incomplete Scan / Target Failure** | Under `--ci` (`scan`, `policy check`, `observatory poll`), or during `vetlock pin`, when one or more targets fail to parse, connect, consent, read `pins.json`, or time out (`incomplete_scan: true`). Prevents failed scans from passing CI silently. |
 
 *Note on `vetlock guard eval`:* Defaults to `--exit-code-on-deny 0` so IDE hook runners parse the structured JSON `deny` decision on stdout cleanly; pass `--exit-code-on-deny 2` for hard exit-code blocking.
 
@@ -30,9 +30,9 @@ Run an offline static security scan (or explicit `--connect` / `--ml` scan) acro
 
 | Option | Default | Description |
 |---|---|---|
-| `--config PATH` | auto-discover | Explicit MCP config file to scan (repeatable). |
-| `--schema-file PATH` | none | Offline MCP tool schema JSON file or directory (repeatable). |
-| `--skills-dir PATH` | auto-discover | Extra skills/rules directory to scan (repeatable). |
+| `--config PATH` | auto-discover | Explicit MCP config file to scan (repeatable; disables auto-discovery). |
+| `--schema-file PATH` | none | Offline MCP tool schema JSON file or directory (repeatable; disables auto-discovery). |
+| `--skills-dir PATH` | auto-discover | Explicit skills/rules directory to scan (repeatable; passing any of `--config`, `--schema-file`, or `--skills-dir` disables automatic home/cwd discovery). |
 | `--no-configs` | `false` | Skip MCP configuration scanning. |
 | `--no-skills` | `false` | Skip skill and rule scanning. |
 | `--json` | `false` | Emit VetLock JSON v1 report to stdout. |
@@ -65,9 +65,9 @@ Explicitly approve and record cryptographic SHA-256 baselines for schemas, skill
 
 | Option | Default | Description |
 |---|---|---|
-| `--config PATH` | auto-discover | MCP config file to pin with `--connect`. |
-| `--schema-file PATH` | none | Offline MCP tool schema JSON file or directory (repeatable). |
-| `--skills-dir PATH` | auto-discover | Extra skills/rules directory (repeatable). |
+| `--config PATH` | auto-discover | Explicit MCP config file to pin with `--connect` (disables auto-discovery). |
+| `--schema-file PATH` | none | Offline MCP tool schema JSON file or directory (repeatable; disables auto-discovery). |
+| `--skills-dir PATH` | auto-discover | Explicit skills/rules directory to pin (repeatable; disables auto-discovery). |
 | `--no-configs` / `--no-skills` | `false` | Skip config or skill discovery. |
 | `--connect` | `false` | Connect to MCP servers to pin live `tools/list`. |
 | `--yes` / `--dangerously-run-mcp-servers` | `false` | Non-interactive consent for `--connect`. |
@@ -109,22 +109,22 @@ Evaluate local MCP configs, workspace skills, and optional MDM file permissions 
 ### `vetlock guard {install | uninstall | status | eval}`
 Offline-first managed agent hooks for `claude_code`, `cursor`, `codex`, and `copilot`.
 
-- **`vetlock guard install`**: `--client <name|all>` (repeatable), `--managed`, `--policy PATH`, `--pins PATH`, `--fail-mode {closed,open}`, `--no-backup`, `--home PATH`, `--managed-root PATH`, `--json`.
-- **`vetlock guard uninstall`**: `--client <name|all>`, `--managed`, `--no-backup`, `--home PATH`, `--managed-root PATH`, `--json`.
-- **`vetlock guard status`**: `--client <name|all>`, `--managed`, `--home PATH`, `--managed-root PATH`, `--json`.
+- **`vetlock guard install`**: `--client <name|all>` (repeatable), `--managed`, `--policy PATH`, `--pins PATH`, `--fail-mode {closed,open}`, `--no-backup`, `--json` (plus hidden testing overrides `--home PATH`, `--managed-root PATH`).
+- **`vetlock guard uninstall`**: `--client <name|all>`, `--managed`, `--no-backup`, `--json` (plus hidden testing overrides `--home PATH`, `--managed-root PATH`).
+- **`vetlock guard status`**: `--client <name|all>`, `--managed`, `--json` (plus hidden testing overrides `--home PATH`, `--managed-root PATH`).
 - **`vetlock guard eval`**: reads hook JSON from stdin offline (`--client`, `--event`, `--policy`, `--pins`, `--fail-mode`, `--require-pin`, `--audit-log`, `--timeout 5.0`, `--max-bytes 1048576`, `--exit-code-on-deny 0`).
 
 ---
 
 ### `vetlock inventory {collect | mdm-template}`
 - **`vetlock inventory collect`**: `--all-users`, `--out PATH`, `--verify-signatures`, `--sign-env VAR_NAME`, `--key-id ID`, `--json`.
-- **`vetlock inventory mdm-template`**: `--format {macos,intune,gpo}`, `--policy-path PATH`, `--fail-mode {closed,open}`, `--org-id ID`, `--out PATH`.
+- **`vetlock inventory mdm-template`**: `--format {macos,intune,gpo}` *(required)*, `--policy-path PATH`, `--fail-mode {closed,open}`, `--org-id ID`, `--out PATH`.
 
 ---
 
 ### `vetlock observatory {import | harvest | poll | diffs | export}`
-- **`vetlock observatory import <CATALOG_JSON>`**: `--source NAME`, `--db PATH`.
-- **`vetlock observatory harvest`**: `--source {official,smithery,glama}`, `--db PATH`, `--url URL`, `--max-pages 10`, `--timeout 15.0`, `--json`.
+- **`vetlock observatory import <CATALOG_JSON>`**: `--source NAME` *(required)*, `--db PATH`.
+- **`vetlock observatory harvest`**: `--source {official,smithery,glama}` *(required)*, `--db PATH`, `--url URL`, `--max-pages 10`, `--timeout 15.0`, `--json`.
 - **`vetlock observatory poll`**: `--db PATH`, `--opt-out-file PATH`, `--timeout 15.0`, `--concurrency 8`, `--json`, `--ci`.
 - **`vetlock observatory diffs`**: `--db PATH`, `--min-severity medium`, `--limit 100`, `--json`.
 - **`vetlock observatory export`**: `--db PATH`, `--out-dir registry-export`.
@@ -133,7 +133,7 @@ Offline-first managed agent hooks for `claude_code`, `cursor`, `codex`, and `cop
 
 ### `vetlock sandbox {extract-env | run}`
 - **`vetlock sandbox extract-env <PATH>`**: `--json` (emits synthetic honeytoken metadata only — never raw values).
-- **`vetlock sandbox run`**: `--cmd EXECUTABLE`, `--arg TEXT` (repeatable), `--workdir PATH`, `--runtime {local,gvisor}`, `--gvisor-image python:3.12-slim`, `--timeout 20.0`, `--invoke-tools`, `--no-invoke` (deprecated default), `--json`.
+- **`vetlock sandbox run`**: `--cmd EXECUTABLE` *(required)*, `--arg TEXT` (repeatable), `--workdir PATH`, `--runtime {local,gvisor}`, `--gvisor-image` / `--image` (`python:3.12-slim`), `--timeout 20.0`, `--invoke-tools`, `--no-invoke` (deprecated default), `--json`.
 
 ---
 
@@ -169,7 +169,7 @@ Offline-first managed agent hooks for `claude_code`, `cursor`, `codex`, and `cop
       "target_kind": "config",
       "path": "path/to/file.json",
       "message": "redacted error text",
-      "failure_code": "VL_E002",
+      "failure_code": "VL_E005",
       "is_failure": true
     }
   ],

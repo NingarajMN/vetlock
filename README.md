@@ -299,7 +299,16 @@ During `vetlock scan`:
 
 ### Global Options
 
-- `--version` — Show the VetLock version and exit.
+- `--version`, `-V` — Show the VetLock version and exit.
+
+### `vetlock explain [RULE_ID]`
+
+Inspect VetLock's built-in rule catalog and actionable remediation steps 100% offline.
+
+| Argument / Flag | Description |
+|---|---|
+| `RULE_ID` | Optional rule ID (e.g., `VL001`, `VL102`, `VL401`); omit to list all 33 rules. |
+| `--json` | Emit machine-readable JSON rule metadata and remediation to stdout. |
 
 ### `vetlock scan`
 
@@ -620,9 +629,10 @@ Key remaining boundaries:
 
 Planned progression:
 
-- **v0.4.0 – v1.2.0 (complete):** Longitudinal drift observatory + static trust registry export (v0.4), honeytoken behavioral sandbox (v0.5), live registry harvesters + Trust Registry CLI & Web UI (v0.6), security hardening (v0.7.0), honest Grade `U` trust scores (v0.7.1), full MCP protocol inspection & typed failure codes (v0.8.0), pluggable 9-client `AgentDiscoverer` registry (v0.8.1), offline-first managed agent hooks (v0.9.0), enterprise fleet inventory, MDM templates & rootless gVisor sandbox (v1.0.0), Windows long-path stabilization & MDM ingestion (v1.0.1), `92.1%`/`85.2%` coverage, SQLite hardening, evaluation governance & performance benchmarks (v1.1.0), and developer experience & complete documentation suite (v1.2.0). See [ROADMAP.md](ROADMAP.md) for planned Phases 4–7.
-- **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, fleet inventory aggregation, SOC 2 / ISO 42001 exports).
-- **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
+- **v0.4.0 – v1.2.0 (complete):** Longitudinal drift observatory + static trust registry export (v0.4), honeytoken behavioral sandbox (v0.5), live registry harvesters + Trust Registry CLI & Web UI (v0.6), security hardening (v0.7.0), honest Grade `U` trust scores (v0.7.1), full MCP protocol inspection & typed failure codes (v0.8.0), pluggable 9-client `AgentDiscoverer` registry (v0.8.1), offline-first managed agent hooks (v0.9.0), enterprise fleet inventory, MDM templates & rootless gVisor sandbox (v1.0.0), Windows long-path stabilization & MDM ingestion (v1.0.1), `92.1%`/`85.2%` coverage, SQLite hardening, evaluation governance & performance benchmarks (v1.1.0), and developer experience & complete documentation suite (v1.2.0).
+- **Phase 4 (Planned — Local-First Dashboard):** Offline-capable `127.0.0.1` React + TypeScript + FastAPI dashboard over existing VetLock modules and local SQLite (design spec next).
+- **Phase 5 (Planned — Enterprise Control Plane Architecture):** Modular-monolith self-hosted architecture for fleet inventory aggregation, RBAC, SSO, centralized policy distribution, and SIEM exports while keeping the CLI 100% offline-independent.
+- **Future Research:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment). See [ROADMAP.md](ROADMAP.md) for the full plan.
 
 See [docs/threat-model.md](docs/threat-model.md) for the complete roadmap, v0.7.0 controls, and remaining limitations.
 

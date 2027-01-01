@@ -2975,16 +2975,21 @@ def explain(
         console = Console()
         table = Table(title=f"VetLock Rule Catalog ({len(rules_list)} rules)")
         table.add_column("Rule ID", style="bold cyan", no_wrap=True)
-        table.add_column("Name", style="bold")
-        table.add_column("Description")
+        table.add_column("Name", style="bold", overflow="fold")
+        table.add_column("Description", overflow="fold")
         for item in rules_list:
-            table.add_row(item["rule_id"], item["name"], item["description"])
+            table.add_row(
+                _console_safe(item["rule_id"]),
+                _console_safe(item["name"]),
+                _console_safe(item["description"]),
+            )
         console.print(table)
         console.print(
             Text(
                 "Run 'vetlock explain <RULE_ID>' for detailed remediation steps.",
                 style="dim",
-            )
+            ),
+            soft_wrap=True,
         )
         return
 
@@ -3017,6 +3022,15 @@ def explain(
         return
 
     console = Console()
-    console.print(Text(f"{normalized} — {meta['name']}", style="bold cyan"))
-    console.print(Text(f"Description: {meta['shortDescription']}"))
-    console.print(Text(f"Remediation: {meta['remediation']}", style="green"))
+    console.print(
+        Text(_console_safe(f"{normalized} - {meta['name']}"), style="bold cyan"),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Description: {meta['shortDescription']}")),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Remediation: {meta['remediation']}"), style="green"),
+        soft_wrap=True,
+    )

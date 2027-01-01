@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Complete developer & governance documentation suite: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`, `docs/quickstart.md`, `docs/installation.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/cli-reference.md`, `docs/troubleshooting.md`, `docs/privacy.md`, `docs/known-limitations.md`, and `docs/migration-guide.md`.
 
 ### Changed
-- Streamlined `README.md` into a concise navigation hub with accurate `v1.2.0` positioning and links to all documentation guides.
+- Added a Documentation Map and `v1.2.0` quickstart links to `README.md` while keeping the full inline CLI reference aligned.
 - Aligned version references across `docs/supported-platforms.md`, `docs/release-process.md`, `docs/enterprise-deployment.md`, `docs/threat-model.md`, `docs/ide-compatibility-matrix.md`, `docs/evaluation-governance.md`, `docs/benchmark-methodology.md`, and `examples/vetlock.yaml`.
 
 ## [1.1.0] — 2027-01-01 (Released — Testing & Quality Engineering)

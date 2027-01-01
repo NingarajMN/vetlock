@@ -28,7 +28,7 @@ Each entry in `allow_mcp` or `deny_mcp` **must specify exactly one transport mat
 | `server_command` | `list[str] \| None` | Non-empty list of non-empty strings matching exact `[command, *args]` argv (e.g., `["npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2"]`). |
 | `server_name` | `str \| None` | Must match `^[a-zA-Z0-9._-]+$`. Note: prefer structural `server_url` or `server_command` matchers over user-chosen names. |
 | `cursor_name` | `str \| None` | Optional Cursor MCP server label used when compiling `cursor/permissions.json` (`<cursor_name>:<tool>`). |
-| `tools` | `list[str]` | Default `["*"]`. Tool-name glob allowlist/denylist (e.g., `["query_*", "describe_table"]`). Enforced in `vetlock policy check` and Cursor `permissions.json`; flagged as unsupported natively in Claude Code / Copilot under `vetlock policy compile --strict`. |
+| `tools` | `list[str]` | Default `["*"]`. Tool-name glob allowlist/denylist (e.g., `["query_*", "describe_table"]`). Enforced in `vetlock guard eval`, Cursor `permissions.json`, and Python API `evaluate_policy(..., tools_by_server=...)` (CLI `vetlock policy check` evaluates static configs/skills without live tool lists); flagged as unsupported natively in Claude Code / Copilot under `vetlock policy compile --strict`. |
 
 ### `SkillPolicy` Schema
 
@@ -85,5 +85,6 @@ VetLock intentionally uses minimal environment variables:
 |---|---|---|
 | `<NAME>` passed to `--sign-env <NAME>` | `vetlock inventory collect` | Supplies the HMAC-SHA256 signing key for canonical inventory bundles without exposing secrets in shell history or `argv`. |
 | `PROGRAMDATA` | `vetlock guard` (Windows) | Resolves Windows OS-level `--managed` hook paths (defaults to `C:\ProgramData`). |
+| `APPDATA` | `vetlock scan` / discovery (Windows) | Resolves roaming Windows IDE config directories (e.g., Claude Desktop / VS Code user configs). |
 | `SYSTEMDRIVE` | `vetlock inventory collect --all-users` (Windows) | Locates `C:\Users` root when enumerating local user profiles. |
 | `COVERAGE_CORE` | Local test runs on WDAC Windows | Set `COVERAGE_CORE=pytrace` when running `pytest --cov` if compiled C-tracer wheels are blocked by WDAC. |

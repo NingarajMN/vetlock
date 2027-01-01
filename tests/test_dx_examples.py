@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -180,3 +183,20 @@ def test_quickstart_adverse_fixture_and_sarif_help_remediation() -> None:
     rules = sarif["runs"][0]["tool"]["driver"]["rules"]
     assert all(rule.get("help", {}).get("text") for rule in rules)
     assert len(sarif["runs"][0]["results"]) >= 1
+
+
+def test_explain_succeeds_under_ascii_and_cp437_consoles() -> None:
+    for encoding in ("ascii", "cp437"):
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = encoding
+        for args in (["explain"], ["explain", "VL102"]):
+            proc = subprocess.run(
+                [sys.executable, "-m", "vetlock", *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{encoding} {args} failed: {proc.stderr}"
+            assert "VL102" in proc.stdout
