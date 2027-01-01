@@ -1,4 +1,4 @@
-# VetLock Detection Evaluation Governance (v1.1.0)
+# VetLock Detection Evaluation Governance (v1.2.0)
 
 **Updated:** 2027-01-01  
 **Evaluation Harness:** `benchmarks/eval/run_eval.py` (`benchmarks/eval/harness.py`)  

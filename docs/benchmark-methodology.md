@@ -1,4 +1,4 @@
-# VetLock Performance Benchmark Methodology
+# VetLock Performance Benchmark Methodology (v1.2.0)
 
 ## 1. Purpose
 

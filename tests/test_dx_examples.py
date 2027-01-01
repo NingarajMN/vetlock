@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -108,3 +109,74 @@ def test_bundled_starter_examples_pass_offline_scan_and_policy_check(tmp_path: P
         assert (out_dir / "claude-code" / "managed-settings.json").is_file()
         assert (out_dir / "copilot" / "managed-settings.json").is_file()
         assert (out_dir / "cursor" / "permissions.json").is_file()
+
+
+def test_phase3_documentation_suite_exists_and_relative_links_resolve() -> None:
+    required_docs = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "CODE_OF_CONDUCT.md",
+        REPO_ROOT / "ROADMAP.md",
+        REPO_ROOT / "docs" / "quickstart.md",
+        REPO_ROOT / "docs" / "installation.md",
+        REPO_ROOT / "docs" / "architecture.md",
+        REPO_ROOT / "docs" / "configuration.md",
+        REPO_ROOT / "docs" / "cli-reference.md",
+        REPO_ROOT / "docs" / "troubleshooting.md",
+        REPO_ROOT / "docs" / "privacy.md",
+        REPO_ROOT / "docs" / "supported-platforms.md",
+        REPO_ROOT / "docs" / "known-limitations.md",
+        REPO_ROOT / "docs" / "release-process.md",
+        REPO_ROOT / "docs" / "benchmark-methodology.md",
+        REPO_ROOT / "docs" / "enterprise-deployment.md",
+        REPO_ROOT / "docs" / "migration-guide.md",
+    ]
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+?)(?:#[^)]*)?\)")
+    broken: list[str] = []
+
+    for doc in required_docs:
+        assert doc.is_file(), f"Missing required documentation file: {doc}"
+        text = doc.read_text(encoding="utf-8")
+        for match in link_re.finditer(text):
+            target = match.group(1).strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (doc.parent / target).resolve()
+            if not resolved.exists():
+                broken.append(f"{doc.relative_to(REPO_ROOT)} -> {target}")
+
+    assert broken == [], f"Broken relative Markdown links: {broken}"
+
+
+def test_quickstart_adverse_fixture_and_sarif_help_remediation() -> None:
+    benign = REPO_ROOT / "tests" / "fixtures" / "corpus" / "mcp" / "benign" / "filesystem.json"
+    assert benign.is_file()
+    adverse = (
+        REPO_ROOT
+        / "tests"
+        / "fixtures"
+        / "corpus"
+        / "mcp"
+        / "malicious"
+        / "system_prompt_override.json"
+    )
+    assert adverse.is_file()
+    res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--schema-file",
+            str(adverse),
+            "--no-configs",
+            "--no-skills",
+            "--no-pins",
+            "--sarif",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    sarif = json.loads(res.output)
+    rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+    assert all(rule.get("help", {}).get("text") for rule in rules)
+    assert len(sarif["runs"][0]["results"]) >= 1

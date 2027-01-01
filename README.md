@@ -2,7 +2,25 @@
 
 Local-first, **offline-by-default** static security scanner for AI coding environments. VetLock inspects MCP client configurations, MCP tool schemas (offline snapshots or opt-in `--connect` live `tools/list`), and agent skill/rule files (`SKILL.md`, companion `scripts/`/`bin/`/`hooks/`/`lib/`/`tools/`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.cursorrules`, `.github/copilot-instructions.md`), with project-scoped cryptographic hash baselines (`vetlock pin`) and an optional local ML prompt-injection classifier (`--ml`).
 
-> **Version:** `1.1.0` — see [CHANGELOG.md](CHANGELOG.md), [docs/threat-model.md](docs/threat-model.md), [docs/enterprise-deployment.md](docs/enterprise-deployment.md), [docs/evaluation-governance.md](docs/evaluation-governance.md), [docs/benchmark-methodology.md](docs/benchmark-methodology.md), [docs/supported-platforms.md](docs/supported-platforms.md), [docs/ide-compatibility-matrix.md](docs/ide-compatibility-matrix.md), [docs/gvisor-validation-runbook.md](docs/gvisor-validation-runbook.md), [docs/release-process.md](docs/release-process.md), and [docs/security-migration-v07.md](docs/security-migration-v07.md).
+> **Version:** `1.2.0` — **Quick links:** [Quickstart](docs/quickstart.md) · [Installation](docs/installation.md) · [CLI & Report Reference](docs/cli-reference.md) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md) · [Privacy](docs/privacy.md) · [Troubleshooting](docs/troubleshooting.md) · [Enterprise Deployment](docs/enterprise-deployment.md) · [Known Limitations](docs/known-limitations.md) · [Changelog](CHANGELOG.md)
+
+## Documentation Map
+
+| Guide | Purpose |
+|---|---|
+| [Quickstart](docs/quickstart.md) | 7-step first-time developer workflow (install → scan → `explain` → report → uninstall) |
+| [Installation](docs/installation.md) | Source, wheel, `[live]`/`[ml]`/`[dev]` extras, Windows WDAC (`python -m vetlock`), clean removal |
+| [CLI & Report Reference](docs/cli-reference.md) | Every command, flag, exit code (`0`/`1`/`2`/`3`), typed failure codes (`VL_E001`–`VL_E009`), JSON v1 & SARIF 2.1.0 schemas |
+| [Configuration Reference](docs/configuration.md) | `vetlock.yaml` schema, `pins.json`, MDM `PolicyPath`/`FailMode`, SQLite `observatory.db` |
+| [Architecture](docs/architecture.md) | System diagram, module map, and core offline/redaction/atomic-I/O invariants |
+| [Privacy Guarantees](docs/privacy.md) | Zero telemetry, offline-by-default boundaries, redaction, and zero-source-code fleet inventory |
+| [Enterprise Deployment](docs/enterprise-deployment.md) | Cross-IDE policy compilation, MDM templates & ingestion, permission auditing, fleet inventory |
+| [Troubleshooting](docs/troubleshooting.md) | Fixes for Windows WDAC, exit code `3`, SSRF blocks, `--strict` compile, gVisor, and Codex TOML |
+| [Threat Model](docs/threat-model.md) & [Known Limitations](docs/known-limitations.md) | Complete security model, residual risks, and honest capability boundaries |
+| [Evaluation Governance](docs/evaluation-governance.md) & [Benchmarks](docs/benchmark-methodology.md) | Reproducible detection evaluation (Wilson 95% CIs) and 10–10,000 performance methodology |
+| [Supported Platforms](docs/supported-platforms.md) & [IDE Matrix](docs/ide-compatibility-matrix.md) | Verified OS/Python matrix and isolated IDE hook lifecycle status |
+| [Migration Guide](docs/migration-guide.md) & [Release Process](docs/release-process.md) | Version upgrade steps, packaging checksums, and PyPI Trusted Publishing checklist |
+| [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Roadmap](ROADMAP.md) | Community guidelines, private vulnerability reporting, and product roadmap |
 
 ## Offline-by-Default & Security Hardening Guarantees
 
@@ -16,7 +34,7 @@ By default, `vetlock scan`, `vetlock policy compile`, and `vetlock policy check`
 When explicitly running `vetlock observatory poll` against remote HTTP(S) MCP servers:
 
 - **HTTPS-only `public` policy & read-only inspection:** `vetlock observatory poll` enforces HTTPS-only `public` network validation (blocking plaintext `http://`, `localhost`, and private/link-local/IMDS destinations) and only performs MCP `initialize` + `tools/list` — it **never** invokes `tools/call` or mutates remote state.
-- **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/1.1.0 (+https://vetlock.dev/observatory-optout)` (automatically derived from `vetlock.__version__`).
+- **Transparent research identification:** Outbound requests identify themselves with `User-Agent: VetLock-Observatory/1.2.0 (+https://vetlock.dev/observatory-optout)` (automatically derived from `vetlock.__version__`).
 - **Opt-out enforcement:** Operators can exclude exact URLs, domains, or `*.domain` wildcards via `--opt-out-file`.
 
 When explicitly running `vetlock sandbox`:
@@ -26,8 +44,11 @@ When explicitly running `vetlock sandbox`:
 - **No raw secret emission & `--env-file` delivery:** `vetlock sandbox extract-env` only prints variable metadata (`env_var`, `token_kind`, `canary_id`, `source`) and never emits raw honeytoken values. `--runtime gvisor` executes inside a hardened air-gapped rootless Docker + gVisor (`runsc`) container (`--runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=128 --memory=512m --cpus=1`), delivering honeytokens exclusively via an atomic `0o600` `--env-file` (never `-e KEY=VALUE` in argv) with a `:ro` honeypot mount (`/honeypot:ro`) and `:rw` audit mount (`/vetlock-audit:rw`). `VL502` is measured whenever the container executes (stdout/stderr captured), whereas `VL501`/`VL504` (`strace.log`), `VL503` (`sinkhole.log`), and `VL505` (`mcp_probe.json`) depend on an instrumented image/entrypoint emitting `/vetlock-audit/{strace.log,sinkhole.log,mcp_probe.json}` (unemitted artifacts are honestly reported in `unmeasured_rules` and `limitations`). When Docker or `runsc` is unavailable, it fails closed with `verdict: "error"` (`runtime_unavailable`) and exits non-zero (never reports `clean`).
 - **Isolation boundary:** `--runtime local` provides `process_only` environment, honeypot, and stateful-probe isolation (`VL502`, `VL505` measured; `VL501`, `VL503`, `VL504` unmeasured) without kernel, network, or filesystem sandboxing; `--runtime gvisor` provides `gvisor_container` isolation on Linux hosts with rootless Docker + `runsc`.
 
-## Scope (v1.1.0)
+## Scope (v1.2.0)
 
+- **v1.2.0 Developer Experience (`cli.py`, `report.py`, `examples/`, `docs/`)**:
+  - **Offline rule & remediation browser (`vetlock explain [RULE_ID]`)**: lists all 33 VetLock rules (`VL001`–`VL603`, `VL_DRIFT_*`) or prints actionable remediation guidance for any rule ID (text or `--json`); also populates SARIF 2.1.0 `tool.driver.rules[].help.text`, adds `-V` version alias, and adds usage examples + exit-code hints to `--help` epilogs.
+  - **Starter configs & complete documentation suite**: adds `examples/vetlock-starter.yaml`, `examples/mcp-sample.json`, `examples/github-actions-vetlock.yml`, root community/governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`), and the full `docs/` developer onboarding, CLI, configuration, architecture, troubleshooting, privacy, migration, and limitations guides.
 - **v1.1.0 Testing, Evaluation Governance & Performance Engineering (`benchmarks/`, `observatory/store.py`, `inventory/collector.py`, `observatory/scoring.py`)**:
   - **Branch & statement test coverage (`92.1%` stmts / `85.2%` branches / `96.8%` critical core)**: expanded edge-case and security regression coverage across policy evaluation/validation (fixing an empty `"*."` host wildcard bug), VS Code extension parsing, agent plugins, guard hooks, inventory/MDM, observatory, sinkhole parsing, skill discovery, and network security; enabled `--cov-branch` in CI (`docs/assessment/COVERAGE_REPORT.md`).
   - **SQLite lifecycle hardening (`src/vetlock/observatory/store.py`)**: added `PRAGMA busy_timeout = 5000` (plus `timeout=5.0`) and `PRAGMA user_version = 1` schema version tracking with fail-closed rejection of future incompatible database versions.
@@ -117,7 +138,7 @@ python -m pip install ".[live]"
 python -m pip install -e ".[dev,live]"
 
 # Or install from a locally built wheel (see docs/release-process.md)
-python -m pip install dist/vetlock-1.1.0-py3-none-any.whl
+python -m pip install dist/vetlock-1.2.0-py3-none-any.whl
 ```
 
 On Windows hosts with Application Control (WDAC) blocking `.venv\Scripts\vetlock.exe`, invoke VetLock via:
@@ -137,8 +158,14 @@ Optional extras:
 ## Quick Start
 
 ```bash
+# 10-second verification on the bundled starter MCP config (100% offline)
+vetlock scan --config examples/mcp-sample.json --no-skills --no-pins
+
 # Auto-discover MCP configs and skills/rules offline in the current project and home directory
 vetlock scan
+
+# Explain any finding rule ID and its recommended remediation offline
+vetlock explain VL102
 
 # Scan explicit offline MCP schema snapshots and fail CI on MEDIUM+ findings
 vetlock scan --schema-file path/to/schemas --ci
@@ -372,7 +399,7 @@ Fetches paginated MCP server entries from a live public registry API with SSRF v
 
 #### `vetlock observatory poll`
 
-Polls active `remote_mcp` targets strictly read-only (`initialize` + `tools/list`, sending `VetLock-Observatory/1.1.0 (+https://vetlock.dev/observatory-optout)` — derived dynamically from `vetlock.__version__`). Requires `[live]` (`mcp`).
+Polls active `remote_mcp` targets strictly read-only (`initialize` + `tools/list`, sending `VetLock-Observatory/1.2.0 (+https://vetlock.dev/observatory-optout)` — derived dynamically from `vetlock.__version__`). Requires `[live]` (`mcp`).
 
 | Flag | Description |
 |---|---|
@@ -575,7 +602,7 @@ jobs:
 
 ## Limitations & Roadmap
 
-VetLock v1.1.0 delivers **Phase 2: Testing, Evaluation Governance & Performance Engineering** (`92.1%` statement / `85.2%` branch / `96.8%` critical-core coverage, SQLite `busy_timeout` + `user_version`, governed evaluation harness with 95% Wilson CIs, and 10–10,000 synthetic performance benchmarks with an `11.7×` inventory speedup) on top of v1.0.1 production stabilization (shared Windows long-path `atomic_io.py`, `python -m vetlock`, read-only MDM `PolicyPath`/`FailMode` ingestion, hardened CI & release process) and **Phase F: Enterprise Fleet Inventory, MDM Templates & Real Rootless gVisor Sandbox Execution** (`vetlock inventory collect`, `vetlock inventory mdm-template`, `vetlock policy check --verify-mdm-perms`, and `vetlock sandbox run --runtime gvisor`). It builds on v0.9.0's Phase E offline-first managed agent hooks (`vetlock guard install/uninstall/status/eval`) across Claude Code, Cursor, OpenAI Codex, and GitHub Copilot; v0.8.1's pluggable `AgentDiscoverer` registry, hardened skill bundles, and tightened policy evaluation; v0.8.0's full MCP protocol inspection, removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), and versioned JSON/SARIF evidence envelopes; v0.7.1 honest `UNRATED` Grade `U` trust scores; v0.7.0 security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults; and the Trust Registry (`VL601`–`VL603`), Honeytoken Behavioral Sandbox (`VL501`–`VL505`), Longitudinal MCP Drift Observatory, Cross-IDE Managed Policy Compiler (`VL401`–`VL404`), approved hash pinning (`pins.json`), and optional local ML classification (`--ml`). See [docs/security-migration-v07.md](docs/security-migration-v07.md) for breaking/behavioral security defaults in v0.7.0.
+VetLock v1.2.0 delivers **Phase 3: Developer Experience** (`vetlock explain [RULE_ID]` offline rule & remediation catalog, SARIF `help.text`, `-V`, actionable `--help` epilogs, starter examples, and the complete onboarding/reference/privacy/troubleshooting documentation suite) on top of **Phase 2: Testing, Evaluation Governance & Performance Engineering** (`v1.1.0`: `92.1%` statement / `85.2%` branch / `96.8%` critical-core coverage, SQLite `busy_timeout` + `user_version`, governed evaluation harness with 95% Wilson CIs, and 10–10,000 synthetic performance benchmarks with an `11.7×` inventory speedup), `v1.0.1` production stabilization (shared Windows long-path `atomic_io.py`, `python -m vetlock`, read-only MDM `PolicyPath`/`FailMode` ingestion, hardened CI & release process), and **Phase F: Enterprise Fleet Inventory, MDM Templates & Real Rootless gVisor Sandbox Execution** (`v1.0.0`). See [docs/known-limitations.md](docs/known-limitations.md), [docs/threat-model.md](docs/threat-model.md), and [ROADMAP.md](ROADMAP.md) for detailed boundaries and upcoming phases.
 
 Key remaining boundaries:
 
@@ -593,7 +620,7 @@ Key remaining boundaries:
 
 Planned progression:
 
-- **Phase 2 & v0.7.x–v1.1.0 (complete):** Longitudinal drift observatory + static public trust registry export (v0.4), honeytoken behavioral sandbox (v0.5), live registry harvesters + Trust Registry CLI integration + static Trust Registry Web UI (v0.6), security hardening across consent, SSRF, stdio isolation, redaction persistence, and safe sandbox defaults (v0.7.0), honest `UNRATED` Grade `U` trust scores with freshness decay and confidence reporting (v0.7.1), full MCP protocol inspection (`instructions`, `prompts`, `resources`, `outputSchema`, `annotations`), removed-tool drift (`VL_DRIFT_REMOVED`), typed failure codes (`VL_E001`–`VL_E009`), versioned JSON/SARIF evidence envelopes, and `observatory poll --ci` (v0.8.0), pluggable `AgentDiscoverer` registry, Codex TOML/OpenCode/Antigravity/global VS Code/plugin/static VS Code extension discovery, hardened skill bundles, UTF-16 script decoding, and strict policy evaluation (v0.8.1), Phase E offline-first managed agent hooks (`vetlock guard`) across Claude Code, Cursor, Codex, and GitHub Copilot (v0.9.0), Phase F enterprise fleet inventory, clean-room MDM templates, `--verify-mdm-perms`, and real rootless Docker + gVisor (`runsc`) sandbox execution (v1.0.0), Phase 1 production stabilization (`atomic_io.py` Windows long-path support, `python -m vetlock`, read-only MDM `PolicyPath`/`FailMode` ingestion, and hardened CI/release workflows in v1.0.1), and Phase 2 testing, evaluation governance & performance engineering (`92.1%` stmts / `85.2%` branches, SQLite `busy_timeout`/`user_version`, governed evaluation harness, and 10–10,000 synthetic benchmarks with `11.7×` inventory speedup in v1.1.0).
+- **v0.4.0 – v1.2.0 (complete):** Longitudinal drift observatory + static trust registry export (v0.4), honeytoken behavioral sandbox (v0.5), live registry harvesters + Trust Registry CLI & Web UI (v0.6), security hardening (v0.7.0), honest Grade `U` trust scores (v0.7.1), full MCP protocol inspection & typed failure codes (v0.8.0), pluggable 9-client `AgentDiscoverer` registry (v0.8.1), offline-first managed agent hooks (v0.9.0), enterprise fleet inventory, MDM templates & rootless gVisor sandbox (v1.0.0), Windows long-path stabilization & MDM ingestion (v1.0.1), `92.1%`/`85.2%` coverage, SQLite hardening, evaluation governance & performance benchmarks (v1.1.0), and developer experience & complete documentation suite (v1.2.0). See [ROADMAP.md](ROADMAP.md) for planned Phases 4–7.
 - **Phase 3:** Team Cloud & Compliance SaaS (GitHub App PR gate, fleet inventory aggregation, SOC 2 / ISO 42001 exports).
 - **Phase 4:** Active runtime semantic data-flow firewall (zero-modification MCP proxy, typed-handle output vault, and indirect prompt-injection containment).
 
