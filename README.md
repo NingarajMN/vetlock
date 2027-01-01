@@ -20,7 +20,7 @@ Local-first, **offline-by-default** static security scanner for AI coding enviro
 | [Evaluation Governance](docs/evaluation-governance.md) & [Benchmarks](docs/benchmark-methodology.md) | Reproducible detection evaluation (Wilson 95% CIs) and 10–10,000 performance methodology |
 | [Supported Platforms](docs/supported-platforms.md) & [IDE Matrix](docs/ide-compatibility-matrix.md) | Verified OS/Python matrix and isolated IDE hook lifecycle status |
 | [Migration Guide](docs/migration-guide.md) & [Release Process](docs/release-process.md) | Version upgrade steps, packaging checksums, and PyPI Trusted Publishing checklist |
-| [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Roadmap](ROADMAP.md) | Community guidelines, private vulnerability reporting, and product roadmap |
+| [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Support](SUPPORT.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Roadmap](ROADMAP.md) | Community guidelines, private vulnerability reporting, support policy, and product roadmap |
 
 ## Offline-by-Default & Security Hardening Guarantees
 

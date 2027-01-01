@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
 from typer.testing import CliRunner
 
 from vetlock import __version__
@@ -120,6 +121,7 @@ def test_phase3_documentation_suite_exists_and_relative_links_resolve() -> None:
         REPO_ROOT / "CHANGELOG.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "SUPPORT.md",
         REPO_ROOT / "CODE_OF_CONDUCT.md",
         REPO_ROOT / "ROADMAP.md",
         REPO_ROOT / "docs" / "quickstart.md",
@@ -149,6 +151,65 @@ def test_phase3_documentation_suite_exists_and_relative_links_resolve() -> None:
             resolved = (doc.parent / target).resolve()
             if not resolved.exists():
                 broken.append(f"{doc.relative_to(REPO_ROOT)} -> {target}")
+
+    assert broken == [], f"Broken relative Markdown links: {broken}"
+
+
+def test_phases4_to_7_strategy_templates_and_links_valid() -> None:
+    expected_files = [
+        REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml",
+        REPO_ROOT / "docs" / "product" / "DASHBOARD_PRD.md",
+        REPO_ROOT / "docs" / "product" / "DASHBOARD_ARCHITECTURE.md",
+        REPO_ROOT / "docs" / "product" / "API_DESIGN.md",
+        REPO_ROOT / "docs" / "product" / "DATA_MODEL.md",
+        REPO_ROOT / "docs" / "product" / "UX_REQUIREMENTS.md",
+        REPO_ROOT / "docs" / "product" / "IMPLEMENTATION_PLAN.md",
+        REPO_ROOT / "docs" / "enterprise" / "ENTERPRISE_PRD.md",
+        REPO_ROOT / "docs" / "enterprise" / "SYSTEM_ARCHITECTURE.md",
+        REPO_ROOT / "docs" / "enterprise" / "DATA_FLOW.md",
+        REPO_ROOT / "docs" / "enterprise" / "ENDPOINT_ENROLLMENT.md",
+        REPO_ROOT / "docs" / "enterprise" / "PRIVACY_REQUIREMENTS.md",
+        REPO_ROOT / "docs" / "enterprise" / "DEPLOYMENT_OPTIONS.md",
+        REPO_ROOT / "docs" / "enterprise" / "CAPACITY_PLANNING.md",
+        REPO_ROOT / "docs" / "enterprise" / "COST_ESTIMATION.md",
+        REPO_ROOT / "docs" / "enterprise" / "MVP_SCOPE.md",
+        REPO_ROOT / "docs" / "market" / "MARKET_ANALYSIS.md",
+        REPO_ROOT / "docs" / "market" / "COMPETITOR_MATRIX.md",
+        REPO_ROOT / "docs" / "market" / "DIFFERENTIATION.md",
+        REPO_ROOT / "docs" / "market" / "IDEAL_CUSTOMER_PROFILE.md",
+        REPO_ROOT / "docs" / "market" / "CUSTOMER_INTERVIEW_GUIDE.md",
+        REPO_ROOT / "docs" / "market" / "PRICING_HYPOTHESES.md",
+        REPO_ROOT / "docs" / "market" / "GO_TO_MARKET.md",
+        REPO_ROOT / "docs" / "market" / "DESIGN_PARTNER_PLAN.md",
+        REPO_ROOT / "docs" / "launch" / "LANDING_PAGE.md",
+        REPO_ROOT / "docs" / "launch" / "GITHUB_OVERVIEW.md",
+        REPO_ROOT / "docs" / "launch" / "PRODUCT_DEMO_SCRIPT.md",
+        REPO_ROOT / "docs" / "launch" / "LINKEDIN_POST.md",
+        REPO_ROOT / "docs" / "launch" / "HACKER_NEWS_POST.md",
+        REPO_ROOT / "docs" / "launch" / "TECHNICAL_BLOG.md",
+        REPO_ROOT / "docs" / "launch" / "DEVELOPER_TUTORIAL.md",
+        REPO_ROOT / "docs" / "launch" / "ENTERPRISE_OVERVIEW.md",
+    ]
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+?)(?:#[^)]*)?\)")
+    broken: list[str] = []
+
+    for path in expected_files:
+        assert path.is_file(), f"Missing deliverable: {path}"
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".yml":
+            parsed = yaml.safe_load(text)
+            assert isinstance(parsed, dict)
+            continue
+        for match in link_re.finditer(text):
+            target = match.group(1).strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (path.parent / target).resolve()
+            if not resolved.exists():
+                broken.append(f"{path.relative_to(REPO_ROOT)} -> {target}")
 
     assert broken == [], f"Broken relative Markdown links: {broken}"
 
