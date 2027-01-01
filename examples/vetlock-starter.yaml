@@ -1,0 +1,33 @@
+# VetLock Minimal Starter Policy (v1.2.0)
+#
+# Use this lightweight starting policy to begin enforcing MCP server rules
+# locally or in CI without locking down every tool on day one.
+#
+# Validate locally (offline-only):
+#   vetlock policy check examples/vetlock-starter.yaml --config examples/mcp-sample.json --ci
+#
+# Compile native IDE managed configs:
+#   vetlock policy compile examples/vetlock-starter.yaml --out-dir ./compiled-policies
+
+version: 1
+
+# Set to `true` once your team has cataloged all approved MCP servers in `allow_mcp`.
+strict_managed_only: false
+
+allow_mcp:
+  - server_command:
+      - "npx"
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem@0.6.2"
+      - "./workspace"
+    cursor_name: "workspace-files"
+    tools:
+      - "*"
+
+deny_mcp:
+  # Block plaintext HTTP MCP endpoints across all supported clients.
+  - server_url: "http://*"
+
+skills:
+  allowed_sha256: {}
+  block_unpinned: false

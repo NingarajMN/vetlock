@@ -1,0 +1,46 @@
+# Example GitHub Actions Workflow for VetLock Offline AI Security Gating
+# Copy to .github/workflows/vetlock.yml in your repository.
+
+name: VetLock AI Security Scan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  vetlock-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install VetLock
+        run: |
+          python -m pip install --upgrade pip
+          # Install from an internal wheel mirror, release artifact, or pinned Git ref:
+          python -m pip install "git+https://github.com/NingarajMN/vetlock.git@v1.2.0"
+
+      - name: Run offline VetLock scan (SARIF 2.1.0)
+        id: scan
+        continue-on-error: true
+        run: |
+          vetlock scan --sarif --ci --fail-on high > vetlock.sarif
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('vetlock.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vetlock.sarif
+
+      - name: Enforce VetLock CI gate
+        if: steps.scan.outcome == 'failure'
+        run: exit 1
