@@ -219,18 +219,20 @@ def _collect_static_findings(tools: list[ToolDef]) -> list[Finding]:
     )
 
 
-def compute_trust_score(
+def _compute_trust_score_with_drifts(
     target: TargetRecord,
     store: ObservatoryStore,
     *,
     now: datetime | None = None,
-) -> TrustScore:
-    """Compute a deterministic A-F (or unrated U) behavioral trust score from SQLite history."""
+) -> tuple[TrustScore, list[DriftEvent]]:
+    """Compute TrustScore and return the queried DriftEvents to avoid duplicate SQLite reads."""
     recent_snapshots = store.list_snapshots(
         target.canonical_id,
         limit=_SNAPSHOT_FAILURE_WINDOW,
     )
-    latest_snapshot = store.latest_successful_snapshot(target.canonical_id)
+    latest_snapshot = next((snap for snap in recent_snapshots if snap.error is None), None)
+    if latest_snapshot is None and len(recent_snapshots) == _SNAPSHOT_FAILURE_WINDOW:
+        latest_snapshot = store.latest_successful_snapshot(target.canonical_id)
     snapshot_count = len(recent_snapshots)
     last_attempt_at = recent_snapshots[0].captured_at if recent_snapshots else None
     success_count = sum(1 for snap in recent_snapshots if snap.error is None)
@@ -248,20 +250,23 @@ def compute_trust_score(
             unrated_reason = (
                 f"All {failure_count} recent poll attempt(s) failed; trust score is unrated."
             )
-        return TrustScore(
-            canonical_id=target.canonical_id,
-            grade="U",
-            score=None,
-            reasons=(unrated_reason,),
-            latest_snapshot_at=None,
-            drift_count=len(drifts),
-            snapshot_count=snapshot_count,
-            poll_success_rate=poll_success_rate,
-            last_attempt_at=last_attempt_at,
-            freshness_status="never_polled",
-            confidence="none",
-            drifts_truncated=drifts_truncated,
-            scoring_version=SCORING_VERSION,
+        return (
+            TrustScore(
+                canonical_id=target.canonical_id,
+                grade="U",
+                score=None,
+                reasons=(unrated_reason,),
+                latest_snapshot_at=None,
+                drift_count=len(drifts),
+                snapshot_count=snapshot_count,
+                poll_success_rate=poll_success_rate,
+                last_attempt_at=last_attempt_at,
+                freshness_status="never_polled",
+                confidence="none",
+                drifts_truncated=drifts_truncated,
+                scoring_version=SCORING_VERSION,
+            ),
+            drifts,
         )
 
     raw_score = 100
@@ -322,21 +327,35 @@ def compute_trust_score(
         poll_success_rate=poll_success_rate,
     )
     score = max(0, min(100, raw_score))
-    return TrustScore(
-        canonical_id=target.canonical_id,
-        grade=_score_to_grade(score),
-        score=score,
-        reasons=tuple(redact_text(reason) for reason in reasons),
-        latest_snapshot_at=latest_snapshot_at,
-        drift_count=len(drifts),
-        snapshot_count=snapshot_count,
-        poll_success_rate=poll_success_rate,
-        last_attempt_at=last_attempt_at,
-        freshness_status=freshness_status,
-        confidence=confidence,
-        drifts_truncated=drifts_truncated,
-        scoring_version=SCORING_VERSION,
+    return (
+        TrustScore(
+            canonical_id=target.canonical_id,
+            grade=_score_to_grade(score),
+            score=score,
+            reasons=tuple(redact_text(reason) for reason in reasons),
+            latest_snapshot_at=latest_snapshot_at,
+            drift_count=len(drifts),
+            snapshot_count=snapshot_count,
+            poll_success_rate=poll_success_rate,
+            last_attempt_at=last_attempt_at,
+            freshness_status=freshness_status,
+            confidence=confidence,
+            drifts_truncated=drifts_truncated,
+            scoring_version=SCORING_VERSION,
+        ),
+        drifts,
     )
+
+
+def compute_trust_score(
+    target: TargetRecord,
+    store: ObservatoryStore,
+    *,
+    now: datetime | None = None,
+) -> TrustScore:
+    """Compute a deterministic A-F (or unrated U) behavioral trust score from SQLite history."""
+    trust, _drifts = _compute_trust_score_with_drifts(target, store, now=now)
+    return trust
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
@@ -374,12 +393,7 @@ def export_registry_json(store: ObservatoryStore, out_dir: Path) -> Path:
     index_targets: list[dict[str, Any]] = []
     active_target_files: set[str] = set()
     for target in targets:
-        trust = compute_trust_score(target, store, now=ref_now)
-        raw_drifts = store.list_drifts(
-            canonical_id=target.canonical_id,
-            limit=_DRIFT_QUERY_LIMIT + 1,
-        )
-        drifts = raw_drifts[:_DRIFT_QUERY_LIMIT]
+        trust, drifts = _compute_trust_score_with_drifts(target, store, now=ref_now)
         sha256_prefix = hashlib.sha256(target.canonical_id.encode("utf-8")).hexdigest()[:16]
         detail_filename = f"{sha256_prefix}.json"
         detail_rel_path = f"targets/{detail_filename}"
