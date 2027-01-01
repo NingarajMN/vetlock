@@ -8,7 +8,7 @@ import pytest
 
 from vetlock.models import Severity
 from vetlock.observatory.models import DriftEvent, SnapshotRecord, TargetRecord
-from vetlock.observatory.store import ObservatoryStore
+from vetlock.observatory.store import SCHEMA_VERSION, ObservatoryStore
 
 
 def test_upsert_target_merges_sources_and_lists_by_kind(tmp_path: Path) -> None:
@@ -346,3 +346,27 @@ def test_wal_mode_foreign_keys_and_indexes(tmp_path: Path) -> None:
             )
     finally:
         store.close()
+
+
+def test_busy_timeout_and_schema_user_version_lifecycle(tmp_path: Path) -> None:
+    db_path = tmp_path / "versioned.db"
+    with ObservatoryStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+        busy_timeout = int(store._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        assert busy_timeout == 5000
+
+    # Re-opening an already-versioned database preserves user_version without error.
+    with ObservatoryStore(db_path) as store:
+        assert store.schema_version == SCHEMA_VERSION
+
+    # Simulating a database written by a future incompatible VetLock version fails clearly.
+    future_db = tmp_path / "future.db"
+    conn = sqlite3.connect(future_db)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(ValueError, match="newer than supported version"):
+        ObservatoryStore(future_db)

@@ -22,7 +22,10 @@ from vetlock.redaction import (
     redact_text,
 )
 
-__all__ = ["ObservatoryStore"]
+__all__ = ["SCHEMA_VERSION", "ObservatoryStore"]
+
+SCHEMA_VERSION: int = 1
+_BUSY_TIMEOUT_MS: int = 5000
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS targets (
@@ -143,10 +146,11 @@ class ObservatoryStore:
                     0o600,
                 )
                 os.close(fd)
-        self._conn = sqlite3.connect(db_path)
+        self._conn = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1000.0)
         if not is_memory:
             enforce_owner_only_permissions(db_path)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         self._conn.execute("PRAGMA journal_mode = WAL")
         if not is_memory:
             for suffix in ("", "-wal", "-shm"):
@@ -154,7 +158,22 @@ class ObservatoryStore:
                 if sidecar.exists():
                     enforce_owner_only_permissions(sidecar)
         self._conn.execute("PRAGMA foreign_keys = ON")
+        current_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if current_version > SCHEMA_VERSION:
+            self._conn.close()
+            raise ValueError(
+                f"Observatory database schema version {current_version} is newer than "
+                f"supported version {SCHEMA_VERSION}; upgrade VetLock to open {db_path}."
+            )
         self._conn.executescript(_SCHEMA_SQL)
+        if current_version < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._conn.commit()
+
+    @property
+    def schema_version(self) -> int:
+        """Return the current SQLite PRAGMA user_version stored in the database."""
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
