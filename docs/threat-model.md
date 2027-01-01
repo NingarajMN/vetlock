@@ -28,9 +28,9 @@ AI coding assistants blend untrusted external instructions, third-party tool def
 
 ---
 
-## 2. Explicit Limitations & Remaining Untested Components (v1.0.0)
+## 2. Explicit Limitations & Remaining Untested Components (v1.0.1)
 
-Pre-execution scanning, cryptographic hash baselines, managed policy compilation, offline pre-invocation agent hooks (`vetlock guard`), fleet inventory & MDM templates (`vetlock inventory`), observatory trust feeds, and pre-deployment sandboxing are strong preventive and detective controls (`VL001`–`VL603`, `VL_DRIFT_*`), **not** a complete active runtime security boundary. Teams deploying VetLock v1.0.0 MUST account for the following inherent gaps and **Remaining Limitations & Untested Components**:
+Pre-execution scanning, cryptographic hash baselines, managed policy compilation, offline pre-invocation agent hooks (`vetlock guard`), fleet inventory & MDM templates (`vetlock inventory`), observatory trust feeds, and pre-deployment sandboxing are strong preventive and detective controls (`VL001`–`VL603`, `VL_DRIFT_*`), **not** a complete active runtime security boundary. Teams deploying VetLock v1.0.1 MUST account for the following inherent gaps and **Remaining Limitations & Untested Components**:
 
 ### Remaining Limitations & Untested Components
 

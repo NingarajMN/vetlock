@@ -50,7 +50,7 @@ def _validate_path_limits(path: Path) -> None:
     for part in path.parts:
         if not part or part == anchor:
             continue
-        encoded_len = len(part.encode("utf-8"))
+        encoded_len = len(os.fsencode(part))
         if encoded_len > MAX_PATH_COMPONENT_BYTES:
             raise OSError(
                 errno.ENAMETOOLONG,
@@ -86,6 +86,8 @@ def to_os_path(path: Path | str, *, force_extended: bool = False) -> str:
         return raw
 
     abs_path = os.path.abspath(raw)
+    if abs_path.startswith(("\\\\?\\", "\\\\.\\")):
+        return abs_path
     if not force_extended and len(abs_path) < WINDOWS_EXTENDED_PATH_THRESHOLD:
         return raw
 
@@ -122,7 +124,7 @@ def os_lstat(path: Path) -> os.stat_result:
         return path.lstat()
     except OSError:
         if os.name == "nt":
-            ext = to_os_path(path, force_extended=True)
+            ext = to_os_path(path)
             if ext != os.fspath(path):
                 return os.lstat(ext)
         raise
@@ -134,7 +136,7 @@ def os_stat(path: Path) -> os.stat_result:
         return path.stat()
     except OSError:
         if os.name == "nt":
-            ext = to_os_path(path, force_extended=True)
+            ext = to_os_path(path)
             if ext != os.fspath(path):
                 return os.stat(ext)
         raise
@@ -202,7 +204,12 @@ def os_scandir_names(path: Path) -> list[str]:
 
 
 def os_open_read(path: Path) -> int:
-    """Open ``path`` read-only with ``O_NOFOLLOW`` and Windows long-path support."""
+    """Open ``path`` read-only with ``O_NOFOLLOW`` (or symlink guard on Windows)."""
+    if not hasattr(os, "O_NOFOLLOW") and os_is_symlink(path):
+        raise OSError(
+            errno.ELOOP,
+            f"Refusing to follow symlink: {redact_text(str(path))}",
+        )
     flags = (
         os.O_RDONLY
         | int(getattr(os, "O_NOFOLLOW", 0))
@@ -332,8 +339,9 @@ def atomic_write_bytes(
             written += chunk_written
 
         os.fsync(fd)
-        os.close(fd)
+        fd_to_close = fd
         fd = None
+        os.close(fd_to_close)
 
         if check_symlink and os_is_symlink(path):
             raise OSError(
@@ -355,10 +363,6 @@ def atomic_write_bytes(
 
     if owner_only:
         enforce_owner_only_permissions(path)
-    elif sys.platform != "win32" and mode is not None:
-        with contextlib.suppress(OSError):
-            if not os_is_symlink(path):
-                os.chmod(to_os_path(path), mode)
     return path
 
 

@@ -89,7 +89,7 @@ Verify:
 
 ### 3.5 Unavailable Runtime Fail-Closed Check
 ```bash
-PATH=/usr/bin:/bin vetlock sandbox run --cmd python3 --arg -c --arg "print(1)" --runtime gvisor --json
+PATH=/usr/bin:/bin /path/to/.venv/bin/vetlock sandbox run --cmd python3 --arg -c --arg "print(1)" --runtime gvisor --json
 ```
 (Or run on a host without `docker` / `runsc`.) Verify exit code `2`, `verdict == "error"`, `"runtime_unavailable"` in error message, and never `verdict == "clean"`.
 

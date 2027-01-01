@@ -202,3 +202,62 @@ def test_guard_eval_and_status_consume_mdm_settings_with_cli_precedence(
     )
     assert reverted_res.exit_code == 0, reverted_res.output
     assert json.loads(reverted_res.stdout)["permission"] == "deny"
+
+
+def test_mdm_negative_cases_and_explicit_policy_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Path traversal in org_identifier is rejected.
+    with pytest.raises(ValueError, match="path traversal"):
+        load_managed_mdm_settings(org_identifier="../evil")
+
+    # 2. Malformed plist XML returns warning without crashing.
+    corrupt_plist = tmp_path / "corrupt.plist"
+    corrupt_plist.write_text("<not valid plist", encoding="utf-8")
+    corrupt_res = load_managed_mdm_settings(plist_path=corrupt_plist)
+    assert corrupt_res.is_configured is False
+    assert any("Malformed MDM plist" in w for w in corrupt_res.warnings)
+
+    # 3. Oversized plist (> 1 MiB) is rejected with warning.
+    big_plist = tmp_path / "oversized.plist"
+    big_plist.write_bytes(b"a" * (1_048_576 + 16))
+    big_res = load_managed_mdm_settings(plist_path=big_plist)
+    assert big_res.is_configured is False
+    assert any("Unable to read MDM plist" in w for w in big_res.warnings)
+
+    # 4. Windows registry reader OSError returns warning cleanly.
+    def _fail_reg() -> dict[str, Any] | None:
+        raise OSError("registry read failed")
+
+    reg_err = load_managed_mdm_settings(registry_reader=_fail_reg)
+    assert reg_err.is_configured is False
+    assert any("Unable to read Windows MDM registry" in w for w in reg_err.warnings)
+
+    # 5. Explicit CLI --policy overrides MDM PolicyPath.
+    mdm_policy = tmp_path / "mdm.yaml"
+    mdm_policy.write_text(_DENY_POLICY, encoding="utf-8")
+    cli_policy = tmp_path / "cli.yaml"
+    cli_policy.write_text(
+        "version: 1\nstrict_managed_only: false\nallow_mcp:\n  - server_name: evil-srv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "load_managed_mdm_settings",
+        lambda: ManagedMdmSettings(policy_path=mdm_policy, fail_mode="closed", source="test"),
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_mod.app,
+        ["guard", "eval", "--client", "cursor", "--policy", str(cli_policy)],
+        input=json.dumps(
+            {
+                "hook_event_name": "beforeMCPExecution",
+                "server_name": "evil-srv",
+                "tool_name": "run",
+            }
+        ),
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["permission"] == "allow"

@@ -152,19 +152,19 @@ def _read_windows_mdm_registry() -> Mapping[str, Any] | None:
     return result or None
 
 
-def _parse_mdm_plist_payload(parsed: object) -> Mapping[str, Any] | None:
+def _parse_mdm_plist_payload(parsed: object) -> dict[str, Any] | None:
     """Extract VetLock keys from either a macOS Managed Preferences plist or a .mobileconfig."""
     if not isinstance(parsed, Mapping):
         return None
     if any(k in parsed for k in ("PolicyPath", "FailMode", "ManagedBy")):
-        return parsed
+        return {k: v for k, v in parsed.items() if isinstance(k, str)}
     content = parsed.get("PayloadContent")
     if isinstance(content, list):
         for item in content:
             if isinstance(item, Mapping) and any(
                 k in item for k in ("PolicyPath", "FailMode", "ManagedBy")
             ):
-                return item
+                return {k: v for k, v in item.items() if isinstance(k, str)}
     return None
 
 

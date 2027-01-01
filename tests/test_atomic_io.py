@@ -268,3 +268,44 @@ def test_pins_inventory_and_cli_atomic_writers_on_long_paths(tmp_path: Path) -> 
         assert not any(name.endswith(".tmp") for name in os_scandir_names(base_dir))
     finally:
         _cleanup_long_tree(root)
+
+
+def test_to_os_path_preserves_extended_and_device_prefixes_and_short_lstat_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify forward-slash //?/ prefixes aren't mangled and short-path lstat respects patches."""
+    if os.name == "nt":
+        assert to_os_path("//?/C:/foo/bar", force_extended=True) == "\\\\?\\C:\\foo\\bar"
+        assert to_os_path("//./pipe/demo", force_extended=True) == "\\\\.\\pipe\\demo"
+        assert (
+            to_os_path("\\\\server\\share\\dir\\file.json", force_extended=True)
+            == "\\\\?\\UNC\\server\\share\\dir\\file.json"
+        )
+
+    short_file = tmp_path / "short.json"
+    short_file.write_text("{}", encoding="utf-8")
+
+    def _boom_lstat(self: Path) -> os.stat_result:
+        if self == short_file:
+            raise PermissionError("simulated lstat block")
+        return os.lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", _boom_lstat)
+    from vetlock.atomic_io import os_lstat
+
+    with pytest.raises(PermissionError, match="simulated lstat block"):
+        os_lstat(short_file)
+
+
+def test_os_open_read_refuses_symlinks_on_windows_without_o_nofollow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "linked.json"
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("vetlock.atomic_io.os_is_symlink", lambda p: p == target)
+    if not hasattr(os, "O_NOFOLLOW"):
+        with pytest.raises(OSError) as exc_info:
+            os_read_bytes(target)
+        assert exc_info.value.errno == errno.ELOOP

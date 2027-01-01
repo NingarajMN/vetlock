@@ -55,7 +55,7 @@ vetlock inventory mdm-template --format gpo \
 1. **Resolution precedence in `vetlock guard eval`:**
    - **Policy path:** Explicit `--policy <path>` CLI flag > MDM `PolicyPath` (if configured) > workspace auto-discovered `<cwd>/vetlock.yaml`.
    - **Fail mode:** Explicit `--fail-mode <closed|open>` CLI flag > MDM `FailMode` (if configured) > default `"closed"`.
-   - **Note:** If you install hooks via `vetlock guard install --managed --policy ... --fail-mode ...`, those explicit CLI flags are embedded directly in the managed hook command. To allow dynamic MDM updates of `PolicyPath`/`FailMode` without rewriting IDE hook files, omit `--policy`/`--fail-mode` in the managed hook command so `vetlock guard eval` resolves them live from OS MDM storage on every invocation.
+   - **Note:** `vetlock guard install` embeds `--fail-mode` (default `closed`) in generated hook commands and embeds `--policy` only when `--policy` is passed. Omitting `--policy` during `vetlock guard install --managed` lets `vetlock guard eval` pick up dynamic MDM `PolicyPath` changes without rewriting IDE hook files; dynamic MDM `FailMode` takes effect whenever `vetlock guard eval` is invoked without an explicit `--fail-mode` flag.
 2. **How configuration changes are reflected:** `vetlock guard eval` reads OS MDM settings fresh on every hook invocation (zero daemon restart required). Updating the MDM profile or GPO immediately takes effect on the next agent tool call.
 3. **How administrators confirm successful deployment:**
    - Run `vetlock guard status --managed --json` on a target endpoint and inspect both `"statuses"` (managed hook registration) and `"mdm_settings"` (`"policy_path"`, `"fail_mode"`, `"source"`, `"warnings"`).

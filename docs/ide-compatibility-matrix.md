@@ -18,7 +18,7 @@
 
 ---
 
-## 2. Isolated Lifecycle Scenarios Verified (`tests/test_ide_lifecycle.py`)
+## 2. Isolated Lifecycle Scenarios Verified (`tests/test_ide_lifecycle.py`, `tests/test_guard_installer.py`)
 
 All 4 supported clients were verified across isolated temporary profiles (zero modification to host user IDE configs) for:
 

@@ -21,7 +21,7 @@
   4. Development extra (`pip install -e ".[dev,live]"`)
   5. Optional ML extra (`pip install ".[ml]"`, where GPU/CPU PyTorch wheel is available)
 - [ ] CLI smoke checks pass inside the fresh venv (`vetlock --version`, `python -m vetlock --version`, `vetlock --help`, offline `vetlock scan --schema-file ... --json`, and `pip uninstall -y vetlock`).
-- [ ] Build artifact SHA-256 checksums (`dist/SHA256SUMS.txt`) and CycloneDX SBOM are generated and archived with the release.
+- [ ] Build artifact SHA-256 checksums (`SHA256SUMS.txt`, stored outside `dist/` so `dist/` contains only `.whl` and `.tar.gz`) and CycloneDX SBOM are generated and archived with the release.
 
 ---
 
@@ -32,14 +32,14 @@
 python -m pip install --upgrade build
 python -m build --outdir dist
 
-# 2. Generate SHA-256 checksums
+# 2. Generate SHA-256 checksums outside dist/ (keep dist/ pure .whl + .tar.gz for PyPI upload)
 python -c "
 import hashlib, pathlib
 lines = []
 for f in sorted(pathlib.Path('dist').glob('*')):
-    if f.is_file() and f.name != 'SHA256SUMS.txt':
+    if f.is_file():
         lines.append(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}')
-pathlib.Path('dist/SHA256SUMS.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+pathlib.Path('SHA256SUMS.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 print('\n'.join(lines))
 "
 
@@ -89,4 +89,4 @@ VetLock provides `.github/workflows/release.yml` configured for **PyPI Trusted P
    - Workflow name: `release.yml`
    - Environment name: `release`
 2. In GitHub repository settings (**Environments -> `release`**), enable **Required reviewers** so no distribution can be published without explicit maintainer approval.
-3. `.github/workflows/release.yml` uses `workflow_dispatch` only, generates `SHA256SUMS.txt` and GitHub SLSA Build Provenance attestations (`actions/attest-build-provenance@v2`), and publishes via `pypa/gh-action-pypi-publish@release/v1` with `id-token: write`.
+3. `.github/workflows/release.yml` uses `workflow_dispatch` only, generates `SHA256SUMS.txt` outside `dist/` (uploaded as a separate `release-checksums` artifact so `dist/` contains only `.whl` and `.tar.gz` for Twine/PyPI), attaches GitHub SLSA Build Provenance attestations (`actions/attest-build-provenance@v2` — note: GitHub Artifact Attestations require a public repository or GitHub Enterprise Cloud), and publishes via `pypa/gh-action-pypi-publish@release/v1` with `id-token: write`.
