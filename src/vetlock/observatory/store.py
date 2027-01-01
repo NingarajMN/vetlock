@@ -147,28 +147,33 @@ class ObservatoryStore:
                 )
                 os.close(fd)
         self._conn = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1000.0)
-        if not is_memory:
-            enforce_owner_only_permissions(db_path)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        if not is_memory:
-            for suffix in ("", "-wal", "-shm"):
-                sidecar = Path(f"{db_path}{suffix}")
-                if sidecar.exists():
-                    enforce_owner_only_permissions(sidecar)
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        current_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-        if current_version > SCHEMA_VERSION:
+        try:
+            if not is_memory:
+                enforce_owner_only_permissions(db_path)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            current_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if current_version > SCHEMA_VERSION:
+                raise ValueError(
+                    redact_text(
+                        f"Observatory database schema version {current_version} is newer than "
+                        f"supported version {SCHEMA_VERSION}; upgrade VetLock to open {db_path}."
+                    )
+                )
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            if not is_memory:
+                for suffix in ("", "-wal", "-shm"):
+                    sidecar = Path(f"{db_path}{suffix}")
+                    if sidecar.exists():
+                        enforce_owner_only_permissions(sidecar)
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.executescript(_SCHEMA_SQL)
+            if current_version < SCHEMA_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self._conn.commit()
+        except Exception:
             self._conn.close()
-            raise ValueError(
-                f"Observatory database schema version {current_version} is newer than "
-                f"supported version {SCHEMA_VERSION}; upgrade VetLock to open {db_path}."
-            )
-        self._conn.executescript(_SCHEMA_SQL)
-        if current_version < SCHEMA_VERSION:
-            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            self._conn.commit()
+            raise
 
     @property
     def schema_version(self) -> int:

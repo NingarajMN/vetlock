@@ -185,8 +185,8 @@ def wilson_ci_95(successes: int, total: int) -> ConfidenceInterval | None:
 
 
 def sha256_file(path: Path) -> str:
-    """Compute lowercase SHA-256 hex digest of a file."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """Compute canonical LF-normalized lowercase SHA-256 hex digest of a text fixture file."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def load_manifest(manifest_path: Path) -> DatasetManifest:
@@ -283,7 +283,20 @@ def validate_manifest_governance(
         else:
             eval_hashes.add(sample.sha256)
 
-        target_path = dataset_root / sample.relative_path
+        rel = Path(sample.relative_path)
+        target_path = dataset_root / rel
+        try:
+            root_resolved = dataset_root.resolve()
+            target_resolved = target_path.resolve()
+            escapes = rel.is_absolute() or not target_resolved.is_relative_to(root_resolved)
+        except OSError:
+            escapes = True
+        if escapes:
+            metadata_errors.append(
+                f"{sample.sample_id}: relative_path escapes dataset_root ({sample.relative_path})"
+            )
+            continue
+
         if not target_path.is_file():
             missing_files.append(sample.sample_id)
         else:

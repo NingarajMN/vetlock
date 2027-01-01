@@ -39,6 +39,10 @@ def test_url_and_host_matching_edge_cases() -> None:
     assert _host_matches("", "example.com") is False
     assert _host_matches("example.com", "") is False
     assert _host_matches("a.example.com", "*.") is False
+    assert _host_matches("a.example.com", "*...") is False
+    assert _host_matches("a.example.com", "*..example.com") is False
+    assert _host_matches("a.example.com.", "*.example.com.") is True
+    assert _host_matches("example.com.", "example.com.") is True
     assert _host_matches("sub.mcp-east.example.com", "*.mcp-*.example.com") is True
     assert _host_matches("mcp-east.example.com", "*.mcp-*.example.com") is False
     assert _host_matches("mcp-east.example.com", "mcp-*.example.com") is True

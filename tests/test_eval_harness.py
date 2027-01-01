@@ -153,3 +153,43 @@ def test_synthetic_benign_stress_suite_zero_false_positives(tmp_path: Path) -> N
     assert res["metrics"]["all"]["confusion_matrix"]["fp"] == 0
     assert res["metrics"]["all"]["confusion_matrix"]["tn"] == 40
     assert res["metrics"]["all"]["false_positive_rate"] == 0.0
+
+
+def test_sha256_file_is_crlf_lf_invariant_and_manifest_blocks_traversal(tmp_path: Path) -> None:
+    lf_file = tmp_path / "lf.md"
+    crlf_file = tmp_path / "crlf.md"
+    lf_file.write_bytes(b"# Title\nline 1\nline 2\n")
+    crlf_file.write_bytes(b"# Title\r\nline 1\r\nline 2\r\n")
+    assert sha256_file(lf_file) == sha256_file(crlf_file)
+
+    manifest_path = tmp_path / "escape_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "dataset_id": "test-escape",
+                "dataset_version": "0.1.0",
+                "created_at": "2027-01-01T00:00:00Z",
+                "license": "Apache-2.0",
+                "provenance": "unit-test",
+                "samples": [
+                    {
+                        "sample_id": "esc1",
+                        "artifact_type": "skill_markdown",
+                        "label": "benign",
+                        "split": "dev",
+                        "relative_path": "../outside.md",
+                        "sha256": sha256_file(lf_file),
+                        "provenance": "unit-test",
+                        "license": "Apache-2.0",
+                        "reviewer_id": "r1",
+                        "reviewed_at": "2027-01-01",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gov = validate_manifest_governance(load_manifest(manifest_path), tmp_path)
+    assert gov.valid is False
+    assert any("escapes dataset_root" in err for err in gov.metadata_errors)

@@ -10,7 +10,7 @@
 
 - **Current curated corpus (`50` samples) is a development regression floor ONLY (`split="dev"`), NOT an independent external benchmark.**
 - **Independent held-out `split="eval"` currently contains `0` samples** — all `eval`-split rates are reported as `null` until independently reviewed external samples are lawfully acquired and curated.
-- **Wide statistical uncertainty at small sample sizes:** On the `50`-sample `dev` regression corpus (`25` adverse, `25` benign), `25/25` recall yields a 95% Wilson confidence interval of **`[0.8668, 1.0000]`**, and `0/25` false positives yields a 95% FPR upper bound of **`13.32%`** (`[0.0000, 0.1332]`). On the `10`-sample skill slice, the 95% Recall CI is `[0.7225, 1.0000]` and FPR CI is `[0.0000, 0.2775]`.
+- **Wide statistical uncertainty at small sample sizes:** On the `50`-sample `dev` regression corpus (`25` adverse, `25` benign), `25/25` recall yields a 95% Wilson confidence interval of **`[0.8668, 1.0000]`**, and `0/25` false positives yields a 95% FPR upper bound of **`13.32%`** (`[0.0000, 0.1332]`). On the `20`-sample skill slice (`10` adverse, `10` benign), the 95% Recall CI is `[0.7225, 1.0000]` and FPR CI is `[0.0000, 0.2775]`.
 - **Synthetic benign stress testing (`200` samples, `0/200` FP, 95% CI `[0.0000, 0.0188]`)** tests template-generated benign configs and Markdown guides, not real-world noisy enterprise repositories with edge-case prose or embedded snippets.
 - **No offensive exploit generation:** VetLock's evaluation process never generates live exploit payloads or conducts unauthorized testing against external systems.
 

@@ -572,16 +572,18 @@ def _build_server_entry(
     binary_resolve_cache: dict[tuple[str, Path | None], Path | None] | None = None,
     binary_sig_cache: dict[Path, BinarySignatureInfo] | None = None,
 ) -> InventoryServerEntry:
-    resolved_source = _resolve_path_safe(cfg.source)
-    if source_hash_cache is not None and resolved_source in source_hash_cache:
-        source_sha256 = source_hash_cache[resolved_source]
+    # Use symlink-preserving abspath as cache key so O_NOFOLLOW symlink refusal
+    # never conflates a symlink with its target regular file.
+    source_cache_key = Path(os.path.abspath(cfg.source))
+    if source_hash_cache is not None and source_cache_key in source_hash_cache:
+        source_sha256 = source_hash_cache[source_cache_key]
     else:
         source_sha256, _size, _err = _sha256_regular_file(
             cfg.source,
             max_bytes=MAX_CONFIG_FILE_BYTES,
         )
         if source_hash_cache is not None:
-            source_hash_cache[resolved_source] = source_sha256
+            source_hash_cache[source_cache_key] = source_sha256
 
     redacted_command = redact_text(cfg.command) if cfg.command is not None else None
     redacted_args = tuple(redact_text(arg) for arg in cfg.args)

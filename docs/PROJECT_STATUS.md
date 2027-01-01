@@ -4,8 +4,8 @@
 - **Version:** `1.1.0` (Release Candidate — unmerged, untagged, unpublished pending maintainer approval)
 - **Branch:** `feat/v1.1.0-testing-quality` (branched from `main` @ `77f3641` / `v1.0.1`)
 - **Objective:** Raise statement and branch test coverage past quality targets (`90%+` overall statements, `95%+` critical business logic, `85%+` branches), harden SQLite operational lifecycle (`busy_timeout` + `user_version`), establish reproducible detection evaluation governance with Wilson 95% confidence intervals, and build reproducible 10–10,000 synthetic performance benchmarks with targeted optimizations for measured bottlenecks.
-- **Status:** `PASS` (All Phase 2 local tasks verified; live CI verification in progress on PR #14)
-- **Progress:** Phase 0 (`7/7` `PASS`); Phase 1 (`v1.0.1` merged PR #13 `77f3641` & tagged `v1.0.1`, 7/7 3-OS CI green); Phase 2 (`6/6` implementation tasks `PASS`, live CI & internal diff review finalization)
+- **Status:** `IN_PROGRESS` (`5/6` Phase 2 tasks `PASS`; `VL-016` awaiting live PR #14 CI & `mypy --strict` verification)
+- **Progress:** Phase 0 (`7/7` `PASS`); Phase 1 (`v1.0.1` merged PR #13 `77f3641` & tagged `v1.0.1`, 7/7 3-OS CI green); Phase 2 (`5/6` tasks `PASS`, `1/6` `VL-016` `IN_PROGRESS`)
 
 ## Phase 2 (`v1.1.0`) Task Checklist
 

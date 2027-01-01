@@ -10,7 +10,7 @@ All benchmarks use **100% synthetic, non-sensitive fixtures** generated inside e
 
 ## 2. Workloads Measured
 
-The harness ([`benchmarks/perf/run_benchmarks.py`](../benchmarks/perf/run_benchmarks.py)) measures nine operational areas across configurable scale tiers (`10`, `100`, `1,000`, `10,000` configurations by default):
+The harness ([`benchmarks/perf/run_benchmarks.py`](../benchmarks/perf/run_benchmarks.py)) measures eight operational areas across configurable scale tiers (`10`, `100`, `1,000`, `10,000` configurations by default):
 
 1. **CLI Startup Latency (`cli_startup_version`)**: Cold subprocess execution of `python -m vetlock --version` (5 iterations) measuring wall-clock startup including Python interpreter boot and module imports.
 2. **Offline Scan Scaling (`scan_and_export_by_config_count.<N>.scan`)**: Running `run_offline_scan()` on `10`, `100`, `1,000`, and `10,000` mixed stdio (`npx`) and remote HTTPS (`cursor`) `ServerConfig` objects (5 iterations for `N <= 1,000`; 3 iterations for `N = 10,000`).

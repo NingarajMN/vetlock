@@ -40,7 +40,7 @@ def _host_matches(cfg_host: str, rule_host: str) -> bool:
     raw_rule = rule_host.lower()
     if raw_rule.startswith("*."):
         suffix = raw_rule[2:].rstrip(".")
-        if not cfg or not suffix:
+        if not cfg or not suffix or suffix.startswith("."):
             return False
         if not any(ch in suffix for ch in "*?["):
             if cfg == suffix or not cfg.endswith("." + suffix):
