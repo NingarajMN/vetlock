@@ -1,6 +1,6 @@
 # VetLock Release Process, Packaging & Provenance
 
-**Current Target:** `v1.0.1`  
+**Current Target:** `v1.2.0`  
 **Package Format:** PEP 517 (`hatchling`) pure-Python wheel (`py3-none-any`) + source distribution (`.tar.gz`).
 
 > **Governance Rule:** Do **not** publish to PyPI, create GitHub Releases, or push release tags without explicit maintainer approval.

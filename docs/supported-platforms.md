@@ -1,6 +1,6 @@
 # VetLock Supported Platforms & Verification Status
 
-**Version:** `1.0.1` (Release Candidate)  
+**Version:** `1.2.0` (Release Candidate)  
 **Updated:** 2027-01-01
 
 This document records the operating systems, Python versions, optional runtimes, and CI verification status supported by VetLock.
@@ -16,11 +16,11 @@ This document records the operating systems, Python versions, optional runtimes,
 
 ## 2. Operating System Support Matrix
 
-| Platform | Core CLI, Scanner, Pin, Policy, Guard, Inventory | `--runtime local` Sandbox | `--runtime gvisor` Sandbox | OS Binary Signature Check (`--verify-signatures`) | Current Verification Status (`v1.0.1` RC) |
+| Platform | Core CLI, Scanner, Pin, Policy, Guard, Inventory | `--runtime local` Sandbox | `--runtime gvisor` Sandbox | OS Binary Signature Check (`--verify-signatures`) | Latest Verified CI Status (`v1.1.0` 3-OS & `v1.2.0` PR #15) |
 |---|---|---|---|---|---|
-| **Linux (Ubuntu / x86_64)** | Supported | Supported (`process_only`) | Supported (requires rootless Docker + `runsc`) | SHA-256 only (`unverified` for ELF) | **`PASS`** (`53113797641`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `845 passed, 1 skipped`, `88%` coverage, `package-verify`; live `runsc` `BLOCKED`) |
-| **Windows 10 / 11 (x64)** | Supported (including paths `>260` chars via `atomic_io.py` without OS registry changes) | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (Windows Authenticode via PowerShell) | **`PASS`** (`53113797641`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `844 passed, 2 skipped`; local Python `3.15` `843 passed, 3 skipped`, local `mypy` blocked by host WDAC) |
-| **macOS (Apple Silicon / Intel)** | Supported | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (`/usr/bin/codesign --verify --strict`) | **`PASS`** (`53113797641`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `845 passed, 1 skipped`) |
+| **Linux (Ubuntu / x86_64)** | Supported | Supported (`process_only`) | Supported (requires rootless Docker + `runsc`) | SHA-256 only (`unverified` for ELF) | **`PASS` on `v1.2.0` RC** (`53124972209`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, `879 passed`, `92.05%` stmts / `90%` combined `--cov-branch`, `package-verify`; live `runsc` `BLOCKED`) |
+| **Windows 10 / 11 (x64)** | Supported (including paths `>260` chars via `atomic_io.py` without OS registry changes) | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (Windows Authenticode via PowerShell) | **`PASS` on `v1.1.0` CI** (`53123018959`: Python `3.12` & `3.13` `ruff`, `mypy --strict`, pytest); **`v1.2.0` RC local Windows 11** (`877 passed, 3 skipped`, Python `3.15`; local `mypy` blocked by host WDAC; Windows CI runs on `v1.2.0` tag) |
+| **macOS (Apple Silicon / Intel)** | Supported | Supported (`process_only`) | Unsupported (`runtime_unavailable` fail-closed) | Supported (`/usr/bin/codesign --verify --strict`) | **`PASS` on `v1.1.0` CI** (`53123018959`: Python `3.12` & `3.13`, `ruff`, `mypy --strict`, pytest; macOS CI runs on `v1.2.0` tag) |
 
 ---
 

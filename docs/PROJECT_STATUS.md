@@ -1,26 +1,26 @@
 # VetLock — Project Status Tracker
 
-- **Phase:** Phase 0 (`PASS`) + Phase 1 (`v1.0.1` `PASS` — merged & tagged) + Phase 2 (`v1.1.0` Testing & Quality Engineering — RC Ready for Maintainer Approval)
-- **Version:** `1.1.0` (Release Candidate — unmerged, untagged, unpublished pending maintainer approval)
-- **Branch:** `feat/v1.1.0-testing-quality` (branched from `main` @ `77f3641` / `v1.0.1`)
-- **Objective:** Raise statement and branch test coverage past quality targets (`90%+` overall statements, `95%+` critical business logic, `85%+` branches), harden SQLite operational lifecycle (`busy_timeout` + `user_version`), establish reproducible detection evaluation governance with Wilson 95% confidence intervals, and build reproducible 10–10,000 synthetic performance benchmarks with targeted optimizations for measured bottlenecks.
-- **Status:** `PASS` (`6/6` Phase 2 tasks `PASS` including live PR #14 CI run `53118756693` with `mypy --strict`, `--cov-branch`, and `package-verify`)
-- **Progress:** Phase 0 (`7/7` `PASS`); Phase 1 (`v1.0.1` merged PR #13 `77f3641` & tagged `v1.0.1`, 7/7 3-OS CI green); Phase 2 (`6/6` tasks `PASS`, PR #14 open awaiting maintainer merge approval)
+- **Phase:** Phase 0 (`PASS`) + Phase 1 (`v1.0.1` `PASS` — merged & tagged) + Phase 2 (`v1.1.0` `PASS` — merged PR #14 `9c64336` & tagged `v1.1.0`, 7/7 3-OS CI `53123018959`) + Phase 3 (`v1.2.0` Developer Experience — RC Ready for Maintainer Approval)
+- **Version:** `1.2.0` (Release Candidate — unmerged, untagged, unpublished pending maintainer approval)
+- **Branch:** `feat/v1.2.0-developer-experience` (branched from `main` @ `9c64336` / `v1.1.0`)
+- **Objective:** Deliver a cohesive first-time developer journey across CLI discoverability, actionable rule remediations (`vetlock explain`), starter examples, and a complete, accurate documentation and community governance suite.
+- **Status:** `PASS` (`5/5` Phase 3 tasks `PASS` including live PR #15 CI run `53124972209` with `mypy --strict`, `--cov-branch`, and `package-verify`)
+- **Progress:** Phase 0 (`7/7` `PASS`); Phase 1 (`v1.0.1` merged & tagged); Phase 2 (`v1.1.0` merged PR #14 `9c64336` & tagged `v1.1.0`, 7/7 3-OS CI green); Phase 3 (`5/5` `PASS`, PR #15 open awaiting maintainer merge approval)
 
-## Phase 2 (`v1.1.0`) Task Checklist
+## Phase 3 (`v1.2.0`) Task Checklist
 
 | Task ID | Task | Priority | Status | Evidence / Notes |
 |---|---|---|---|---|
-| `VL-011` | Baseline & post-Phase-2 statement + branch coverage | `P1` | `PASS` | Overall stmts `88.42% -> 92.10%` (`9,726/10,560`); branches `78.88% -> 85.16%` (`3,793/4,454`); 17 critical core modules `96.79%` stmts / `92.91%` branches; `--cov-branch` enabled in CI; `docs/assessment/COVERAGE_REPORT.md` published |
-| `VL-012` | Policy wildcard security defect fix (`_host_matches`) | `P0` | `PASS` | Branch testing caught `"*."` stripping to `"*"` and matching every host in `src/vetlock/policy/evaluator.py`; fixed and regression-tested in `tests/test_policy_branches.py` |
-| `VL-013` | SQLite `busy_timeout` & `user_version` lifecycle (`TD-009`) | `P1` | `PASS` | `PRAGMA busy_timeout = 5000`, `timeout=5.0`, and `PRAGMA user_version = 1` with fail-closed future-version rejection added to `src/vetlock/observatory/store.py`; verified in `tests/test_observatory_store.py` |
-| `VL-014` | Detection evaluation governance framework (Section 5.2) | `P1` | `PASS` | `benchmarks/eval/*`, `docs/evaluation-governance.md`, `tests/test_eval_harness.py` verified: `dev` (`n=50`) `TP=25/TN=25/FP=0/FN=0` with 95% Wilson CIs, `eval` (`n=0`) honestly `null`, synthetic benign stress (`n=200`) `0/200` FP (`95% CI [0.0000, 0.0188]`); 1,050-sample corpus v2 governance plan documented |
-| `VL-015` | Synthetic performance benchmarks & targeted optimizations (Section 5.3) | `P1` | `PASS` | `benchmarks/perf/run_benchmarks.py`, `tests/test_benchmarks.py`, `docs/benchmark-methodology.md`, `docs/assessment/BENCHMARK_RESULTS.md`; 25-server inventory sped up `11.7×` (`1,783.19 ms -> 152.76 ms`, `-91.4%`); `export_registry_json` SQLite queries halved (`4 -> 2` per target); CLI cold startup (`~670–895 ms`) profiled & scheduled for Phase 3 |
-| `VL-016` | Phase 2 internal diff review, docs alignment & CI verification | `P0` | `PASS` | Internal AI-assisted diff review resolved 1 Critical (LF-normalized corpus manifest hashes) + 3 Important + 3 Minor items; live PR #14 CI (`53118756693`) 3/3 green: Ubuntu Python 3.12 & 3.13 (`ruff` PASS, `mypy --strict` `Success: no issues found in 54 source files`, `872 passed, 1 skipped, 1 deselected`, `91.98%` stmts / `90%` combined `--cov-branch`) + `package-verify` (`vetlock-1.1.0` wheel/sdist build, fresh-venv smoke & uninstall PASS) |
+| `VL-017` | Audit CLI surface, help output, report schemas & examples | `P1` | `PASS` | Full Typer command tree & `FAILURE_CATALOG` (`VL_E001`–`VL_E009`) introspected directly from live source |
+| `VL-018` | Add `vetlock explain`, rule remediations, `-V` & help epilogs | `P1` | `PASS` | Added remediation steps to all 33 rules in `RULE_CATALOG`, SARIF `help.text`, `vetlock explain [RULE_ID] [--json]`, `-V`, and CLI help examples (`bd51536`) |
+| `VL-019` | Add tested starter example configs & CI workflow | `P1` | `PASS` | Created `examples/vetlock-starter.yaml`, `examples/mcp-sample.json`, `examples/github-actions-vetlock.yml`, and automated verification in `tests/test_dx_examples.py` |
+| `VL-020` | Author complete Phase 3 developer & governance documentation suite | `P1` | `PASS` | Created `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`, `docs/{quickstart,installation,architecture,configuration,cli-reference,troubleshooting,privacy,known-limitations,migration-guide}.md`; aligned `README.md`, `CHANGELOG.md`, and existing docs to `v1.2.0` |
+| `VL-021` | Automated link verification, internal diff review & PR #15 CI | `P0` | `PASS` | `tests/test_dx_examples.py` (7 tests incl. `ascii`/`cp437` encoding safety & 0 broken Markdown links across 19 docs); internal AI-assisted diff review resolved 3 Critical + 3 Important + 4 Minor items; live PR #15 CI (`53124972209`) 3/3 green (`ubuntu-latest` Py 3.12 & 3.13: `ruff` PASS, `mypy --strict` `Success: no issues found in 54 source files`, `879 passed, 1 skipped, 1 deselected`, `92.05%` stmts / `90%` combined `--cov-branch`; `package-verify` `vetlock-1.2.0` PASS); local Windows `877 passed, 3 skipped, 1 deselected` |
 
-## Phase 1 (`v1.0.1`) Completed Summary
-- Merged via **PR #13** (`77f3641`) and tagged **`v1.0.1`** after 7/7 green live cross-platform CI (`53113797641`: Ubuntu/Windows/macOS × Python 3.12/3.13 + `mypy --strict` + `package-verify`).
-- Remaining environmental blockers carried forward honestly: `VL-006` live rootless Docker + gVisor (`runsc`) execution (`BLOCKED` — no Linux/`runsc` host), real proprietary IDE binary & enterprise MDM staging ring validation (`NOT TESTED`), optional `[ml]` extra (`NOT TESTED`), and 1,000+ independent `eval` corpus curation (`PLANNED` in `docs/evaluation-governance.md`).
+## Completed Milestones Summary
+- **Phase 1 (`v1.0.1`):** Merged via PR #13 (`77f3641`), tagged `v1.0.1`, 7/7 3-OS CI verified (`53113797641`).
+- **Phase 2 (`v1.1.0`):** Merged via PR #14 (`9c64336`), tagged `v1.1.0`, `92.10%` statements / `85.16%` branches / `96.79%` critical core, 11.7× inventory speedup, SQLite `busy_timeout` + `user_version`, governed evaluation harness.
+- **Carried-forward environmental blockers / boundaries:** Live Linux rootless Docker + gVisor (`runsc`) execution (`BLOCKED`), independent held-out 1,000+ `eval` corpus (`PLANNED`), real proprietary IDE binary & live enterprise MDM staging ring validation (`NOT TESTED`), optional `[ml]` extra (`NOT TESTED`).
 
 ## Next Milestone
-Complete PR #14 internal review and live CI verification, await maintainer approval to merge **PR #14** and tag **`v1.1.0`**, then proceed to **Phase 3 (`v1.2.0` Developer Experience)**.
+Complete `VL-021` (doc link & example verification, internal diff review, live PR #15 CI), await maintainer approval to merge **PR #15** and tag **`v1.2.0`**, then begin **Phase 4 (`v1.3.0` Local Dashboard Design specification)**.

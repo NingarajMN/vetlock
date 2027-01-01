@@ -1,7 +1,7 @@
 # VetLock IDE Hook & Policy Integration Compatibility Matrix
 
-**Version:** `1.0.1` (Release Candidate)  
-**Updated:** 2026-12-31
+**Version:** `1.2.0`  
+**Updated:** 2027-01-01
 
 > **Verification Boundary:** This matrix strictly distinguishes **isolated temporary-profile verification** (automated tests against VetLock's file/schema/CLI implementation in isolated directories, without modifying any real developer IDE configuration) from **real proprietary IDE binary integration testing** (running actual vendor IDE applications end-to-end). Never treat fixture/profile verification as real vendor binary verification.
 

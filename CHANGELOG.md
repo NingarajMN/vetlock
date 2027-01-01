@@ -4,7 +4,20 @@ All notable changes to VetLock are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] — 2027-01-01 (Release Candidate — Testing & Quality Engineering)
+## [1.2.0] — 2027-01-01 (Release Candidate — Developer Experience)
+
+### Added
+- Built-in offline rule & remediation browser (`vetlock explain [RULE_ID] [--json]`) covering all 33 VetLock rules (`VL001`–`VL603` and `VL_DRIFT_*`), plus `-V` short alias for `--version`.
+- Actionable remediation guidance added to every entry in `RULE_CATALOG` (`src/vetlock/report.py`), emitted in SARIF 2.1.0 `tool.driver.rules[].help.text` and hinted via a Rich footer tip in `render_text()`.
+- Usage examples and exit-code quick reference added to CLI `--help` epilogs across root and subcommand groups (`policy`, `guard`, `inventory`, `observatory`, `sandbox`, `explain`).
+- Starter examples (`examples/vetlock-starter.yaml`, `examples/mcp-sample.json`, `examples/github-actions-vetlock.yml`) and end-to-end DX verification tests (`tests/test_dx_examples.py`).
+- Complete developer & governance documentation suite: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`, `docs/quickstart.md`, `docs/installation.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/cli-reference.md`, `docs/troubleshooting.md`, `docs/privacy.md`, `docs/known-limitations.md`, and `docs/migration-guide.md`.
+
+### Changed
+- Added a Documentation Map and `v1.2.0` quickstart links to `README.md` while keeping the full inline CLI reference aligned.
+- Aligned version references across `docs/supported-platforms.md`, `docs/release-process.md`, `docs/enterprise-deployment.md`, `docs/threat-model.md`, `docs/ide-compatibility-matrix.md`, `docs/evaluation-governance.md`, `docs/benchmark-methodology.md`, and `examples/vetlock.yaml`.
+
+## [1.1.0] — 2027-01-01 (Released — Testing & Quality Engineering)
 
 ### Added
 - Versioned detection evaluation governance framework (`benchmarks/eval/manifest_schema.json`, `benchmarks/eval/harness.py`, `benchmarks/eval/synthetic_benign.py`, `benchmarks/eval/corpus_v1_manifest.json`, `benchmarks/eval/run_eval.py`, `docs/evaluation-governance.md`, `tests/test_eval_harness.py`) supporting SHA-256 deduplication, `dev`/`eval` split leakage enforcement, provenance/license validation, 95% Wilson score confidence intervals, deterministic 200-sample synthetic benign FPR stress testing (`0/200` FP), and a 1,050-sample corpus v2 acquisition & dual-review governance plan.

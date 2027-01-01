@@ -88,7 +88,7 @@ from vetlock.policy import (
     load_policy,
 )
 from vetlock.redaction import redact_finding, redact_json_value, redact_text
-from vetlock.report import _console_safe, render_json, render_sarif, render_text
+from vetlock.report import RULE_CATALOG, _console_safe, render_json, render_sarif, render_text
 from vetlock.sandbox import (
     SandboxReport,
     build_honeytoken_env,
@@ -101,36 +101,64 @@ from vetlock.skill_discovery import discover_skills
 
 app = typer.Typer(
     name="vetlock",
-    help="Local-first offline static security scanner for AI coding environments.",
+    help=(
+        "Local-first, offline-by-default security and governance CLI for AI coding environments "
+        "(MCP configs, tool schemas, agent skills, policies, hooks, and fleet inventory)."
+    ),
+    epilog=(
+        "Quick start: 'vetlock scan' (offline scan) | 'vetlock explain VL102' (rule remediation) | "
+        "'vetlock policy check examples/vetlock.yaml --ci' | Exit codes: 0=clean, 1=findings, "
+        "2=usage/config error, 3=incomplete scan."
+    ),
     no_args_is_help=True,
 )
 policy_app = typer.Typer(
     name="policy",
     help="Compile cross-IDE managed policies and check local targets against vetlock.yaml.",
+    epilog=(
+        "Examples: 'vetlock policy compile examples/vetlock.yaml --out-dir ./compiled-policies' | "
+        "'vetlock policy check examples/vetlock.yaml --ci'"
+    ),
     no_args_is_help=True,
 )
 app.add_typer(policy_app, name="policy")
 observatory_app = typer.Typer(
     name="observatory",
     help="Longitudinal remote MCP drift observatory and trust registry export.",
+    epilog=(
+        "Examples: 'vetlock observatory diffs --min-severity medium' | "
+        "'vetlock observatory export --out-dir ./registry-export'"
+    ),
     no_args_is_help=True,
 )
 app.add_typer(observatory_app, name="observatory")
 sandbox_app = typer.Typer(
     name="sandbox",
     help="Honeytoken environment extraction and isolated behavioral MCP sandbox.",
+    epilog=(
+        "Examples: 'vetlock sandbox extract-env .' | "
+        "'vetlock sandbox run --cmd python --arg server.py --runtime local'"
+    ),
     no_args_is_help=True,
 )
 app.add_typer(sandbox_app, name="sandbox")
 guard_app = typer.Typer(
     name="guard",
     help="Install and run offline-first managed agent hooks.",
+    epilog=(
+        "Examples: 'vetlock guard status --client all' | "
+        "'vetlock guard install --client cursor --policy ./vetlock.yaml'"
+    ),
     no_args_is_help=True,
 )
 app.add_typer(guard_app, name="guard")
 inventory_app = typer.Typer(
     name="inventory",
     help="Collect enterprise fleet inventory bundles and MDM templates.",
+    epilog=(
+        "Examples: 'vetlock inventory collect --json' | "
+        "'vetlock inventory mdm-template --format macos --policy-path /etc/vetlock/vetlock.yaml'"
+    ),
     no_args_is_help=True,
 )
 app.add_typer(inventory_app, name="inventory")
@@ -177,6 +205,7 @@ def main(
         bool,
         typer.Option(
             "--version",
+            "-V",
             callback=_version_callback,
             is_eager=True,
             help="Show the VetLock version and exit.",
@@ -2897,3 +2926,111 @@ def inventory_mdm_template(
         return
 
     _write_stdout_utf8(rendered.rstrip("\n"))
+
+
+@app.command(
+    epilog=(
+        "Examples: 'vetlock explain' (list all rules) | 'vetlock explain VL102' | "
+        "'vetlock explain VL001 --json'"
+    )
+)
+def explain(
+    rule_id: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional VetLock rule ID to explain (e.g., VL001, VL102, VL401). "
+            "Omit to list all rules.",
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON rule metadata to stdout."),
+    ] = False,
+) -> None:
+    """Explain VetLock security rules and recommended remediation steps offline."""
+    if rule_id is None:
+        rules_list = [
+            {
+                "rule_id": rid,
+                "name": meta["name"],
+                "description": meta["shortDescription"],
+                "remediation": meta["remediation"],
+            }
+            for rid, meta in sorted(RULE_CATALOG.items())
+        ]
+        if as_json:
+            _write_stdout_utf8(
+                json.dumps(
+                    {
+                        "vetlock_version": __version__,
+                        "rule_count": len(rules_list),
+                        "rules": rules_list,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+        console = Console()
+        table = Table(title=f"VetLock Rule Catalog ({len(rules_list)} rules)")
+        table.add_column("Rule ID", style="bold cyan", no_wrap=True)
+        table.add_column("Name", style="bold", overflow="fold")
+        table.add_column("Description", overflow="fold")
+        for item in rules_list:
+            table.add_row(
+                _console_safe(item["rule_id"]),
+                _console_safe(item["name"]),
+                _console_safe(item["description"]),
+            )
+        console.print(table)
+        console.print(
+            Text(
+                "Run 'vetlock explain <RULE_ID>' for detailed remediation steps.",
+                style="dim",
+            ),
+            soft_wrap=True,
+        )
+        return
+
+    normalized = rule_id.strip().upper()
+    meta = RULE_CATALOG.get(normalized)
+    if meta is None:
+        typer.echo(
+            redact_text(
+                f"Error: unknown rule ID {rule_id!r}. "
+                "Run 'vetlock explain' to list all valid VetLock rule IDs."
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if as_json:
+        _write_stdout_utf8(
+            json.dumps(
+                {
+                    "vetlock_version": __version__,
+                    "rule_id": normalized,
+                    "name": meta["name"],
+                    "description": meta["shortDescription"],
+                    "remediation": meta["remediation"],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    console = Console()
+    console.print(
+        Text(_console_safe(f"{normalized} - {meta['name']}"), style="bold cyan"),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Description: {meta['shortDescription']}")),
+        soft_wrap=True,
+    )
+    console.print(
+        Text(_console_safe(f"Remediation: {meta['remediation']}"), style="green"),
+        soft_wrap=True,
+    )

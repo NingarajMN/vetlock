@@ -1,4 +1,4 @@
-# VetLock Enterprise Deployment Guide (v1.0.1)
+# VetLock Enterprise Deployment Guide (v1.2.0)
 
 This guide explains how enterprises compile canonical `vetlock.yaml` policies into native managed IDE configurations, generate and deploy MDM profiles for managed VetLock guard settings (`PolicyPath`, `FailMode`), verify endpoint permissions, collect offline fleet inventories, and validate enforcement honestly.
 
@@ -8,7 +8,7 @@ This guide explains how enterprises compile canonical `vetlock.yaml` policies in
 
 VetLock explicitly distinguishes four separate deployment layers. **Template generation alone is not MDM enforcement:**
 
-| Layer | Description | VetLock Components | Current Verification Status (`v1.0.1`) |
+| Layer | Description | VetLock Components | Current Verification Status (`v1.2.0`) |
 |---|---|---|---|
 | **1. Template Generation** | Producing syntactically valid native IDE configs and MDM starting templates | `vetlock policy compile`, `vetlock inventory mdm-template --format macos\|intune\|gpo` | `PASS` (verified via XML plist, JSON, `.reg`, and native IDE validator tests) |
 | **2. Configuration Ingestion** | Application reading deployed OS MDM preferences (`PolicyPath`, `FailMode`) at runtime | `load_managed_mdm_settings()` in `src/vetlock/inventory/mdm.py`, wired into `vetlock guard eval` and `vetlock guard status` | `PASS` (verified via isolated macOS plist & mocked Windows Registry tests) |
